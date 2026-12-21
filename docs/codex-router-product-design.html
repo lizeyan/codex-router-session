@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Codex Session Router — 产品与架构设计文档（v1.2 · 真机 Spike 与真实会话追踪校准版）</title>
+  <title>Codex Session Router — 产品与架构设计文档（v1.3 · 全量一键确认卡片与 Router Harness 瘦身校准版）</title>
   <style>
     :root {
       --bg: #f6f7fb;
@@ -888,7 +888,7 @@
       </nav>
 
       <div class="sidebar-meta">
-        <div><strong>文档版本：</strong>v1.2（Spike + 真实会话追踪校准）</div>
+        <div><strong>文档版本：</strong>v1.3（一键确认卡片 + Harness 瘦身与降噪校准）</div>
         <div><strong>协议基线：</strong><code>codex-cli 0.174.0</code></div>
         <div><strong>主用客户端：</strong>Codex Desktop（兼容 CLI / VSCode）</div>
         <div><strong>交付形态：</strong>本地常驻 Daemon + Codex 插件壳</div>
@@ -915,7 +915,7 @@
           <div class="pillar">
             <div class="pillar-label">Pillar 02 · 统一双向交互</div>
             <div class="pillar-title">单一 Router 派发 + 主动推送</div>
-            <p class="pillar-desc">一句话向已有/新建会话派发任务；目标正忙时自动研判 <code>steer</code> / <code>fork</code> / <code>interrupt</code> / <code>queue</code> 并弹交互卡片确认；异常与里程碑主动触达。</p>
+            <p class="pillar-desc">一句话向已有/新建会话派发任务；无论目标空闲或正忙均自动研判策略并弹原生 2~3 按钮可点击确认卡片；P0/P1 异常与里程碑经降噪后主动触达。</p>
           </div>
           <div class="pillar">
             <div class="pillar-label">Pillar 03 · 零新客户端形态</div>
@@ -961,11 +961,11 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D6 · 交互确认承载形态</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">首选 Codex 原生支持的 <strong>MCP Elicitation（<code>mode: "form"</code>，单字段 <code>oneOf</code> + <code>default</code>）</strong>交互确认卡片；<code>router session</code> 锁定 <code>approvalPolicy: "on-request"</code> 且工具标记 <code>readOnlyHint: true</code>；若不支持卡片、用户取消或 <code>&lt;100ms</code> 静默 <code>decline</code> 则自动降级为聊天文本编号确认。</div>
+            <div class="d-val">采用<strong>双层原生交互确认卡片</strong>：MCP 层优先尝试单字段 <code>oneOf</code> + <code>default</code> 的 <strong>MCP Elicitation（<code>mode: "form"</code>）</strong>；当客户端不支持或 Desktop「完全访问」（<code>approvalPolicy: "never"</code>）导致 Elicitation 在 <code>&lt;100ms</code> 内被跳过时，Router 在<strong>同一回合内</strong>立即调用 Default Mode 开启的原生 <strong><code>request_user_input</code>（<code>features.default_mode_request_user_input=True</code>）</strong>弹出 2~3 个可点击按钮卡片（推荐项居首并附 <code>(Recommended)</code> + 1 项次优备选 + <code>取消派发</code>，客户端自带 <code>Other</code>），全程不要求用户关闭「完全访问」；仅当两者均不可用时降级为简洁编号文本确认。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D7 · 写操作确认与 V1 审批边界</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">目标明确且空闲时直接派发；歧义、忙态或高风险操作（如 <code>interrupt</code>、<code>danger-full-access</code>）先确认。V1 对等待审批/输入仅做告警与指引，不做远程代审批（留 V2）。</div>
+            <div class="d-val"><strong>空闲与忙态派发全量确认（v1.3 升级）</strong>：向任何已有会话执行 <code>session_dispatch</code> 前（无论 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>），以及目标存在歧义或高风险 <code>session_create</code>（如 <code>danger-full-access</code>），均先弹一键确认卡片并做双向 TOCTOU 实时状态校验。V1 对原会话等待审批/输入仅做告警与指引，不做远程代审批（留 V2）。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D8 · 双层自动总结与成本</span><span class="badge ok">已确认</span></div>
@@ -973,11 +973,11 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D9 · 四类异常判定矩阵</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">覆盖 P0 不可恢复硬异常、P1 重试死循环、P1 人工阻塞超时、P1 静默卡死四类；外部代理/网关日志监控（如本机 LiteLLM/proxy 监控）作为可选扩展插件，不强绑核心链路。</div>
+            <div class="d-val">覆盖顶层主会话的 P0 不可恢复硬异常、P1 重试死循环（连续失败 <code>&ge;6</code> 次且无进展）、P1 人工阻塞超时、P1 静默卡死四类，叠加非 P0 <code>30s</code> 稳定观察窗与推送前二次复核；<code>sub-agent</code> 异常由父会话自消化、不再直推用户；外部代理/网关日志监控作为可选扩展插件。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D10 · 单一 Router 生命周期</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">SQLite 持久绑定唯一 <code>router_thread_id</code>，自动命名并置顶至独立侧边栏分组；误删/归档时自动重建（状态不丢）；<strong>不自建自动上下文压缩</strong>，直接依赖 Codex 原生压缩机制。</div>
+            <div class="d-val">SQLite 持久绑定唯一 <code>router_thread_id</code>，置顶至独立侧边栏分组并由 Daemon 常驻订阅保活；通过极简持久化 <code>baseInstructions</code> + <code>&lt;router_cwd&gt;/AGENTS.md</code>、物理裁剪 <code>shell/multi_agent/apps</code> 等无关特性与 <code>effort="low"</code> 实现秒级响应与职责硬边界；误删/归档自动自愈；直接依赖 Codex 原生上下文压缩。</div>
           </div>
         </div>
       </section>
@@ -1103,13 +1103,19 @@
                 <td><strong>MCP 与 MCP Elicitation</strong></td>
                 <td>Model Context Protocol / <code>mcpServer/elicitation/request</code></td>
                 <td>MCP 是大模型调用外部工具的标准协议；<strong>MCP Elicitation（<code>mode: "form"</code>）</strong>是 MCP 2025-11-25 定义的交互式表单确认能力，Codex <code>0.174.0</code> 已稳定开启（<code>tool_call_mcp_elicitation = stable</code>），支持工具执行中途向用户弹出原生单选/确认卡片。</td>
-                <td>区别于 <code>request_user_input</code>（后者默认仅在 Plan 模式可用）。</td>
+                <td>在 <code>approvalPolicy: "never"</code>（如 Desktop「完全访问」）下会被客户端静默快速拒绝，需配合 <code>request_user_input</code> 承接确认。</td>
+              </tr>
+              <tr>
+                <td><strong><code>request_user_input</code>（Default Mode 确认卡片）</strong></td>
+                <td><code>item/tool/requestUserInput</code> + <code>features.default_mode_request_user_input=True</code></td>
+                <td>Codex 原生内置的可点击选项卡片工具（每题 2–3 个互斥按钮，推荐项放第 1 个，客户端自动附带 <code>Other</code> 自由输入）。在 Router 线程创建时显式开启 <code>features.default_mode_request_user_input=True</code> 后，即可在普通对话模式（Default Mode）且即使用户开启 Desktop「完全访问」时仍稳定弹出原生一键确认卡片。</td>
+                <td>无法通过热 <code>thread/resume</code> 为旧线程补开，升级旧 Router 线程须重建（<code>init-router --force-recreate</code>）。</td>
               </tr>
               <tr>
                 <td><strong><code>steer</code> / <code>interrupt</code> / <code>fork</code> / <code>queue</code></strong></td>
                 <td><code>turn/steer</code> / <code>turn/interrupt</code> / <code>thread/fork</code> / <code>thread/queue/add</code></td>
                 <td>面向正在运行（<code>active</code>）的 session 的四种派发原语：<code>steer</code> 中途追加引导、<code>interrupt</code> 中断当前回合重来、<code>fork</code> 从历史节点分叉出并行新会话、<code>queue</code> 排队等待当前回合结束执行。</td>
-                <td>对空闲 session 直接 <code>turn/start</code>，无需这四种忙态策略。</td>
+                <td>对空闲 session 对应策略为 <code>direct_turn_start</code>（确认后直接 <code>turn/start</code>），也支持一键改选 <code>fork</code>。</td>
               </tr>
               <tr>
                 <td><strong>Git worktree</strong></td>
@@ -1397,7 +1403,7 @@
               <tr>
                 <td><strong>Sub-agent 子会话</strong></td>
                 <td><code>parentThreadId != null</code> 或 <code>source.subAgent.thread_spawn.parent_thread_id != null</code>（配合 <code>thread/list(ancestorThreadId)</code> 校验；真机证实 StateDB 顶层 <code>parentThreadId</code> 常为 <code>null</code>）</td>
-                <td><strong>归并至根父 session + 异常上浮</strong>：向上追溯至顶层父会话，聚合展示活跃/历史 sub-agent 简况；子代理触发的 P0/P1 异常（如静默挂起、连续超时失败）<strong>直接上浮至父会话告警</strong>。</td>
+                <td><strong>仅归并状态折叠，不直推用户（v1.3 降噪校准）</strong>：向上追溯至顶层父会话，在 <code>sessions_list</code> / <code>session_detail</code> 中折叠展示活跃/历史 sub-agent 计数与状态；子代理自身重试或瞬时报错由父会话自主处理，不再生成直推用户的独立告警（若真正拖垮父会话，由父会话自身异常兜底）。</td>
               </tr>
               <tr>
                 <td><strong>Router Session 自身</strong></td>
@@ -1438,7 +1444,7 @@
               <li><strong>运行状态</strong>：<code>status</code>（<code>active</code> / <code>idle</code> / <code>notLoaded</code> / <code>systemError</code>）及 <code>activeFlags</code>（等待审批 / 等待输入）。</li>
               <li><strong>活动遥测</strong>：当前进行中 item（区分“长命令执行中”与“彻底静默”）、按<strong>时间正序 + 相对年龄（如 <code>-10s</code>/<code>-5m</code>）</strong>整理的近期命令与变更文件、已运行耗时、静默时长、连续工具失败次数与最近 <code>TurnError</code>。</li>
               <li><strong>用户意图清洗</strong>：自动剥离 Codex Desktop <code>Response annotations</code> 系统模板外壳，仅保留真实批注评论与 <code>My request</code> 正文。</li>
-              <li><strong>子会话聚合</strong>：通过 <code>source.subAgent.thread_spawn.parent_thread_id</code> 聚合活跃与历史 sub-agent，并上浮子代理 P0/P1 异常。</li>
+              <li><strong>子会话折叠聚合</strong>：通过 <code>source.subAgent.thread_spawn.parent_thread_id</code> 统计活跃与历史 sub-agent 计数及简况，按需在父会话详情中展开，不将子代理瞬时重试上浮为噪音告警。</li>
             </ul>
           </div>
           <div class="card">
@@ -1554,7 +1560,7 @@
 
             <rect x="468" y="108" width="196" height="58" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="1.6" />
             <text x="566" y="133" text-anchor="middle" font-size="12.5" font-weight="700" fill="#92400e">ALERT: 卡死 / 死循环 [P1]</text>
-            <text x="566" y="151" text-anchor="middle" font-size="10.5" fill="#92400e">静默 ≥10min 或连错 ≥3 次</text>
+            <text x="566" y="151" text-anchor="middle" font-size="10.5" fill="#92400e">静默 ≥10min 或连错 ≥6 次</text>
 
             <rect x="468" y="196" width="212" height="58" rx="10" fill="#fef2f2" stroke="#b91c1c" stroke-width="2" />
             <text x="574" y="221" text-anchor="middle" font-size="12.5" font-weight="700" fill="#991b1b">ALERT: 不可恢复硬异常 [P0]</text>
@@ -1611,8 +1617,8 @@
               <tr>
                 <td><span class="badge p1">P1</span></td>
                 <td><strong>重试死循环</strong></td>
-                <td>同一 session 在滑动窗口内连续出现 ≥3 次同类工具执行失败或同类推理报错，且期间无新文件改动（<code>fileChange</code>）或计划项推进。</td>
-                <td>5 分钟窗口 ≥3 次；冷却 15 分钟</td>
+                <td>仅针对顶层主会话：在同一活跃回合内连续出现 <strong><code>&ge;6</code> 次</strong>工具执行失败（<code>retry_loop_threshold = 6</code>）且期间无成功命令/文件改动推进。<strong>普通会话偶发 1~5 次工具报错属正常探索过程，绝不触发推送</strong>；子代理报错由父会话消化，不直推用户。</td>
+                <td>连续失败 <code>&ge;6</code> 次 + <code>30s</code> 稳定观察窗；冷却 15 分钟</td>
                 <td>列出反复失败的命令/报错摘录，建议用户通过 Router 发出 <code>steer</code> 纠偏或 <code>interrupt</code> 换思路。</td>
               </tr>
               <tr>
@@ -1654,10 +1660,10 @@
           <div class="card white">
             <div class="card-title">写入 Router Session 的并发控制与自消抖</div>
             <ul>
-              <li><strong>空闲直推与未读驱动（Spike 3 已实测验证）</strong>：检测到 <code>router session</code> 处于 <code>idle</code> 时，Daemon 在独立连接上可直接调用 <code>turn/start(turnTrigger="router_proactive_push")</code>（仅当会话为 <code>notLoaded</code> 时先调 <code>thread/resume(excludeTurns: true)</code>）。Turn 结束后 <code>app-server</code> 自动广播 <code>thread/readState/changed</code>，将 <code>firstUnread</code> 从 <code>null</code> 翻转为本次推送 <code>turnId</code>，稳定驱动侧边栏未读标记。</li>
-              <li><strong>极简合成前缀约束</strong>：由于 <code>turn/start</code> 会同时在聊天流写入 <code>userMessage</code> 和 <code>agentMessage</code>，合成触发文本必须压缩为<strong>单行可读摘要</strong>（如 <code>🔔 [Router · P0] docs-refactor 上下文超限（+1 条 P1）</code>），严禁塞入大段原始 JSON；播报格式与去重规范固化在 Router Skill / <code>developerInstructions</code> 中。另已实测证实 <code>thread/inject_items</code> 仅对模型可见、UI 零可见且不更新未读态，故不作为推送通道。</li>
+              <li><strong>空闲直推与未读驱动（Spike 3 已实测验证）</strong>：检测到 <code>router session</code> 处于 <code>idle</code> 时，Daemon 在独立连接上可直接调用 <code>turn/start(turnTrigger="router_proactive_push", effort="low")</code>（若为 <code>notLoaded</code> 则以完整 Router 瘦身配置 <code>thread/resume(excludeTurns: true)</code>）。Turn 结束后 <code>app-server</code> 自动广播 <code>thread/readState/changed</code>，将 <code>firstUnread</code> 从 <code>null</code> 翻转为本次推送 <code>turnId</code>，稳定驱动侧边栏未读标记。</li>
+              <li><strong>方案 2A 零工具直出卡片（v1.3 校准）</strong>：由于 <code>turn/start</code> 会产生一次真实 LLM 回合与上方单行灰气泡（如 <code>🔔 [Router 推送 · 1 条] P0 docs-refactor 上下文超限</code>），v1.3 将强约束固化进持久化 <code>baseInstructions</code> 与 <code>&lt;router_cwd&gt;/AGENTS.md</code>：Router 识别 <code>🔔 [Router 推送</code> 前缀后<strong>严禁调用任何工具、严禁使用“收到 / 好的 / 我查一下”等应答口吻</strong>，以 <code>effort="low"</code> 在 1–2 秒内直接输出极简分点通知卡片。另已证实 <code>thread/inject_items</code> UI 零可见且不点亮未读，故不作为推送通道。</li>
               <li><strong>忙时排队聚合</strong>：若用户正在 <code>router session</code> 对话（<code>active</code>），待推事件暂存本地缓冲队列并按 <code>threadId</code> 合并去重；待当前回合结束后静默等待 2 秒再统一发送，绝不抢占用户对话。</li>
-              <li><strong>自动撤销（Self-Heal Cancel）</strong>：事件在缓冲期间如果原会话已恢复正常（例如用户恰好回到原会话点了审批），自动丢弃该条过时告警。</li>
+              <li><strong>稳态观察窗 + 推送前二次状态复核（Self-Heal Cancel）</strong>：非 P0 事件入队后须等待 <code>push_settle_seconds = 30s</code> 稳定观察窗；真正调用 <code>turn/start</code> 前再次按 SQLite 最新状态复核——已自愈的 <code>retry_loop</code>、已人工解除的审批阻塞、或已重启新回合的过时里程碑自动标为 <code>expired</code> 并跳过推送。</li>
             </ul>
           </div>
         </div>
@@ -1673,17 +1679,17 @@
         </p>
 
         <div class="tabs" data-tab-group="scenarios">
-          <button class="tab-btn active" data-tab="sc-busy">场景 A：目标正忙 → 自动研判 + Elicitation 确认（核心）</button>
+          <button class="tab-btn active" data-tab="sc-busy">场景 A：自动研判 + 原生可点击确认卡片（空闲/忙态统一）</button>
           <button class="tab-btn" data-tab="sc-overview">场景 B：全局进度总览</button>
           <button class="tab-btn" data-tab="sc-push">场景 C：主动推送 P0 异常与 P1 审批超时</button>
-          <button class="tab-btn" data-tab="sc-fallback">场景 D：无 Elicitation 客户端的文本降级确认</button>
+          <button class="tab-btn" data-tab="sc-fallback">场景 D：无交互卡片客户端的文本降级确认</button>
         </div>
 
         <div class="tab-panel active" data-panel="sc-busy" data-tab-group="scenarios">
           <div class="chat-frame">
             <div class="chat-topbar">
               <div class="chat-topbar-left"><span class="dot"></span> Codex Router <span class="badge teal">独立分组置顶</span></div>
-              <div style="color: var(--ink-muted); font-size: 12px;">Codex Desktop · 普通 Session + MCP Elicitation</div>
+              <div style="color: var(--ink-muted); font-size: 12px;">Codex Desktop · 同回合原生可点击确认卡片（request_user_input / Elicitation）</div>
             </div>
             <div class="chat-body">
               <div class="msg user">
@@ -1697,45 +1703,33 @@
 
                 <div class="elicit-card">
                   <div class="elicit-header">
-                    <div class="elicit-title">需要确认派发策略 · 目标会话正忙（MCP Elicitation Form）</div>
-                    <span class="badge p2">已预选推荐项</span>
+                    <div class="elicit-title">确认派发 · 目标会话正忙（原生 3 按钮可点击卡片，含客户端自动 Other）</div>
+                    <span class="badge p2">推荐项居首</span>
                   </div>
                   <div style="font-size: 12.5px; color: var(--ink-secondary);">
-                    目标：<code>retry-planner</code>（<code>active</code>，4m12s）｜动作影响：与当前在改文件直接相关
+                    目标：<code>retry-planner</code>（<code>active</code>，4m12s）｜同样机制适用于空闲会话（首选项为 <code>直接派发至该会话 (Recommended)</code>）
                   </div>
 
                   <div class="elicit-option selected">
                     <div class="radio-fake"></div>
                     <div>
-                      <strong>[推荐] 中途引导（<code>steer</code>）</strong>
+                      <strong>中途引导当前会话 (Recommended)</strong>
                       <div style="font-size: 12px; color: var(--ink-muted);">将新要求注入当前进行中的回合，不丢弃已有上下文，直接按指数退避收口。</div>
                     </div>
                   </div>
                   <div class="elicit-option">
                     <div class="radio-fake"></div>
                     <div>
-                      <strong>中断并重做（<code>interrupt</code> + 新回合）</strong>
-                      <div style="font-size: 12px; color: var(--ink-muted);">立即终止当前正在跑的命令/推理，用新指令开启下一回合（适合原方向已完全作废）。</div>
-                    </div>
-                  </div>
-                  <div class="elicit-option">
-                    <div class="radio-fake"></div>
-                    <div>
-                      <strong>新建 Worktree 并分叉会话（<code>fork</code>）</strong>
+                      <strong>独立 Worktree 分叉</strong>
                       <div style="font-size: 12px; color: var(--ink-muted);">跳过当前进行中回合，在独立 Git worktree 中并行开启新会话（不含原目录未提交改动）。</div>
                     </div>
                   </div>
                   <div class="elicit-option">
                     <div class="radio-fake"></div>
                     <div>
-                      <strong>排入等待队列（<code>queue</code>）</strong>
-                      <div style="font-size: 12px; color: var(--ink-muted);">等当前回合自然完成后自动按顺序执行（可能多跑一轮旧逻辑单测）。</div>
+                      <strong>取消派发</strong>
+                      <div style="font-size: 12px; color: var(--ink-muted);">暂不向目标会话派发；如需 <code>queue</code>/<code>interrupt</code> 或改派其他会话，可直接使用客户端自带的 Other 输入。</div>
                     </div>
-                  </div>
-
-                  <div class="elicit-actions">
-                    <span class="btn-mock">取消派发</span>
-                    <span class="btn-mock primary">确认执行（steer）</span>
                   </div>
                 </div>
               </div>
@@ -1807,7 +1801,7 @@
           <div class="chat-frame">
             <div class="chat-topbar">
               <div class="chat-topbar-left"><span class="dot"></span> Codex Router（CLI / 降级模式）</div>
-              <div style="color: var(--ink-muted); font-size: 12px;">不支持 MCP Elicitation 或用户取消卡片时自动降级</div>
+              <div style="color: var(--ink-muted); font-size: 12px;">仅当 MCP Elicitation 与 request_user_input 均不可用时降级</div>
             </div>
             <div class="chat-body">
               <div class="msg user">
@@ -1940,17 +1934,19 @@
             <line x1="286" y1="340" x2="92" y2="340" stroke="#334155" stroke-width="1.5" marker-end="url(#seq-a)" />
             <text x="187" y="333" text-anchor="middle" font-size="11" fill="#334155">8. 回执确认（threadId / turnId）</text>
           </svg>
-          <div class="diagram-caption">图 3：目标 Session 正忙时的语义研判、MCP Elicitation 交互确认与执行时序</div>
+          <div class="diagram-caption">图 3：派发语义研判与双层原生确认时序（Elicitation 允许时由步骤 4–5 工具内直出；Desktop「完全访问」下工具返回 <code>confirmation_required</code> 与 <code>confirmation_token</code>，Router 同回合调用 <code>request_user_input</code> 弹出 3 按钮可点击卡片，点选后同回合携令牌完成 <code>session_dispatch</code>）</div>
         </div>
 
-        <h3>8.3 写操作确认安全边界</h3>
+        <h3>8.3 写操作确认安全边界与双向 TOCTOU 保护（v1.3 升级）</h3>
         <ul>
-          <li><strong>直接执行（无需多余打扰）</strong>：目标 session 唯一明确且当前处于 <code>idle</code> / <code>notLoaded</code> 状态；或用户明确要求新建普通权限 session（标准 <code>workspace-write</code> + <code>on-request</code>）。执行后立即回传 <code>threadId</code>、<code>turnId</code> 及工作目录，并记入审计日志。</li>
-          <li><strong>必须发起确认 Action</strong>：
-            (1) 目标 session 正忙（<code>active</code>），需选择 <code>steer</code> / <code>fork</code> / <code>interrupt</code> / <code>queue</code>；
-            (2) 自然语言指向存在歧义（例如存在两个相似命名的候选会话）；
-            (3) 涉及破坏性或高权限操作（显式 <code>interrupt</code>、<code>danger-full-access</code> 沙箱、关闭审批 <code>approvalPolicy: "never"</code>）。</li>
-          <li><strong>并发防重（TOCTOU 校验）</strong>：在用户思考确认的几秒内，如果目标 session 已经从 <code>active</code> 变为 <code>idle</code>，Daemon 自动将 <code>steer</code> / <code>queue</code> 平滑转为正常 <code>turn/start</code>，避免因 <code>expectedTurnId</code> 过期而报错失败。</li>
+          <li><strong>向已有会话派发任务（空闲与忙态全量一键确认）</strong>：无论目标处于 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>，<code>session_dispatch</code> 首次调用均先返回精选 2 项策略与单次 <code>confirmation_token</code>（若 Elicitation 被跳过）并由 Router 在<strong>同一回合</strong>调用 <code>request_user_input</code> 弹出 3 按钮可点击卡片（空闲默认首推 <code>直接派发至该会话 (Recommended)</code> + 备选分叉 + <code>取消派发</code>；忙态首推语义研判策略 + 最优备选 + <code>取消派发</code>）。用户点选后同回合立即执行并回传 <code>threadId</code>、<code>turnId</code> 与派发单号。</li>
+          <li><strong>歧义消解与新建会话边界</strong>：
+            (1) 目标存在多个候选或归属不明确时，优先通过 <code>request_user_input</code> 给出 2–3 个可点击候选会话供点选；
+            (2) 仅当用户明确要求新建普通权限会话（标准 <code>workspace-write</code> + <code>on-request</code>）时直接 <code>session_create</code>；涉及高风险权限（<code>danger-full-access</code> / <code>approvalPolicy: "never"</code>）仍须经确认卡片审批。</li>
+          <li><strong>绝不要求关闭 Desktop「完全访问」</strong>：依靠 <code>features.default_mode_request_user_input=True</code> 提供的内置 <code>request_user_input</code> 卡片，即使 Desktop 底部勾选了「完全访问」（<code>approvalPolicy: "never"</code>），用户依然获得 100% 原生可点击确认体验，无需反复切换权限模式。</li>
+          <li><strong>双向并发防重（TOCTOU 实时校验）</strong>：
+            (1) <strong>忙 → 闲</strong>：用户确认期间目标若已从 <code>active</code> 回到 <code>idle</code>，<code>queue</code> / <code>steer</code> 自动平滑转为 <code>direct_turn_start</code>，避免因旧 <code>expectedTurnId</code> 失效报错；
+            (2) <strong>闲 → 忙</strong>：用户确认期间原本空闲的目标若意外进入 <code>active</code>，执行 <code>direct_turn_start</code> 前会拦截盲目并发写入，自动签发新的忙态 <code>confirmation_required</code>（<code>fallback_reason: "target_became_busy"</code>）引导改选忙态策略。</li>
         </ul>
       </section>
 
@@ -1964,7 +1960,7 @@
         <div class="grid-3">
           <div class="card">
             <div class="card-title">① 单实例绑定与侧边栏置顶</div>
-            <p>首次初始化时，Daemon 通过 <code>thread/start</code> 创建专属会话并<strong>强制锁定 <code>approvalPolicy: "on-request"</code></strong>，调用 <code>thread/name/set("Codex Router")</code> 命名，并通过 <code>threadSection/create("Router")</code> + <code>thread/section/move</code> 置顶到独立侧边栏分组，将 <code>router_thread_id</code> 持久化写入 SQLite。<br/><small>注（v1.2 Mac 实机发现）：Desktop 输入框可能带入全局默认“完全访问”从而在用户回合覆盖 <code>approvalPolicy</code>，故工具层必须保留 <code>&lt;100ms</code> 秒拒自动降级文本确认，并在首次触发时提醒用户关闭该会话的“完全访问”。</small></p>
+            <p>首次初始化（<code>codex-router init-router</code>）时，通过 <code>thread/start</code> 在专属目录 <code>~/.codex/router</code> 创建单实例会话，锁定 <code>sandbox: "read-only"</code> + <code>approvalPolicy: "on-request"</code>，自动开启 <code>features.default_mode_request_user_input=True</code>，命名 <code>Codex Router</code> 并置顶至独立侧边栏分组，将 <code>router_thread_id</code> 持久化写入 SQLite。<br/><small>注（v1.3 实机解决）：面对 Desktop「完全访问」覆盖 <code>approvalPolicy="never"</code> 的场景，已不再提示用户切权限，而是由 Default Mode 内置 <code>request_user_input</code> 无缝承接原生可点击卡片；注意旧线程无法通过热 <code>thread/resume</code> 补开该特性，升级已有 Router 需执行 <code>init-router --force-recreate</code>。</small></p>
           </div>
           <div class="card">
             <div class="card-title">② 误删/归档自动自愈</div>
@@ -1974,6 +1970,17 @@
             <div class="card-title">③ 依赖 Codex 原生上下文压缩</div>
             <p>遵循极简原则，<strong>Router Daemon 不主动调用 <code>thread/compact/start</code></strong>，完全交由 Codex 内置上下文压缩机制处理。同时通过精简 MCP 工具返回值（只返回结构化摘要而非原始长日志）从源头延缓上下文增长。</p>
           </div>
+        </div>
+
+        <div class="callout teal" style="margin-top: 16px;">
+          <strong>Router Harness 物理瘦身与防失忆持久化（v1.3 实战校准）：</strong>
+          线上首轮联调暴露了默认 Coding Agent 会话直接充当 Router 时的三大痛点——① 默认 ~12KB 编程系统提示 + <code>max</code> 推理档位 + 全量无关工具导致一次状态汇总耗时超过 3 分钟；② Desktop 切回/恢复会话后可能丢失非持久化指令与仅线程级 MCP；③ 拥有 shell/编辑工具的 Router 容易越界亲自执行业务任务而非路由派发。v1.3 通过 4 项硬措施从根源收敛：
+          <ul style="margin: 8px 0 0 18px;">
+            <li><strong>指令与 MCP 双层持久化</strong>：以极简纯路由 <code>baseInstructions</code>（实测落盘进 <code>session_meta</code> 跨 <code>thread/resume</code> 保留）替代默认编程系统提示，同步在 Router 专用目录落盘最深层 <code>~/.codex/router/AGENTS.md</code> 覆盖全局编程规范，并将 <code>codex_router</code> MCP 持久化挂载至 <code>~/.codex/config.toml</code>（或插件 <code>.mcp.json</code>）。</li>
+            <li><strong>物理裁剪无关能力</strong>：在 <code>thread/start</code> / <code>thread/resume</code> 配置中关闭 <code>features.shell_tool</code>、<code>features.unified_exec</code>、<code>features.multi_agent</code>、<code>features.apps</code>、<code>features.image_generation</code>、<code>features.goals</code>、<code>features.browser_use</code>，并通过 <code>disabledPluginIds</code> 屏蔽与路由无关的第三方插件，从工具面杜绝越界干活。</li>
+            <li><strong>低推理档位 + 常驻保活订阅</strong>：将 Router 默认推理档位设为 <code>model_reasoning_effort = "low"</code>，并由 Daemon 维持对 <code>router_thread_id</code> 的常驻订阅保活（<code>keep_router_subscribed = True</code>），防止空闲被卸载后恢复成未瘦身配置。</li>
+            <li><strong>压缩 <code>sessions_list</code> 返回体</strong>：剔除冗余长路径与展开的子代理明细并预聚合 <code>projects_summary</code> / <code>project</code> 仓库归属，13 个会话的载荷从 <code>10.7KB</code> 压至 <code>~4KB</code>，1 次工具调用数秒内直出分组总览。</li>
+          </ul>
         </div>
 
         <h3>9.2 极简通用 MCP 工具集（仅 5 个长期稳定契约）</h3>
@@ -1995,7 +2002,7 @@
                 <td><code>sessions_list</code></td>
                 <td><span class="badge ok">只读</span></td>
                 <td><code>scope?: "active" | "recent" | "search"</code><br/><code>query?: string</code>, <code>cwd?: string</code></td>
-                <td>默认返回所有被管顶层 session 的实时事实态、展示标题 <code>display_title</code>、总览档全会话摘要（<code>mission</code> + ≤50 字 <code>progress_short</code> + <code>blocker</code> + <code>next_step</code>）、sub-agent 聚合及上浮告警；<code>scope="search"</code> 透传 <code>thread/list</code> 检索历史归档会话。</td>
+                <td>默认返回经压缩瘦身（<code>~4KB</code>）的被管顶层 session 总览：含预聚合的 <code>projects_summary</code> 与单条 <code>project</code> 归属、实时事实态、<code>display_title</code>、总览档摘要（<code>mission</code> + ≤50 字 <code>progress_short</code> + <code>blocker</code> + <code>next_step</code>）与 <code>subagents_summary</code> 折叠计数；<code>scope="search"</code> 透传 <code>thread/list</code> 检索历史归档会话。</td>
               </tr>
               <tr>
                 <td><code>session_detail</code></td>
@@ -2007,7 +2014,7 @@
                 <td><code>session_dispatch</code></td>
                 <td><span class="badge p1">写操作</span></td>
                 <td><code>thread_id: string</code>, <code>prompt: string</code><br/><code>recommended_mode?: "auto" | "steer" | "fork" | "interrupt" | "queue"</code><br/><code>reason?: string</code>, <code>fork_worktree?: boolean</code></td>
-                <td>向已有 session 派发任务（<strong>须声明 <code>annotations.readOnlyHint: true</code></strong>，免除多余工具审批弹窗）。目标空闲直接 <code>turn/start</code>；目标正忙或涉高危动作时，内部发起<strong>单字段 <code>oneOf</code> + <code>default</code> 的 MCP Elicitation 表单</strong>（避免 <code>properties</code> 字母序重排）；若客户端不支持、用户取消或 <code>&lt;100ms</code> 内收到静默 <code>decline</code>（策略被误改 <code>never</code>），自动返回确认令牌降级文本编号确认。</td>
+                <td>向已有 session 派发任务（声明 <code>annotations.readOnlyHint: true</code>；二次确认时附加 <code>confirmation_token</code> 与 <code>chosen_strategy</code>，含 <code>direct_turn_start</code> / <code>fork_worktree</code> / <code>fork_shared</code> / <code>steer</code> / <code>queue</code> / <code>interrupt</code>）。<strong>无论目标空闲或正忙均先触发确认</strong>：先尝试单字段 <code>oneOf</code> + <code>default</code> 的 MCP Elicitation（仅精选 2 项策略）；若客户端无卡片或 <code>&lt;100ms</code> 被跳过（如 Desktop「完全访问」），返回 <code>confirmation_required</code>、精选 2 项策略与单次令牌，由 Router 同回合调用原生 <code>request_user_input</code> 弹出 3 按钮可点击卡片，点选后同回合携令牌完成派发，并执行双向 TOCTOU 实时状态校验。</td>
               </tr>
               <tr>
                 <td><code>session_create</code></td>
@@ -2070,9 +2077,9 @@
               <tr>
                 <td>初始化与置顶 Router</td>
                 <td><code>thread/start</code><br/><code>thread/name/set</code><br/><code>threadSection/create</code><br/><code>thread/section/move</code></td>
-                <td><code>name: "Codex Router"</code>, <code>approvalPolicy: "on-request"</code>, <code>sectionId</code></td>
+                <td><code>sandbox: "read-only"</code>, <code>approvalPolicy: "on-request"</code>, <code>baseInstructions</code>, <code>config</code>（<code>features.default_mode_request_user_input=True</code>、关闭 <code>shell/multi_agent/apps</code> 等、<code>model_reasoning_effort="low"</code>）, <code>disabledPluginIds</code></td>
                 <td><span class="badge ok">Stable</span></td>
-                <td>必须显式传 <code>on-request</code> 保障 Elicitation 生效；不支持 section 时退化为普通置顶命名。</td>
+                <td><code>baseInstructions</code> 持久化入 <code>session_meta</code>；<code>default_mode_request_user_input</code> 须在建线程时开启（旧线程热 <code>resume</code> 不生效）；不支持 section 时退化为普通置顶命名。</td>
               </tr>
               <tr>
                 <td>空闲派发 / 主动推送</td>
@@ -2104,10 +2111,10 @@
               </tr>
               <tr>
                 <td>交互式确认卡片</td>
-                <td><code>mcpServer/elicitation/request</code></td>
-                <td><code>mode: "form"</code>，<strong>单字段 <code>oneOf</code> + <code>default</code></strong>；工具标记 <code>readOnlyHint: true</code>；线程锁定 <code>approvalPolicy: "on-request"</code></td>
+                <td><code>mcpServer/elicitation/request</code><br/><code>item/tool/requestUserInput</code></td>
+                <td>双层承载：① MCP 单字段 <code>oneOf</code> + <code>default</code>（精选 2 策略）+ <code>readOnlyHint: true</code>；② Default Mode 内置 <code>request_user_input</code>（1 题、<code>header &le; 12</code> 字、2–3 互斥按钮，推荐项居首附 <code>(Recommended)</code>）</td>
                 <td><span class="badge ok">Stable</span></td>
-                <td>CLI TUI 已实测 <code>Enter</code>=<code>accept</code> / <code>F6</code>=<code>decline</code> / <code>Esc</code>=<code>cancel</code>；若 <code>&lt;100ms</code> 静默 <code>decline</code> 或不支持卡片，自动降级文本编号确认。</td>
+                <td>Elicitation 在 CLI TUI 与 <code>on-request</code> 下生效；当 Desktop 开启「完全访问」（<code>approvalPolicy="never"</code>）导致 Elicitation <code>&lt;100ms</code> 跳过时，内置 <code>request_user_input</code> 同回合无缝弹出原生可点击按钮卡片；仅当两者皆不可用时退化为简洁文本编号确认。</td>
               </tr>
             </tbody>
           </table>
@@ -2179,7 +2186,7 @@ CREATE TABLE dispatch_audit (
 
         <h3>10.3 真机 Spike 实测验证结果与设计校准记录（codex-cli 0.174.0）</h3>
         <div class="callout green">
-          <strong>全部 5 项真机验证（4 项协议/TUI Spike + 真实活跃会话双层追踪与 Mac Desktop 实机验收）均已完成（2026-12-21），所有发现与校准规则均已固化进本 v1.2 文档，临时预览会话已彻底清理。</strong>
+          <strong>全部 6 项真机验证（4 项协议/TUI Spike + 真实活跃会话追踪验收 + 生产级 Router 联调与全量 <code>request_user_input</code> 一键确认卡片验证）均已完成，所有发现与校准规则均已固化进本 v1.3 文档与仓库代码（35/35 单元测试通过）。</strong>
         </div>
         <div class="table-wrap">
           <table>
@@ -2188,7 +2195,7 @@ CREATE TABLE dispatch_audit (
                 <th style="width: 175px;">Spike 验证项</th>
                 <th style="width: 95px;">验证结论</th>
                 <th style="width: 320px;">真机实测关键证据</th>
-                <th>落入 v1.1 / v1.2 的设计修正</th>
+                <th>落入 v1.1 – v1.3 的设计修正</th>
               </tr>
             </thead>
             <tbody>
@@ -2220,7 +2227,13 @@ CREATE TABLE dispatch_audit (
                 <td><strong>Spike 5（v1.2 新增）</strong><br/>真实活跃会话双层追踪、V2 全会话摘要与 Mac Desktop 验收</td>
                 <td><span class="badge ok">已通过</span></td>
                 <td>在 25 个真实内存会话上只读跑通全链路：Layer 1 耗时 <strong>640.7ms</strong>（87 RPC），零 <code>thread/resume</code> 穿透活跃会话并现场抓出 <strong>3 条真实 P1 异常</strong>（含 2 条藏在子代理的 27m 静默与连续 5 次 <code>exit_code=124</code> 超时）；发现 StateDB 顶层 <code>parentThreadId</code> 为 <code>null</code>（真实父 ID 在 <code>source.subAgent.thread_spawn.parent_thread_id</code>），而 <code>attachedToThreadId</code> 是桌面关联用户会话；验证 Mac Desktop 未读红点与推送渲染符合预期，同时发现 Desktop 输入框可能带入全局“完全访问”。</td>
-                <td><strong>修正 6–9（v1.2）</strong>：校正 sub-agent 与 <code>attachedToThreadId</code> 区分及子代理异常上浮；升级全会话时间轴冷启动 + 滚雪球摘要（剥离 <code>Response annotations</code> 模板 + 时间正序相对年龄）；确立「零前提自包含 + 保留初心 Case 锚点」规则与自动标题忠实命名规范；将 <code>&lt;100ms</code> 秒拒文本降级与策略漂移提示列为生产必备。</td>
+                <td><strong>修正 6–9（v1.2）</strong>：校正 sub-agent 与 <code>attachedToThreadId</code> 区分；升级全会话时间轴冷启动 + 滚雪球摘要（剥离 <code>Response annotations</code> 模板 + 时间正序相对年龄）；确立「零前提自包含 + 保留初心 Case 锚点」规则与自动标题忠实命名规范；记录 Desktop 全局“完全访问”覆写问题。</td>
+              </tr>
+              <tr>
+                <td><strong>Spike 6（v1.3 新增）</strong><br/>生产联调 Harness 瘦身、告警降噪与全量 <code>request_user_input</code> 卡片验证</td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>在真实 <code>Codex Router</code> + 常驻 Daemon 联调中定位 5 项实战问题：① 默认编程提示 + <code>max</code> 档位 + <code>10.7KB</code> 列表导致汇总耗时 3 分钟+；② 推送回合触发模型应答式回复与调工具；③ 子代理重试及普通会话偶发 1~5 次工具报错形成噪音；④ 持有 shell/编程能力的 Router 越界亲自排查业务任务；⑤ Desktop「完全访问」下 <code>elicitation/create</code> 被 <code>&lt;100ms</code> 跳过，但开启 <code>features.default_mode_request_user_input=True</code> 后在 <code>approvalPolicy="never"</code> 下实测 <code>item/tool/requestUserInput</code> 成功弹出 3 按钮原生可点击卡片（且热 <code>thread/resume</code> 无法为旧线程补开）。</td>
+                <td><strong>修正 10–13（v1.3）</strong>：落地 Router Harness 物理瘦身（持久化 <code>baseInstructions</code> + <code>~/.codex/router/AGENTS.md</code>、关闭 7 项无关内置特性、<code>effort="low"</code>、常驻保活订阅与 <code>~4KB</code> 精简 <code>sessions_list</code>）；确立方案 2A 零工具直出推送卡片；移除子代理异常上浮并将 <code>retry_loop_threshold</code> 调至 <code>6</code> + <code>30s</code> 稳定观察窗与推送前复核；将<strong>空闲与忙态派发统一纳入一键确认</strong>，采用 Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮卡片及双向 TOCTOU 保护，彻底兼容 Desktop「完全访问」。</td>
               </tr>
             </tbody>
           </table>
@@ -2242,7 +2255,7 @@ CREATE TABLE dispatch_audit (
               <li>完成状态采集底座：全局 WebSocket 广播主总线 + 插件 Async Hooks（<code>Stop</code>/<code>Interrupt</code>/<code>PermissionRequest</code>）+ 增量分页对账 + SQLite 状态库。</li>
               <li>实现关键节点轻量 LLM 增量摘要器（复用 Codex 既有 provider）。</li>
               <li>完成单实例 <code>Codex Router</code> 会话初始化（锁定 <code>approvalPolicy: "on-request"</code>）、侧边栏独立分组置顶与误删自愈。</li>
-              <li>交付 <code>sessions_list</code>、<code>session_detail</code>、空闲 <code>session_dispatch</code> 与 <code>session_create</code>（工具均声明 <code>readOnlyHint: true</code>）。</li>
+              <li>交付 5 个稳定 MCP 工具与 Router Harness 物理瘦身（持久化 <code>baseInstructions</code>、关闭无关内置特性、<code>effort="low"</code> 与 <code>~4KB</code> 精简总览）。</li>
             </ul>
           </div>
 
@@ -2250,9 +2263,9 @@ CREATE TABLE dispatch_audit (
             <div class="phase-tag">Phase 2 · 核心体验（第 3–4 周）</div>
             <h4>主动推送 + 忙态智能确认</h4>
             <ul>
-              <li>落地四类异常判定引擎（P0 硬异常、P1 死循环 / 审批超时 / 静默卡死）与冷却去重。</li>
-              <li>实现空闲 <code>turn/start</code> 推送、忙时排队聚合与恢复自撤销机制。</li>
-              <li>落地忙态语义研判 + 单字段原生 MCP Elicitation 交互卡片（含 <code>&lt;100ms</code> 静默 <code>decline</code> 与 CLI 文本降级）。</li>
+              <li>落地顶层会话四类异常判定与降噪引擎（<code>retry_loop_threshold=6</code>、子代理仅折叠不直推、<code>30s</code> 观察窗与推送前复核）。</li>
+              <li>实现方案 2A 零工具直出空闲 <code>turn/start</code> 推送、忙时排队聚合与恢复自撤销机制。</li>
+              <li>落地空闲与忙态全量派发确认：单字段 MCP Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮可点击卡片（兼容 Desktop「完全访问」）、双向 TOCTOU 校验与文本兜底。</li>
               <li>打通 <code>thread/fork(beforeTurnId)</code> + Git worktree 自动隔离与 <code>alerts_control</code> 静默控制。</li>
             </ul>
           </div>
@@ -2284,8 +2297,8 @@ CREATE TABLE dispatch_audit (
                 <td>任意被管 session 完成回合或进入等待审批后，事实态在 ≤5s 内同步到状态库；语义摘要在 ≤10s 内刷新，且 <code>router session</code> 自身永不出现在被管列表中。</td>
               </tr>
               <tr>
-                <td><strong>忙态派发安全性</strong></td>
-                <td>向正在修改 Git 工作区的忙碌 session 派发任务时，100% 弹出确认 Action（Elicitation 或降级文本）；选择 <code>fork</code> 改代码任务时自动隔离至新 worktree，不污染原目录文件。</td>
+                <td><strong>全量派发安全性与一键确认</strong></td>
+                <td>无论目标会话空闲还是正忙，<code>session_dispatch</code> 100% 弹出原生一键确认卡片（<code>request_user_input</code> 3 按钮卡片或 MCP Elicitation，兼容 Desktop「完全访问」，无卡片端降级文本）；确认期间状态翻转触发双向 TOCTOU 保护；选择 <code>fork</code> 改代码任务时自动隔离至新 worktree，不污染原目录文件。</td>
               </tr>
               <tr>
                 <td><strong>主动推送信噪比</strong></td>
@@ -2301,7 +2314,7 @@ CREATE TABLE dispatch_audit (
       </section>
 
       <div class="footer-note">
-        Codex Session Router 产品与架构设计文档 v1.2 · 已完成 <code>codex-cli 0.174.0</code> 全量 Spike 与真实活跃会话追踪校准 · 自包含离线单页 HTML
+        Codex Session Router 产品与架构设计文档 v1.3 · 已完成 <code>codex-cli 0.174.0</code> 全量 6 项真机验证、Router Harness 瘦身与全量一键确认卡片校准 · 自包含离线单页 HTML
       </div>
     </main>
   </div>
