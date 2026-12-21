@@ -323,6 +323,9 @@ class RouterMcpServerTest(unittest.TestCase):
         self.assertEqual(fallback_res["status"], "confirmation_required")
         self.assertEqual(fallback_res["fallback_reason"], "fast_decline_policy_override")
         self.assertIn("policy_drift_warning", fallback_res)
+        self.assertEqual(len(fallback_res["options"]), 2)
+        self.assertEqual(fallback_res["options"][0]["strategy"], "steer")
+        self.assertTrue(fallback_res["options"][0]["recommended"])
         token = fallback_res["confirmation_token"]
 
         # 用户回复确认后携带令牌二次调用，直接命中 turn/steer
@@ -392,8 +395,51 @@ class RouterMcpServerTest(unittest.TestCase):
         self.assertEqual(acked["acked_count"], 1)
 
     def test_idle_dispatch_direct_and_not_loaded_resumes_first(self) -> None:
-        """空闲已加载直接 turn/start；notLoaded 先 thread/resume 再 turn/start。"""
+        """空闲/notLoaded 派发同样先要求确认（推荐 direct_turn_start 居首），确认后再按需 resume 并 turn/start。"""
         fake_app = FakeAppClient(target_status="notLoaded", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        first_res = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "跑一遍完整单测",
+            },
+        )
+        self.assertEqual(first_res["status"], "confirmation_required")
+        self.assertFalse(first_res["is_busy"])
+        self.assertEqual(first_res["default_strategy"], "direct_turn_start")
+        self.assertEqual(len(first_res["options"]), 2)
+        self.assertEqual(first_res["options"][0]["strategy"], "direct_turn_start")
+        self.assertTrue(first_res["options"][0]["recommended"])
+        # 确认前绝不擅自触发 thread/resume 或 turn/start
+        self.assertNotIn("turn/start", [method for method, _ in fake_app.calls])
+
+        res = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "跑一遍完整单测",
+                "confirmation_token": first_res["confirmation_token"],
+                "chosen_strategy": "direct_turn_start",
+            },
+        )
+        self.assertEqual(res["status"], "dispatched")
+        self.assertEqual(res["strategy"], "direct_turn_start")
+        self.assertEqual(res["confirmation_mode"], "text_fallback")
+        called_methods = [method for method, _ in fake_app.calls]
+        self.assertIn("thread/resume", called_methods)
+        self.assertLess(
+            called_methods.index("thread/resume"), called_methods.index("turn/start")
+        )
+
+    def test_busy_dispatch_respects_explicit_fork_worktree_false_and_curates_options(self) -> None:
+        """在 Git 仓库下显式传 recommended_mode=fork 且 fork_worktree=False 时，必须推荐 fork_shared 并仅返回 2 项精选选项。"""
+        fake_app = FakeAppClient(target_status="active", target_cwd=str(self.repo_dir))
         server = RouterMcpServer(
             self.config,
             store=self.store,
@@ -404,17 +450,54 @@ class RouterMcpServerTest(unittest.TestCase):
             "session_dispatch",
             {
                 "thread_id": "target-busy-0001",
-                "prompt": "跑一遍完整单测",
+                "prompt": "只读核查线上旧 AK 使用情况",
+                "recommended_mode": "fork",
+                "fork_worktree": False,
+                "reason": "只读排查任务，共享目录分叉最快且不干扰原会话",
             },
         )
-        self.assertEqual(res["status"], "dispatched")
-        self.assertEqual(res["strategy"], "direct_turn_start")
-        self.assertEqual(res["confirmation_mode"], "none")
-        called_methods = [method for method, _ in fake_app.calls]
-        self.assertIn("thread/resume", called_methods)
-        self.assertLess(
-            called_methods.index("thread/resume"), called_methods.index("turn/start")
+        self.assertEqual(res["status"], "confirmation_required")
+        self.assertTrue(res["is_busy"])
+        self.assertEqual(res["default_strategy"], "fork_shared")
+        self.assertEqual(
+            [opt["strategy"] for opt in res["options"]],
+            ["fork_shared", "steer"],
         )
+        self.assertTrue(res["options"][0]["recommended"])
+        self.assertFalse(res["options"][1]["recommended"])
+
+    def test_idle_dispatch_target_became_busy_reprompts_instead_of_overwriting(self) -> None:
+        """用户确认等待期间若空闲目标突变为 active，拒绝盲目 direct_turn_start 并改发忙态确认。"""
+        fake_app = FakeAppClient(target_status="idle", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        first_res = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "补充告警规则单测",
+            },
+        )
+        self.assertEqual(first_res["default_strategy"], "direct_turn_start")
+        # 模拟用户在点击前目标会话突然转为运行中
+        fake_app.target_status = "active"
+        second_res = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "补充告警规则单测",
+                "confirmation_token": first_res["confirmation_token"],
+                "chosen_strategy": "direct_turn_start",
+            },
+        )
+        self.assertEqual(second_res["status"], "confirmation_required")
+        self.assertEqual(second_res["fallback_reason"], "target_became_busy")
+        self.assertTrue(second_res["is_busy"])
+        self.assertNotIn("turn/start", [method for method, _ in fake_app.calls])
 
     def test_high_risk_session_create_downgrades_safely_via_elicitation(self) -> None:
         """申请 danger-full-access 时弹出单字段确认，选择 downgrade_safe 自动降级安全沙箱。"""

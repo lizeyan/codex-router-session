@@ -14,17 +14,17 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 - **单会话详情（`session_detail`）**：仅当用户追问某个具体会话时，再展开 `progress_detail`、`session_glossary` 术语对照、近期时间正序轨迹、排队任务与 Git 工作区脏状态。
 - **禁止泄露未解释黑话**：任何向用户呈现的回复都必须自包含、不依赖打开原会话上下文；保留用户开篇点名的初心 Case 锚点（如 `ACC CPU`、`黑屏规则`），但避免直接堆砌裸 commit hash 或未经解释的集群代号。
 
-## 2. 跨会话任务派发与忙态确认规则
+## 2. 跨会话任务派发与一键确认规则（空闲与忙态统一生效）
 
-- 派发前先通过 `sessions_list` / `session_detail` 确认目标会话唯一性与当前状态；若目标存在歧义，先向用户列出候选会话确认，不擅自猜测。
-- **目标空闲**：直接调用 `session_dispatch`，执行后回传简洁的任务凭证（目标标题、短 ID、新回合 ID）。
-- **目标正忙（`active`）**：用户下发新任务通常不希望默默排队。请先研判语义与工作区 Git 状态，并在调用 `session_dispatch` 时填入 `recommended_mode` 与 `reason`：
+- 派发前先通过 `sessions_list` / `session_detail` 确认目标会话唯一性与当前状态；若目标存在多个候选或归属不明确，优先用 `request_user_input` 给出 2~3 个可点击候选会话请用户点选，不擅自猜测。
+- **无论目标空闲（`idle` / `notLoaded`）还是正忙（`active`）**：首次调用 `session_dispatch` 前均由 Agent 自动研判 `recommended_mode` 与 `reason`（空闲默认 `auto`；忙态按语义研判）：
   - 新任务修改/纠偏正在做的事 → 推荐 `steer`
   - 新任务是独立改代码且不依赖原会话未提交改动 → 推荐 `fork` + `fork_worktree: true`（提示不包含原会话未提交改动）
   - 新任务是只读调研/排查 → 推荐 `fork` + `fork_worktree: false`
   - 新任务明确依赖当前未提交改动落盘后再做 → 推荐 `queue`
   - 原任务已跑偏或作废 → 推荐 `interrupt`
-- **确认卡片与文本兜底**：`session_dispatch` 会自动发起原生单字段 MCP Elicitation 确认卡片。若工具返回 `status: "confirmation_required"`（客户端不支持卡片、用户取消或 `<100ms` 策略覆写秒拒），请完整展示返回里的编号选项与 `policy_drift_warning`（若有），待用户回复编号后再携带 `confirmation_token` 与 `chosen_strategy` 重新调用 `session_dispatch`。
+- **原生可点击确认卡片（首选）与文本兜底**：`session_dispatch` 会先尝试单字段 MCP Elicitation；若返回 `status: "confirmation_required"`（例如客户端处于「完全访问」导致 Elicitation 被 `<100ms` 跳过），**立刻在当前回合调用 `request_user_input`** 弹出 2~3 个可点击按钮（推荐策略放第 1 项并附 ` (Recommended)`、次优策略放第 2 项、`取消派发` 放第 3 项，不手写 `Other`）。用户点选后，**在同一回合内**携 `confirmation_token` 与 `chosen_strategy` 再次调用 `session_dispatch` 完成派发并回传任务凭证。
+- 绝不提示用户关闭「完全访问」或切回按需审批；仅当 `request_user_input` 不可用时再降级为简洁 2~3 项编号文本确认。
 
 ## 3. 新建会话自动标题规范（`session_create`）
 

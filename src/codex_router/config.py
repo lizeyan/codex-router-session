@@ -70,4 +70,6 @@ class RouterConfig:
     router_default_effort: str = "low"
     router_disable_shell: bool = True
     router_disable_extra_features: bool = True
+    # 在 Default Mode 下开启原生 request_user_input 可点击确认卡片，不受 Desktop「完全访问」覆盖影响
+    router_enable_request_user_input: bool = True
     keep_router_subscribed: bool = True

@@ -130,6 +130,7 @@ class RouterSessionManagerTest(unittest.TestCase):
         self.assertFalse(start_calls[0]["config"]["features.unified_exec"])
         self.assertFalse(start_calls[0]["config"]["features.multi_agent"])
         self.assertFalse(start_calls[0]["config"]["features.apps"])
+        self.assertTrue(start_calls[0]["config"]["features.default_mode_request_user_input"])
         self.assertEqual(start_calls[0]["config"]["model_reasoning_effort"], "low")
 
         # 自动落盘 <router_cwd>/AGENTS.md 并通过 thread/settings/update 禁用无关插件
@@ -220,6 +221,7 @@ class RouterSessionManagerTest(unittest.TestCase):
         self.assertEqual(len(resume_calls), 1)
         self.assertTrue(resume_calls[0]["excludeTurns"])
         self.assertFalse(resume_calls[0]["config"]["features.shell_tool"])
+        self.assertTrue(resume_calls[0]["config"]["features.default_mode_request_user_input"])
         self.assertNotIn("mcp_servers.codex_router.command", resume_calls[0]["config"])
 
 

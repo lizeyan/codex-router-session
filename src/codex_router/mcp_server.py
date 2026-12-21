@@ -3,8 +3,9 @@
 暴露设计文档 v1.2 第 9.2 节定义的 5 个长期稳定工具：
 1. sessions_list   ：从本地 SQLite WAL 读取被管顶层会话总览（scope=search 时按需查询 app-server 历史会话）。
 2. session_detail  ：返回单会话完整详版摘要、术语表、近期轨迹、排队任务与 Git 工作区脏状态。
-3. session_dispatch：空闲直推；忙态或高危动作先发起单字段 oneOf+default MCP Elicitation 确认，
-                     支持客户端无 Elicitation / 用户取消 / <100ms 秒拒（approvalPolicy=never）自动降级文本令牌确认。
+3. session_dispatch：空闲与忙态均统一先确认再派发，优先尝试单字段 oneOf+default MCP Elicitation，
+                     当客户端无 Elicitation 或 <100ms 秒拒（如 Desktop「完全访问」）时返回 2 项精选策略与
+                     confirmation_token，交由 Router 同回合触发原生 request_user_input 可点击确认卡片。
 4. session_create  ：新建受管会话并写入 router_auto 标题，可选隔离 Git worktree，高危权限经 Elicitation 确认。
 5. alerts_control  ：查询、确认（ack）、临时静默（mute）或取消静默（unmute）会话告警。
 
@@ -44,14 +45,38 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_PROTOCOL_VERSION = "2025-11-25"
 CONFIRMATION_TOKEN_TTL_SECONDS = 600
 
+DISPATCH_STRATEGY_LABELS: dict[str, str] = {
+    "direct_turn_start": "直接派发至该会话（direct_turn_start）— 立即启动新回合执行",
+    "fork_worktree": "新建 Git Worktree 分叉（fork_worktree）— 并行隔离改代码",
+    "fork_shared": "共享当前目录分叉（fork_shared）— 仅适合只读排查/调研",
+    "steer": "中途引导当前会话（steer）— 调整进行中的方向",
+    "queue": "末尾排队等待（queue）— 等当前回合结束后顺序执行",
+    "interrupt": "打断当前任务重来（interrupt）— 立刻停止当前回合",
+}
+DISPATCH_SHORT_LABELS: dict[str, str] = {
+    "direct_turn_start": "直接派发至该会话",
+    "fork_worktree": "独立 Worktree 分叉",
+    "fork_shared": "共享目录分叉",
+    "steer": "中途引导当前会话",
+    "queue": "末尾排队等待",
+    "interrupt": "打断当前任务重来",
+}
+DISPATCH_SHORT_DESCRIPTIONS: dict[str, str] = {
+    "direct_turn_start": "在原会话立即启动新回合执行，延续既有上下文。",
+    "fork_worktree": "新建隔离 Git worktree 分叉执行，不干扰原会话改动。",
+    "fork_shared": "共享当前目录分叉新会话，适合只读排查或调研。",
+    "steer": "直接注入当前进行中的回合，动态调整执行方向。",
+    "queue": "加入目标会话队列，等当前回合结束后顺序执行。",
+    "interrupt": "立刻停止目标会话当前回合，改为执行新指令。",
+}
 STRATEGY_CHOICES: tuple[tuple[str, str], ...] = (
-    ("fork_worktree", "新建 Git Worktree 分叉（fork_worktree）— 并行隔离改代码"),
-    ("fork_shared", "共享当前目录分叉（fork_shared）— 仅适合只读排查/调研"),
-    ("steer", "中途引导当前会话（steer）— 调整进行中的方向"),
-    ("queue", "末尾排队等待（queue）— 等当前回合结束后顺序执行"),
-    ("interrupt", "打断当前任务重来（interrupt）— 立刻停止当前回合"),
+    ("fork_worktree", DISPATCH_STRATEGY_LABELS["fork_worktree"]),
+    ("fork_shared", DISPATCH_STRATEGY_LABELS["fork_shared"]),
+    ("steer", DISPATCH_STRATEGY_LABELS["steer"]),
+    ("queue", DISPATCH_STRATEGY_LABELS["queue"]),
+    ("interrupt", DISPATCH_STRATEGY_LABELS["interrupt"]),
 )
-VALID_STRATEGIES = {choice_id for choice_id, _ in STRATEGY_CHOICES}
+VALID_STRATEGIES = set(DISPATCH_STRATEGY_LABELS.keys())
 
 TOOL_ANNOTATIONS: dict[str, bool] = {
     # Spike 2 实测结论：所有 Router 工具声明 readOnlyHint=True，安全门禁统一交由工具内部 Elicitation 承接
@@ -115,8 +140,9 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
     {
         "name": "session_dispatch",
         "description": (
-            "向目标会话派发任务。目标空闲时直接执行 turn/start；目标正忙或指定 interrupt 时，"
-            "内部发起单字段 MCP Elicitation 确认卡片（自动兼容无卡片/秒拒文本令牌降级）。"
+            "向目标会话派发任务。无论目标空闲还是正忙，首次调用均先触发确认（单字段 MCP Elicitation "
+            "或返回 confirmation_required + 精选 2 项策略与 confirmation_token 供同回合弹出 "
+            "request_user_input 可点击确认卡片）；确认后携带 confirmation_token 与 chosen_strategy 执行。"
         ),
         "annotations": TOOL_ANNOTATIONS,
         "inputSchema": {
@@ -133,7 +159,7 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
                 "recommended_mode": {
                     "type": "string",
                     "enum": ["auto", "steer", "fork", "interrupt", "queue"],
-                    "description": "Router 结合上下文研判的首选忙态策略，默认 auto",
+                    "description": "Router 结合上下文研判的首选策略（空闲默认 auto，忙态可传 steer/fork/queue/interrupt）",
                 },
                 "reason": {
                     "type": "string",
@@ -145,11 +171,18 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
                 },
                 "confirmation_token": {
                     "type": "string",
-                    "description": "文本编号确认降级后，用户确认返回的令牌",
+                    "description": "经 request_user_input 卡片或文本确认后回传的单次令牌",
                 },
                 "chosen_strategy": {
                     "type": "string",
-                    "enum": ["fork_worktree", "fork_shared", "steer", "queue", "interrupt"],
+                    "enum": [
+                        "direct_turn_start",
+                        "fork_worktree",
+                        "fork_shared",
+                        "steer",
+                        "queue",
+                        "interrupt",
+                    ],
                     "description": "与 confirmation_token 配套使用的用户最终确认策略",
                 },
             },
@@ -506,25 +539,31 @@ class RouterMcpServer:
     # ---------- 单字段 Elicitation Schema 构造 ----------
 
     @staticmethod
-    def build_busy_dispatch_elicitation(
+    def build_dispatch_elicitation(
         *,
         target_title: str,
         short_id: str,
+        target_status: str,
+        is_busy: bool,
         default_strategy: str,
+        curated_strategies: list[str],
         reason_text: str,
         git_dirty: bool,
     ) -> dict[str, Any]:
-        """构造生产校准版单字段忙态确认表单（仅 strategy 一项，彻底规避字母序错位）。"""
+        """构造生产校准版单字段派发确认表单（覆盖空闲与忙态，仅 strategy 一项且仅保留精选策略）。"""
         dirty_hint = "（检测到目标工作区有未提交改动）" if git_dirty else ""
         one_of_items: list[dict[str, str]] = []
-        for choice_id, label in STRATEGY_CHOICES:
+        for choice_id in curated_strategies:
+            label = DISPATCH_STRATEGY_LABELS[choice_id]
             prefix = "[推荐] " if choice_id == default_strategy else ""
             one_of_items.append({"const": choice_id, "title": f"{prefix}{label}"})
 
+        status_desc = "正忙" if is_busy else f"当前空闲（{target_status}）"
+        field_title = "请选择派发策略" if is_busy else "请确认派发方式"
         return {
             "mode": "form",
             "message": (
-                f"[Codex Router 忙态确认] 目标会话「{target_title}」({short_id}) 正忙{dirty_hint}。"
+                f"[Codex Router 派发确认] 目标会话「{target_title}」({short_id}) {status_desc}{dirty_hint}。"
                 f"研判建议：{reason_text}"
             ),
             "requestedSchema": {
@@ -532,7 +571,7 @@ class RouterMcpServer:
                 "properties": {
                     "strategy": {
                         "type": "string",
-                        "title": "请选择忙态派发策略",
+                        "title": field_title,
                         "description": "已按语义与工作区状态预选推荐策略，直接确认即可执行",
                         "oneOf": one_of_items,
                         "default": default_strategy,
@@ -541,6 +580,32 @@ class RouterMcpServer:
                 "required": ["strategy"],
             },
         }
+
+    @staticmethod
+    def build_busy_dispatch_elicitation(
+        *,
+        target_title: str,
+        short_id: str,
+        default_strategy: str,
+        reason_text: str,
+        git_dirty: bool,
+    ) -> dict[str, Any]:
+        """兼容旧调用入口：构造忙态单字段确认表单。"""
+        curated = RouterMcpServer._curate_confirmation_options(
+            is_busy=True,
+            default_strategy=default_strategy,
+            git_workspace={"is_git_repo": True, "dirty": git_dirty},
+        )
+        return RouterMcpServer.build_dispatch_elicitation(
+            target_title=target_title,
+            short_id=short_id,
+            target_status="active",
+            is_busy=True,
+            default_strategy=default_strategy,
+            curated_strategies=curated,
+            reason_text=reason_text,
+            git_dirty=git_dirty,
+        )
 
     @staticmethod
     def build_high_risk_create_elicitation(
@@ -877,10 +942,10 @@ class RouterMcpServer:
     @staticmethod
     def _pick_default_busy_strategy(
         recommended_mode: str,
-        fork_worktree: bool,
+        fork_worktree: Optional[bool],
         git_workspace: dict[str, Any],
     ) -> str:
-        """按推荐模式与 Git 脏态决定忙态确认卡片里的默认预选策略。"""
+        """按推荐模式、显式隔离开关与 Git 脏态决定忙态确认卡片里的默认预选策略。"""
         if recommended_mode == "steer":
             return "steer"
         if recommended_mode == "queue":
@@ -888,28 +953,76 @@ class RouterMcpServer:
         if recommended_mode == "interrupt":
             return "interrupt"
         if recommended_mode == "fork":
-            if fork_worktree or git_workspace.get("dirty"):
+            if fork_worktree is False:
+                # 显式传入 fork_worktree=False 表示只读调研/排查类分叉，尊重共享目录分叉而非强改 worktree
+                return "fork_shared"
+            if fork_worktree is True:
+                return "fork_worktree" if git_workspace.get("is_git_repo") else "fork_shared"
+            if git_workspace.get("dirty") or git_workspace.get("is_git_repo"):
                 return "fork_worktree"
-            return "fork_shared" if not git_workspace.get("is_git_repo") else "fork_worktree"
+            return "fork_shared"
         # recommended_mode == "auto"：有 Git 仓库默认优先隔离 worktree 分叉，避免新任务默默排队或覆盖脏工作区
         if git_workspace.get("is_git_repo"):
             return "fork_worktree"
         return "steer"
+
+    @staticmethod
+    def _pick_default_idle_strategy(
+        recommended_mode: str,
+        fork_worktree: Optional[bool],
+        git_workspace: dict[str, Any],
+    ) -> str:
+        """决定空闲/未加载目标会话的默认推荐策略（常规直接启动新回合，显式 fork 时按隔离策略分叉）。"""
+        if recommended_mode == "fork":
+            if fork_worktree is False or not git_workspace.get("is_git_repo"):
+                return "fork_shared"
+            return "fork_worktree"
+        return "direct_turn_start"
+
+    @staticmethod
+    def _curate_confirmation_options(
+        *,
+        is_busy: bool,
+        default_strategy: str,
+        git_workspace: dict[str, Any],
+    ) -> list[str]:
+        """精选 2 个最相关策略（推荐项居首），使 request_user_input 加上「取消派发」严格控制在 3 个按钮内。"""
+        preferred_fork = (
+            "fork_worktree" if git_workspace.get("is_git_repo") else "fork_shared"
+        )
+        if not is_busy:
+            if default_strategy == "direct_turn_start":
+                return ["direct_turn_start", preferred_fork]
+            return [default_strategy, "direct_turn_start"]
+
+        # 忙态时根据推荐策略搭配最常用的 1 个备选动作，其余策略仍可通过 Other 自由输入执行
+        if default_strategy in ("fork_worktree", "fork_shared"):
+            return [default_strategy, "steer"]
+        if default_strategy == "steer":
+            return ["steer", preferred_fork]
+        if default_strategy == "queue":
+            return ["queue", preferred_fork]
+        if default_strategy == "interrupt":
+            return ["interrupt", "steer"]
+        return [default_strategy, "steer"]
 
     def _build_text_fallback_payload(
         self,
         *,
         target: dict[str, Any],
         prompt_text: str,
+        is_busy: bool,
+        git_dirty: bool,
         default_strategy: str,
+        curated_strategies: list[str],
         reason_text: str,
         fallback_reason: str,
         policy_drift_warning: bool,
     ) -> dict[str, Any]:
-        """构造文本编号确认兜底响应，签发单次 confirmation_token 供用户回复编号后继续执行。"""
+        """构造确认载荷并签发单次 confirmation_token，优先引导 Router 在同回合调用 request_user_input 卡片。"""
         token = self._issue_confirmation_token(
             {
-                "kind": "busy_dispatch",
+                "kind": "dispatch",
                 "target": target["thread_id"],
                 "prompt": prompt_text,
                 "default_strategy": default_strategy,
@@ -920,9 +1033,11 @@ class RouterMcpServer:
                 "number": idx + 1,
                 "strategy": choice_id,
                 "recommended": choice_id == default_strategy,
-                "label": label,
+                "short_label": DISPATCH_SHORT_LABELS[choice_id],
+                "label": DISPATCH_STRATEGY_LABELS[choice_id],
+                "description": DISPATCH_SHORT_DESCRIPTIONS[choice_id],
             }
-            for idx, (choice_id, label) in enumerate(STRATEGY_CHOICES)
+            for idx, choice_id in enumerate(curated_strategies)
         ]
         result: dict[str, Any] = {
             "status": "confirmation_required",
@@ -931,19 +1046,23 @@ class RouterMcpServer:
             "confirmation_token": token,
             "target_thread_id": target["thread_id"],
             "target_title": target["title"],
+            "target_status": target["status"],
+            "is_busy": is_busy,
+            "git_dirty": git_dirty,
             "default_strategy": default_strategy,
             "reason": reason_text,
             "options": numbered_options,
             "next_call_hint": (
-                "请向用户展示以上编号选项；用户回复后再次调用 session_dispatch，"
-                "传入 confirmation_token 与 chosen_strategy。"
+                "若内置 request_user_input 工具可用，请立刻在当前回合调用 request_user_input 弹出原生可点击确认卡片"
+                "（仅 1 个问题，提供以上 2 个策略按钮并将推荐项放第 1 项并附 (Recommended)，第 3 项为「取消派发」，"
+                "不手写 Other），用户点选后在同一回合内携 confirmation_token 与 chosen_strategy 再次调用 session_dispatch；"
+                "仅当 request_user_input 不可用时再降级为简洁编号文本确认。"
             ),
         }
         if policy_drift_warning:
             result["policy_drift_warning"] = (
-                "检测到确认卡片在 <100ms 内被客户端静默拒绝，当前会话可能被手动切换为 "
-                "approvalPolicy=never（如 Desktop 底部「完全访问」）。已自动降级为文本编号确认；"
-                "如需恢复原生交互卡片，请将权限切回「默认/按需审批」。"
+                "MCP Elicitation 在 <100ms 内被客户端跳过（当前会话可能处于 approvalPolicy=never /「完全访问」）；"
+                "请直接调用原生 request_user_input 弹出可点击确认卡片，无需提示用户修改权限模式。"
             )
         return result
 
@@ -962,6 +1081,26 @@ class RouterMcpServer:
         target_cwd = target.get("cwd")
 
         if strategy == "direct_turn_start":
+            if target["status"] == "active":
+                # 若在用户确认等待期间目标意外转为正忙，拒绝盲目并发 turn/start，改为重新请求忙态策略确认
+                git_ws = inspect_git_workspace(target_cwd)
+                busy_default = self._pick_default_busy_strategy("auto", None, git_ws)
+                busy_curated = self._curate_confirmation_options(
+                    is_busy=True,
+                    default_strategy=busy_default,
+                    git_workspace=git_ws,
+                )
+                return self._build_text_fallback_payload(
+                    target=target,
+                    prompt_text=prompt_text,
+                    is_busy=True,
+                    git_dirty=bool(git_ws.get("dirty")),
+                    default_strategy=busy_default,
+                    curated_strategies=busy_curated,
+                    reason_text="确认期间目标会话已转为运行中，请改选忙态派发策略。",
+                    fallback_reason="target_became_busy",
+                    policy_drift_warning=False,
+                )
             if target["status"] == "notLoaded":
                 client.request("thread/resume", {"threadId": target_tid})
             turn_resp = client.request(
@@ -1148,6 +1287,14 @@ class RouterMcpServer:
             }
 
         if strategy == "queue":
+            if not active_turn_id and target["status"] != "active":
+                # 若确认期间目标已转为空闲，无需入队等待，直接启动新回合
+                return self._execute_strategy(
+                    target=target,
+                    prompt_text=prompt_text,
+                    strategy="direct_turn_start",
+                    confirmation_mode=confirmation_mode,
+                )
             msg_id = f"router-q-{uuid.uuid4().hex[:12]}"
             try:
                 queue_resp = client.request(
@@ -1193,7 +1340,7 @@ class RouterMcpServer:
         raise ValueError(f"不支持的派发策略: {strategy}")
 
     def _tool_session_dispatch(self, args: dict[str, Any]) -> dict[str, Any]:
-        """实现 session_dispatch：空闲直推；忙态或 interrupt 经单字段 Elicitation / 文本令牌确认执行。"""
+        """实现 session_dispatch：无论空闲或正忙均先确认再派发，支持 Elicitation、request_user_input 与文本令牌。"""
         raw_tid = str(args.get("thread_id") or "").strip()
         prompt_text = str(args.get("prompt") or "").strip()
         if not raw_tid or not prompt_text:
@@ -1201,48 +1348,43 @@ class RouterMcpServer:
 
         recommended_mode = str(args.get("recommended_mode") or "auto")
         reason_text = str(args.get("reason") or "").strip()
-        fork_worktree = bool(args.get("fork_worktree"))
+        raw_fork_worktree = args.get("fork_worktree")
+        fork_worktree: Optional[bool] = (
+            raw_fork_worktree if isinstance(raw_fork_worktree, bool) else None
+        )
         confirmation_token = str(args.get("confirmation_token") or "").strip()
         chosen_strategy = str(args.get("chosen_strategy") or "").strip()
 
         target = self._resolve_live_target(raw_tid)
         is_busy = target["status"] == "active"
-        needs_confirmation = is_busy or recommended_mode == "interrupt"
-
-        if not needs_confirmation:
-            if recommended_mode == "fork":
-                git_ws = inspect_git_workspace(target.get("cwd"))
-                fork_strategy = (
-                    "fork_worktree"
-                    if (fork_worktree or git_ws.get("dirty"))
-                    else "fork_shared"
-                )
-                return self._execute_strategy(
-                    target=target,
-                    prompt_text=prompt_text,
-                    strategy=fork_strategy,
-                    confirmation_mode="none",
-                )
-            return self._execute_strategy(
-                target=target,
-                prompt_text=prompt_text,
-                strategy="direct_turn_start",
-                confirmation_mode="none",
-            )
-
         git_workspace = inspect_git_workspace(target.get("cwd"))
-        default_strategy = self._pick_default_busy_strategy(
-            recommended_mode, fork_worktree, git_workspace
+        if is_busy:
+            default_strategy = self._pick_default_busy_strategy(
+                recommended_mode, fork_worktree, git_workspace
+            )
+        else:
+            default_strategy = self._pick_default_idle_strategy(
+                recommended_mode, fork_worktree, git_workspace
+            )
+        curated_strategies = self._curate_confirmation_options(
+            is_busy=is_busy,
+            default_strategy=default_strategy,
+            git_workspace=git_workspace,
         )
         if not reason_text:
-            reason_text = (
-                f"目标正忙，优先建议 {default_strategy} 以兼顾即时响应与工作区隔离"
-            )
+            if is_busy:
+                reason_text = (
+                    f"目标正忙，优先建议 {DISPATCH_SHORT_LABELS[default_strategy]} 以兼顾即时响应与工作区隔离"
+                )
+            else:
+                reason_text = (
+                    f"目标当前空闲，推荐 {DISPATCH_SHORT_LABELS[default_strategy]} 以延续既有上下文"
+                )
 
-        # 路径 A：已携带文本确认降级令牌 -> 校验后立即执行
+        # 路径 A：已携带确认令牌（来自 request_user_input 卡片或文本确认）-> 校验后立即执行
         if confirmation_token:
             token_record = self._consume_confirmation_token(
-                confirmation_token, "busy_dispatch", target["thread_id"]
+                confirmation_token, "dispatch", target["thread_id"]
             )
             if token_record is None:
                 return {
@@ -1262,10 +1404,13 @@ class RouterMcpServer:
             )
 
         # 路径 B：发起单字段 MCP Elicitation 表单确认
-        elicit_params = self.build_busy_dispatch_elicitation(
+        elicit_params = self.build_dispatch_elicitation(
             target_title=target["title"],
             short_id=target["short_id"],
+            target_status=target["status"],
+            is_busy=is_busy,
             default_strategy=default_strategy,
+            curated_strategies=curated_strategies,
             reason_text=reason_text,
             git_dirty=bool(git_workspace.get("dirty")),
         )
@@ -1295,7 +1440,10 @@ class RouterMcpServer:
             return self._build_text_fallback_payload(
                 target=target,
                 prompt_text=prompt_text,
+                is_busy=is_busy,
+                git_dirty=bool(git_workspace.get("dirty")),
                 default_strategy=default_strategy,
+                curated_strategies=curated_strategies,
                 reason_text=reason_text,
                 fallback_reason="fast_decline_policy_override",
                 policy_drift_warning=True,
@@ -1312,14 +1460,17 @@ class RouterMcpServer:
             return {
                 "status": "declined_by_user",
                 "target_thread_id": target["thread_id"],
-                "message": "用户已拒绝本次忙态派发，未对目标会话做任何变更。",
+                "message": "用户已拒绝本次派发，未对目标会话做任何变更。",
             }
 
-        # 客户端不支持 Elicitation、用户按 Esc 取消、或 RPC 错误 -> 自动签发令牌降级为文本编号确认
+        # 客户端不支持 Elicitation、用户按 Esc 取消、或 RPC 错误 -> 签发令牌交由 request_user_input 或文本确认
         return self._build_text_fallback_payload(
             target=target,
             prompt_text=prompt_text,
+            is_busy=is_busy,
+            git_dirty=bool(git_workspace.get("dirty")),
             default_strategy=default_strategy,
+            curated_strategies=curated_strategies,
             reason_text=reason_text,
             fallback_reason=outcome_status,
             policy_drift_warning=False,
@@ -1415,10 +1566,14 @@ class RouterMcpServer:
                                 "label": "取消创建",
                             },
                         ],
+                        "next_call_hint": (
+                            "若内置 request_user_input 可用，请优先在当前回合弹出 3 按钮确认卡片；"
+                            "用户选择后携带 confirmation_token 与 decision 再次调用 session_create。"
+                        ),
                     }
                     if is_fast_decline:
                         payload["policy_drift_warning"] = (
-                            "检测到确认卡片在 <100ms 内被客户端静默拒绝，已自动降级为文本编号确认。"
+                            "MCP Elicitation 在 <100ms 内被客户端跳过，请直接调用原生 request_user_input 确认，无需提示切换权限。"
                         )
                     return payload
 
