@@ -1,0 +1,400 @@
+"""Codex Router 本地常驻状态维护守护进程（MVP 1）。
+
+核心职责：
+1. 建立单条全局 WebSocket 长连接监听全机广播（thread/started、thread/status/changed、
+   thread/name/updated、thread/readState/changed），绝不对业务会话调用 thread/resume。
+2. 定期执行低频只读对账（reconcile_once）：采集顶层受管会话及活跃子代理的 Layer 1 事实态，
+   上浮子代理异常，写入 SQLite WAL 并按冷却窗口生成 session_events 告警记录。
+3. 在关键节点（冷启动、active->idle 完成、异常进入、长任务 180s 心跳）触发 Layer 2 轻量摘要。
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Any, Optional
+
+from codex_router.app_server import AppServerClient
+from codex_router.config import RouterConfig
+from codex_router.extractor import (
+    extract_subagent_parent_id,
+    inspect_thread_facts,
+)
+from codex_router.store import RouterStore
+from codex_router.summarizer import SessionSummarizer
+
+LOGGER = logging.getLogger(__name__)
+
+
+class RouterDaemon:
+    """常驻状态维护服务：全局广播驱动 + 只读兜底对账 + 异常告警记录 + 增量摘要调度。"""
+
+    def __init__(
+        self,
+        config: RouterConfig,
+        *,
+        store: Optional[RouterStore] = None,
+        client: Optional[Any] = None,
+        summarizer: Optional[SessionSummarizer] = None,
+    ) -> None:
+        self.config = config
+        self.store = store or RouterStore(config.db_path)
+        self.client = client or AppServerClient(
+            sock_path=config.app_server_sock,
+            client_name="codex-router-daemon",
+            notification_handler=self.handle_notification,
+        )
+        if hasattr(self.client, "set_notification_handler"):
+            self.client.set_notification_handler(self.handle_notification)
+        self.summarizer = summarizer or SessionSummarizer(
+            self.client, self.store, self.config
+        )
+
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._dirty_lock = threading.Lock()
+        self._dirty_threads: set[str] = set()
+
+    def _is_excluded(self, thread_obj: dict[str, Any]) -> bool:
+        """判定是否应硬排除（ephemeral 临时线程、Router 会话自身、配置排除前缀）。"""
+        if thread_obj.get("ephemeral"):
+            return True
+        thread_id = str(thread_obj.get("id") or "")
+        router_tid = self.store.get_meta("router_thread_id")
+        if router_tid and thread_id == router_tid:
+            return True
+        for prefix in self.config.excluded_thread_prefixes:
+            if prefix and thread_id.startswith(prefix):
+                return True
+        return False
+
+    def handle_notification(self, msg: dict[str, Any]) -> None:
+        """实时消费 app-server 全局状态广播，毫秒级同步 SQLite 并唤醒对账循环。"""
+        method = msg.get("method")
+        params = msg.get("params") or {}
+
+        if method == "thread/started":
+            thread_obj = params.get("thread") or {}
+            thread_id = thread_obj.get("id")
+            if thread_id and not self._is_excluded(thread_obj):
+                self._mark_dirty(str(thread_id))
+            return
+
+        thread_id = params.get("threadId")
+        if not thread_id:
+            return
+        router_tid = self.store.get_meta("router_thread_id")
+        if router_tid and thread_id == router_tid:
+            return
+
+        if method == "thread/status/changed":
+            status_obj = params.get("status") or {}
+            status_type = status_obj.get("type")
+            active_flags = status_obj.get("activeFlags") or []
+            updated = self.store.apply_realtime_status(
+                thread_id, status=status_type, active_flags=active_flags
+            )
+            # 发生完成（active->idle）、阻塞或系统报错，以及未建档新会话时，立刻触发细粒度对账
+            if (
+                updated is None
+                or (updated["prev_status"] == "active" and status_type == "idle")
+                or status_type == "systemError"
+                or any(
+                    flag in ("waitingOnApproval", "waitingOnUserInput")
+                    for flag in active_flags
+                )
+            ):
+                self._mark_dirty(thread_id)
+        elif method == "thread/name/updated":
+            new_name = params.get("threadName") or params.get("name")
+            if new_name:
+                self.store.apply_realtime_status(thread_id, name=str(new_name))
+        elif method == "thread/readState/changed":
+            read_state = params.get("readState") or {}
+            has_unread = bool(read_state.get("firstUnread"))
+            self.store.apply_realtime_status(thread_id, has_unread=has_unread)
+
+    def _mark_dirty(self, thread_id: str) -> None:
+        """登记有关键状态变化的线程并提前唤醒后台对账循环。"""
+        with self._dirty_lock:
+            self._dirty_threads.add(thread_id)
+        self._wake_event.set()
+
+    def _drain_dirty(self) -> set[str]:
+        """取出并清空待优先刷新的脏线程集合。"""
+        with self._dirty_lock:
+            drained = set(self._dirty_threads)
+            self._dirty_threads.clear()
+            return drained
+
+    def reconcile_once(
+        self,
+        *,
+        run_summarizer: Optional[bool] = None,
+        max_summaries_per_cycle: int = 4,
+    ) -> dict[str, Any]:
+        """执行一轮严格只读的全量对账、子代理聚合、异常记录与按需轻量摘要。"""
+        start_clock = time.perf_counter()
+        now_ts = time.time()
+        dirty_ids = self._drain_dirty()
+        should_summarize = (
+            self.config.enable_summarizer if run_summarizer is None else run_summarizer
+        )
+
+        loaded_ids = list(
+            self.client.request("thread/loaded/list", {}).get("data") or []
+        )
+        loaded_set = set(loaded_ids)
+        recent_list = (
+            self.client.request(
+                "thread/list",
+                {
+                    "limit": 80,
+                    "archived": False,
+                    "sortKey": "updated_at",
+                    "useStateDbOnly": True,
+                },
+            ).get("data")
+            or []
+        )
+
+        # 内存已加载会话优先用 thread/read 拿实时状态与 readState，未加载会话仅收最近活跃窗口内记录
+        candidates: dict[str, dict[str, Any]] = {}
+        for thread_id in loaded_ids:
+            try:
+                read_resp = self.client.request(
+                    "thread/read", {"threadId": thread_id, "includeTurns": False}
+                )
+            except Exception:
+                continue
+            thread_obj = dict(read_resp["thread"])
+            thread_obj["_read_state"] = read_resp.get("readState") or {}
+            candidates[thread_id] = thread_obj
+
+        for thread_obj in recent_list:
+            thread_id = thread_obj["id"]
+            if thread_id in candidates:
+                continue
+            updated_at = float(thread_obj.get("updatedAt") or 0)
+            if now_ts - updated_at <= self.config.recent_window_seconds:
+                candidates[thread_id] = thread_obj
+
+        top_level: list[dict[str, Any]] = []
+        loaded_subs_by_parent: dict[str, list[dict[str, Any]]] = {}
+        for thread_obj in candidates.values():
+            if self._is_excluded(thread_obj):
+                continue
+            # 默认过滤一次性非交互 exec 会话，避免短脚本刷屏
+            if thread_obj.get("source") == "exec":
+                continue
+            parent_id = extract_subagent_parent_id(thread_obj)
+            if parent_id:
+                loaded_subs_by_parent.setdefault(parent_id, []).append(thread_obj)
+            else:
+                top_level.append(thread_obj)
+
+        managed_count = 0
+        events_created = 0
+        summaries_refreshed = 0
+
+        for thread_obj in top_level:
+            thread_id = thread_obj["id"]
+            status_type = str((thread_obj.get("status") or {}).get("type") or "unknown")
+            updated_ago = max(0.0, now_ts - float(thread_obj.get("updatedAt") or 0))
+            if status_type != "active" and updated_ago > self.config.recent_window_seconds:
+                continue
+
+            facts = inspect_thread_facts(
+                self.client,
+                thread_obj,
+                now_ts=now_ts,
+                is_loaded=thread_id in loaded_set,
+                config=self.config,
+                item_limit=22,
+            )
+            has_unread = bool((thread_obj.get("_read_state") or {}).get("firstUnread"))
+            facts["has_unread"] = has_unread
+
+            # 聚合子代理并对活跃子代理采集事实态，将其 P0/P1 异常上浮至父会话
+            descendants = (
+                self.client.request(
+                    "thread/list",
+                    {
+                        "ancestorThreadId": thread_id,
+                        "limit": 100,
+                        "useStateDbOnly": True,
+                    },
+                ).get("data")
+                or []
+            )
+            sub_map: dict[str, dict[str, Any]] = {sub["id"]: sub for sub in descendants}
+            for loaded_sub in loaded_subs_by_parent.get(thread_id, []):
+                sub_map[loaded_sub["id"]] = loaded_sub
+
+            active_sub_facts: list[dict[str, Any]] = []
+            for sub_id, sub_obj in sub_map.items():
+                sub_status = str((sub_obj.get("status") or {}).get("type") or "unknown")
+                if sub_status == "active":
+                    sub_facts = inspect_thread_facts(
+                        self.client,
+                        sub_obj,
+                        now_ts=now_ts,
+                        is_loaded=sub_id in loaded_set,
+                        config=self.config,
+                        item_limit=10,
+                    )
+                    active_sub_facts.append(sub_facts)
+                    self.store.upsert_session_facts(
+                        thread_id=sub_id,
+                        parent_thread_id=thread_id,
+                        name=sub_facts.get("nickname") or sub_facts.get("name"),
+                        preview=sub_facts.get("preview"),
+                        cwd=sub_facts.get("cwd"),
+                        git_branch=sub_facts.get("git_branch"),
+                        source_kind="subAgent",
+                        status=sub_facts["status"],
+                        active_flags=sub_facts["active_flags"],
+                        active_turn_id=sub_facts["active_turn_id"],
+                        has_unread=False,
+                        last_activity_at=sub_facts["last_activity_at"],
+                        consecutive_fails=sub_facts["consecutive_fails"],
+                        last_seen_item_id=sub_facts["last_seen_item_id"],
+                        facts=sub_facts,
+                    )
+                    for sub_anom in sub_facts["anomalies"]:
+                        facts["anomalies"].append(
+                            {
+                                "level": sub_anom["level"],
+                                "kind": f"subagent_{sub_anom['kind']}",
+                                "signature": f"{sub_id[:8]}_{sub_anom['signature']}",
+                                "detail": f"子代理 {sub_facts.get('nickname') or sub_id[:8]}：{sub_anom['detail']}",
+                            }
+                        )
+
+            facts["subagent_total"] = len(sub_map)
+            facts["subagent_active_count"] = len(active_sub_facts)
+
+            diff = self.store.upsert_session_facts(
+                thread_id=thread_id,
+                parent_thread_id=None,
+                name=facts.get("name"),
+                preview=facts.get("preview"),
+                cwd=facts.get("cwd"),
+                git_branch=facts.get("git_branch"),
+                source_kind=facts["source_kind"],
+                status=facts["status"],
+                active_flags=facts["active_flags"],
+                active_turn_id=facts["active_turn_id"],
+                has_unread=has_unread,
+                last_activity_at=facts["last_activity_at"],
+                consecutive_fails=facts["consecutive_fails"],
+                last_seen_item_id=facts["last_seen_item_id"],
+                facts=facts,
+            )
+            managed_count += 1
+
+            # 写入冷却去重后的异常告警与阶段完成里程碑事件
+            for anom in facts["anomalies"]:
+                dedup_key = f"{thread_id}:{anom['kind']}:{anom.get('signature', '')}"
+                created = self.store.record_event_if_not_cooled_down(
+                    thread_id=thread_id,
+                    severity=anom["level"],
+                    event_type=anom["kind"],
+                    dedup_key=dedup_key,
+                    payload={
+                        "short_id": thread_id[:8],
+                        "name": facts.get("name"),
+                        "detail": anom["detail"],
+                    },
+                    cooldown_seconds=self.config.alert_cooldown_seconds,
+                )
+                if created is not None:
+                    events_created += 1
+
+            completed_transition = (
+                diff["prev_status"] == "active" and diff["new_status"] == "idle"
+            )
+            if completed_transition and not facts["anomalies"]:
+                milestone = self.store.record_event_if_not_cooled_down(
+                    thread_id=thread_id,
+                    severity="P2",
+                    event_type="milestone",
+                    dedup_key=f"{thread_id}:milestone:{facts.get('latest_turn_id') or ''}",
+                    payload={
+                        "short_id": thread_id[:8],
+                        "name": facts.get("name"),
+                        "detail": "当前回合已完成并转入空闲",
+                    },
+                    cooldown_seconds=60,
+                )
+                if milestone is not None:
+                    events_created += 1
+
+            # 仅在 4 类关键节点按预算触发 Layer 2 摘要，控制 token 消耗与单轮耗时
+            if should_summarize and summaries_refreshed < max_summaries_per_cycle:
+                last_sum_at = diff.get("summary_updated_at") or 0
+                heartbeat_due = (
+                    facts["status"] == "active"
+                    and diff["has_new_items"]
+                    and (now_ts - last_sum_at >= self.config.summary_heartbeat_seconds)
+                )
+                need_summary = (
+                    not diff["bootstrap_done"]
+                    or completed_transition
+                    or bool(facts["anomalies"] and (now_ts - last_sum_at >= 60))
+                    or heartbeat_due
+                    or (thread_id in dirty_ids and diff["has_new_items"])
+                )
+                if need_summary:
+                    summary_res = self.summarizer.summarize_session(
+                        facts=facts,
+                        active_subagents=active_sub_facts,
+                        force_bootstrap=not diff["bootstrap_done"],
+                    )
+                    if summary_res is not None:
+                        summaries_refreshed += 1
+
+        elapsed_ms = round((time.perf_counter() - start_clock) * 1000.0, 1)
+        return {
+            "elapsed_ms": elapsed_ms,
+            "loaded_threads": len(loaded_ids),
+            "managed_sessions": managed_count,
+            "events_created": events_created,
+            "summaries_refreshed": summaries_refreshed,
+        }
+
+    def stop(self) -> None:
+        """请求优雅停止常驻循环并关闭连接。"""
+        self._stop_event.set()
+        self._wake_event.set()
+        if hasattr(self.client, "close"):
+            self.client.close()
+
+    def run_forever(self) -> None:
+        """常驻运行主循环：断线自动指数退避重连，周期执行只读对账。"""
+        backoff_s = 1.0
+        while not self._stop_event.is_set():
+            try:
+                if not self.client.is_connected:
+                    LOGGER.info("连接本地 app-server: %s", self.config.app_server_sock)
+                    self.client.connect()
+                    backoff_s = 1.0
+                stats = self.reconcile_once()
+                LOGGER.info(
+                    "对账完成: managed=%d events=%d summaries=%d elapsed=%.1fms",
+                    stats["managed_sessions"],
+                    stats["events_created"],
+                    stats["summaries_refreshed"],
+                    stats["elapsed_ms"],
+                )
+                self._wake_event.wait(timeout=self.config.reconcile_interval_seconds)
+                self._wake_event.clear()
+            except Exception as exc:
+                LOGGER.warning("Daemon 循环异常，%.1fs 后重试: %s", backoff_s, exc)
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
+                self._stop_event.wait(timeout=backoff_s)
+                backoff_s = min(backoff_s * 2.0, 30.0)

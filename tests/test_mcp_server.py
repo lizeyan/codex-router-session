@@ -1,0 +1,512 @@
+"""测试 stdio MCP 2025-11-25 服务端：5 个工具契约、单字段 Elicitation、<100ms 秒拒降级与真 Git worktree 分叉。"""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+from codex_router.config import RouterConfig
+from codex_router.mcp_server import RouterMcpServer
+from codex_router.store import RouterStore
+
+
+class FakeAppClient:
+    """模拟 app-server 读写 RPC，记录所有调用参数以便精确断言协议合规性。"""
+
+    def __init__(self, *, target_status: str = "active", target_cwd: str = "/tmp/demo") -> None:
+        self.is_connected = True
+        self.target_status = target_status
+        self.target_cwd = target_cwd
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((method, params))
+        if method == "thread/read":
+            return {
+                "thread": {
+                    "id": params["threadId"],
+                    "name": "主工作会话",
+                    "cwd": self.target_cwd,
+                    "status": {"type": self.target_status, "activeFlags": []},
+                }
+            }
+        if method == "thread/turns/list":
+            return {
+                "data": [
+                    {
+                        "id": "turn-active-99",
+                        "status": "inProgress" if self.target_status == "active" else "completed",
+                    }
+                ]
+            }
+        if method == "thread/items/list":
+            return {"data": []}
+        if method == "thread/queue/list":
+            return {"data": []}
+        if method == "turn/start":
+            return {"turn": {"id": "turn-new-101"}}
+        if method == "turn/steer":
+            return {"turnId": params["expectedTurnId"]}
+        if method == "turn/interrupt":
+            return {}
+        if method == "thread/fork":
+            return {
+                "thread": {
+                    "id": "forked-thread-0001",
+                    "cwd": params.get("cwd") or self.target_cwd,
+                }
+            }
+        if method == "thread/start":
+            return {
+                "thread": {
+                    "id": "created-thread-0001",
+                    "cwd": params["cwd"],
+                }
+            }
+        if method == "thread/name/set":
+            return {}
+        if method == "thread/resume":
+            return {"thread": {"id": params["threadId"]}}
+        if method == "thread/list":
+            return {
+                "data": [
+                    {
+                        "id": "hist-0001",
+                        "name": "历史排查会话",
+                        "cwd": "/repo/hist",
+                        "status": {"type": "notLoaded"},
+                        "archived": True,
+                        "updatedAt": 1_700_000_000,
+                    }
+                ]
+            }
+        raise AssertionError(f"Unexpected RPC: {method} {params}")
+
+    def close(self) -> None:
+        self.is_connected = False
+
+
+def init_temp_git_repo(repo_dir: Path) -> None:
+    """在临时目录初始化带一个提交和未提交改动的真实 Git 仓库，测试 worktree 创建。"""
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.local"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "RouterTest"], cwd=repo_dir, check=True)
+    (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "DIRTY.txt").write_text("uncommitted\n", encoding="utf-8")
+
+
+def run_stdio_exchange(
+    server: RouterMcpServer, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """把多条 MCP 消息喂给服务端，返回服务端写出的全部 JSON-RPC 报文。"""
+    raw_in = "\n".join(json.dumps(item, ensure_ascii=False) for item in messages) + "\n"
+    in_buf = io.StringIO(raw_in)
+    out_buf = io.StringIO()
+    server._input = in_buf
+    server._output = out_buf
+    server.serve_forever()
+    return [
+        json.loads(line)
+        for line in out_buf.getvalue().splitlines()
+        if line.strip()
+    ]
+
+
+class RouterMcpServerTest(unittest.TestCase):
+    """端到端覆盖全部 5 个 MCP 工具、单字段 Elicitation 与文本确认降级路径。"""
+
+    def setUp(self) -> None:
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.tmp_root = Path(self._tmp_dir.name)
+        self.db_path = self.tmp_root / "state.sqlite"
+        self.worktree_root = self.tmp_root / "worktrees"
+        self.repo_dir = self.tmp_root / "sample-repo"
+        init_temp_git_repo(self.repo_dir)
+
+        self.config = RouterConfig(
+            db_path=self.db_path,
+            fast_decline_threshold_ms=100.0,
+        )
+        self.store = RouterStore(self.db_path)
+        now_ts = int(time.time())
+        self.store.upsert_session_facts(
+            thread_id="target-busy-0001",
+            parent_thread_id=None,
+            name="主工作会话",
+            preview="开发核心模块",
+            cwd=str(self.repo_dir),
+            git_branch="main",
+            source_kind="vscode",
+            status="active",
+            active_flags=[],
+            active_turn_id="turn-active-99",
+            has_unread=False,
+            last_activity_at=now_ts,
+            consecutive_fails=0,
+            last_seen_item_id="i1",
+            facts={},
+        )
+        self.store.save_session_summary(
+            "target-busy-0001",
+            mission="重构任务调度模块",
+            progress_short="核心接口修改中，待补单测",
+            progress_detail="正在调整调度器入口与并发锁实现",
+            blocker_or_risk="无",
+            next_step="补充单元测试",
+            glossary={"调度器": "本地任务派发组件"},
+        )
+
+    def tearDown(self) -> None:
+        self._tmp_dir.cleanup()
+
+    def test_tools_list_all_declare_read_only_hint(self) -> None:
+        """5 个 MCP 工具必须全部声明 readOnlyHint=True（Spike 2 生产硬约束）。"""
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: FakeAppClient(target_cwd=str(self.repo_dir)),
+            worktree_root=self.worktree_root,
+        )
+        responses = run_stdio_exchange(
+            server,
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"elicitation": {}},
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            ],
+        )
+        tools = responses[1]["result"]["tools"]
+        self.assertEqual(
+            {tool["name"] for tool in tools},
+            {
+                "sessions_list",
+                "session_detail",
+                "session_dispatch",
+                "session_create",
+                "alerts_control",
+            },
+        )
+        for tool in tools:
+            self.assertTrue(
+                tool["annotations"]["readOnlyHint"],
+                f"工具 {tool['name']} 必须声明 readOnlyHint=True",
+            )
+
+    def test_busy_dispatch_elicitation_accept_fork_worktree_with_before_turn_id(self) -> None:
+        """忙态确认卡片必须为单字段 schema；确认 fork_worktree 后创建真 Git worktree 并传 beforeTurnId。"""
+        fake_app = FakeAppClient(target_status="active", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        responses = run_stdio_exchange(
+            server,
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"elicitation": {"form": {}}},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "session_dispatch",
+                        "arguments": {
+                            "thread_id": "target-busy-0001",
+                            "prompt": "独立给支付模块补充重试单测",
+                            "recommended_mode": "fork",
+                            "fork_worktree": True,
+                            "reason": "目标工作区有未提交改动，建议新建 worktree 并行",
+                        },
+                    },
+                },
+                # 模拟客户端返回 accept + fork_worktree（对应服务端发出的首个反向请求 id=1000）
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1000,
+                    "result": {
+                        "action": "accept",
+                        "content": {"strategy": "fork_worktree"},
+                    },
+                },
+            ],
+        )
+
+        elicit_req = responses[1]
+        self.assertEqual(elicit_req["method"], "elicitation/create")
+        props = elicit_req["params"]["requestedSchema"]["properties"]
+        # 严格校验单字段 schema，避免 app-server 字母序重排
+        self.assertEqual(list(props.keys()), ["strategy"])
+        self.assertEqual(props["strategy"]["default"], "fork_worktree")
+
+        tool_payload = json.loads(responses[2]["result"]["content"][0]["text"])
+        self.assertEqual(tool_payload["status"], "dispatched")
+        self.assertEqual(tool_payload["strategy"], "fork_worktree")
+        self.assertEqual(tool_payload["before_turn_id"], "turn-active-99")
+        worktree_path = Path(tool_payload["worktree"]["worktree_path"])
+        self.assertTrue(worktree_path.exists())
+        # 新 worktree 不会包含主仓未提交脏文件 DIRTY.txt
+        self.assertFalse((worktree_path / "DIRTY.txt").exists())
+
+        fork_calls = [params for method, params in fake_app.calls if method == "thread/fork"]
+        self.assertEqual(len(fork_calls), 1)
+        self.assertEqual(fork_calls[0]["beforeTurnId"], "turn-active-99")
+        self.assertEqual(fork_calls[0]["cwd"], str(worktree_path))
+
+    def test_fast_decline_triggers_text_fallback_and_token_execution(self) -> None:
+        """<100ms 静默 decline 触发策略漂移提示 + 确认令牌，携带令牌二次调用执行 steer。"""
+        fake_app = FakeAppClient(target_status="active", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        responses = run_stdio_exchange(
+            server,
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"elicitation": {}},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "session_dispatch",
+                        "arguments": {
+                            "thread_id": "target-busy-0001",
+                            "prompt": "顺手把超时阈值改成 30 秒",
+                            "recommended_mode": "steer",
+                        },
+                    },
+                },
+                # StringIO 同步即时回传 decline（耗时 <5ms << 100ms），触发秒拒降级
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1000,
+                    "result": {"action": "decline"},
+                },
+            ],
+        )
+        fallback_res = json.loads(responses[2]["result"]["content"][0]["text"])
+        self.assertEqual(fallback_res["status"], "confirmation_required")
+        self.assertEqual(fallback_res["fallback_reason"], "fast_decline_policy_override")
+        self.assertIn("policy_drift_warning", fallback_res)
+        token = fallback_res["confirmation_token"]
+
+        # 用户回复确认后携带令牌二次调用，直接命中 turn/steer
+        exec_res = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "顺手把超时阈值改成 30 秒",
+                "confirmation_token": token,
+                "chosen_strategy": "steer",
+            },
+        )
+        self.assertEqual(exec_res["status"], "dispatched")
+        self.assertEqual(exec_res["strategy"], "steer")
+        self.assertEqual(exec_res["confirmation_mode"], "text_fallback")
+        steer_calls = [params for method, params in fake_app.calls if method == "turn/steer"]
+        self.assertEqual(len(steer_calls), 1)
+        self.assertEqual(steer_calls[0]["expectedTurnId"], "turn-active-99")
+
+    def test_session_create_records_router_auto_and_alerts_control(self) -> None:
+        """验证 session_create 记录 router_auto 标题、session_detail 读取 Git 脏态及 alerts_control 闭环。"""
+        fake_app = FakeAppClient(target_status="idle", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        create_res = server.dispatch_tool(
+            "session_create",
+            {
+                "cwd": str(self.repo_dir),
+                "prompt": "为黑屏规则排除流式音频接口",
+                "name": "黑屏规则排除流式音频接口",
+            },
+        )
+        self.assertEqual(create_res["status"], "created")
+        self.assertEqual(create_res["title_source"], "router_auto")
+        stored = self.store.get_session("created-thread-0001")
+        assert stored is not None
+        self.assertEqual(stored["title_source"], "router_auto")
+        self.assertEqual(stored["display_title"], "黑屏规则排除流式音频接口")
+
+        detail_res = server.dispatch_tool(
+            "session_detail", {"thread_id": "target-busy-0001"}
+        )
+        self.assertTrue(detail_res["git_workspace"]["is_git_repo"])
+        self.assertTrue(detail_res["git_workspace"]["dirty"])
+
+        self.store.record_event_if_not_cooled_down(
+            thread_id="target-busy-0001",
+            severity="P1",
+            event_type="retry_loop",
+            dedup_key="target-busy-0001:retry_loop",
+            payload={"detail": "连续失败 3 次"},
+        )
+        listed = server.dispatch_tool("alerts_control", {"action": "list"})
+        self.assertEqual(listed["count"], 1)
+        muted = server.dispatch_tool(
+            "alerts_control",
+            {"action": "mute", "thread_id": "target-busy-0001", "duration_minutes": 30},
+        )
+        self.assertTrue(muted["updated"])
+        acked = server.dispatch_tool(
+            "alerts_control", {"action": "ack", "thread_id": "target-busy-0001"}
+        )
+        self.assertEqual(acked["acked_count"], 1)
+
+    def test_idle_dispatch_direct_and_not_loaded_resumes_first(self) -> None:
+        """空闲已加载直接 turn/start；notLoaded 先 thread/resume 再 turn/start。"""
+        fake_app = FakeAppClient(target_status="notLoaded", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        res = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "跑一遍完整单测",
+            },
+        )
+        self.assertEqual(res["status"], "dispatched")
+        self.assertEqual(res["strategy"], "direct_turn_start")
+        self.assertEqual(res["confirmation_mode"], "none")
+        called_methods = [method for method, _ in fake_app.calls]
+        self.assertIn("thread/resume", called_methods)
+        self.assertLess(
+            called_methods.index("thread/resume"), called_methods.index("turn/start")
+        )
+
+    def test_high_risk_session_create_downgrades_safely_via_elicitation(self) -> None:
+        """申请 danger-full-access 时弹出单字段确认，选择 downgrade_safe 自动降级安全沙箱。"""
+        fake_app = FakeAppClient(target_status="idle", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        responses = run_stdio_exchange(
+            server,
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"elicitation": {}},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "session_create",
+                        "arguments": {
+                            "cwd": str(self.repo_dir),
+                            "prompt": "排查部署脚本权限问题",
+                            "name": "排查部署脚本权限问题",
+                            "sandbox": "danger-full-access",
+                            "approval_policy": "never",
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1000,
+                    "result": {
+                        "action": "accept",
+                        "content": {"decision": "downgrade_safe"},
+                    },
+                },
+            ],
+        )
+        elicit_props = responses[1]["params"]["requestedSchema"]["properties"]
+        self.assertEqual(list(elicit_props.keys()), ["decision"])
+        created = json.loads(responses[2]["result"]["content"][0]["text"])
+        self.assertEqual(created["status"], "created")
+        self.assertEqual(created["sandbox"], "workspace-write")
+        self.assertEqual(created["approval_policy"], "on-request")
+
+    def test_no_elicitation_client_falls_back_cleanly(self) -> None:
+        """不支持 elicitation 的客户端直接返回文本编号确认令牌，不发送反向请求。"""
+        fake_app = FakeAppClient(target_status="active", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        responses = run_stdio_exchange(
+            server,
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "session_dispatch",
+                        "arguments": {
+                            "thread_id": "target-busy-0001",
+                            "prompt": "顺便看一下日志格式",
+                        },
+                    },
+                },
+            ],
+        )
+        self.assertEqual(len(responses), 2)
+        payload = json.loads(responses[1]["result"]["content"][0]["text"])
+        self.assertEqual(payload["status"], "confirmation_required")
+        self.assertEqual(payload["fallback_reason"], "unsupported")
+        self.assertTrue(payload["confirmation_token"].startswith("cfm_"))
+
+
+if __name__ == "__main__":
+    unittest.main()

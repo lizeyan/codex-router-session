@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codex-router-session"
+version = "0.1.0"
+description = "Codex Session Router: local daemon, SQLite state store, dual-layer summarizer, and stdio MCP server"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+codex-router = "codex_router.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
