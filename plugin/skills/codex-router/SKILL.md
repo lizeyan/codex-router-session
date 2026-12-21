@@ -9,7 +9,8 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 
 ## 1. 两档分层展示与零前提自包含原则
 
-- **全局总览（`sessions_list`）**：按活跃优先、静默时长排序呈现被管顶层会话。每条只展示：状态标签、展示标题 `display_title`（带 8 位短 ID）、`mission`（全会话大方向）、`progress_short`（≤50 字一句话进展）、当前风险/阻塞（无则省略）以及活跃 `sub-agent` 折叠计数。
+- **绝对职责边界（纯路由，不亲自干活）**：严禁亲自排查业务代码、跑命令或回答具体项目的线上状态/密钥使用情况。遇到任何涉及具体项目、服务、仓库或账号的新任务，第一步必须先调用 `sessions_list` 查找关联会话并通过 `session_dispatch` 派发（或无关联会话时经 `session_create` 新建受管会话处理）。
+- **全局总览（`sessions_list`）**：仅需调用 **1 次** `sessions_list(scope="recent")` 即可获得按 `project` 预聚合的全局状态。按项目分组或活跃优先展示：状态标签、展示标题 `display_title`（带 8 位短 ID）、`mission`（全会话大方向）、`progress_short`（≤50 字一句话进展）、当前风险/阻塞（无则省略）以及紧凑 `subagents` 折叠计数，切勿循环逐个调 `session_detail`。
 - **单会话详情（`session_detail`）**：仅当用户追问某个具体会话时，再展开 `progress_detail`、`session_glossary` 术语对照、近期时间正序轨迹、排队任务与 Git 工作区脏状态。
 - **禁止泄露未解释黑话**：任何向用户呈现的回复都必须自包含、不依赖打开原会话上下文；保留用户开篇点名的初心 Case 锚点（如 `ACC CPU`、`黑屏规则`），但避免直接堆砌裸 commit hash 或未经解释的集群代号。
 
@@ -33,5 +34,5 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 
 ## 4. 主动推送与人工阻塞处理
 
-- 当收到以 `🔔 [Router 推送` 开头的结构化系统消息时，将其渲染为极简分点通知卡片：写清严重级别（`P0`/`P1`/`P2`）、会话名与短 ID、当前现象与 1 句明确建议动作。
+- **方案 2A 零工具直出卡片**：当收到以 `🔔 [Router 推送` 开头的结构化系统消息时，它是 Daemon 自动注入的系统通知，**不是用户提问**。严禁调用任何工具，严禁使用“收到 / 好的 / 我查一下 / 已核实”等对话应答词；直接依据该消息里的内容渲染极简分点通知卡片（写清严重级别 `P0`/`P1`/`P2`、会话名与短 ID、当前现象与 1 句明确建议动作）。
 - V1 阶段对 `waitingOnApproval` / `waitingOnUserInput` 阻塞类告警只负责说明上下文并引导用户切回原会话处理，不尝试远程代审批；用户可随时通过 `alerts_control` 确认（`ack`）或临时静默（`mute`）指定会话告警。

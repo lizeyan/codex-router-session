@@ -348,6 +348,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             stats = daemon.reconcile_once(
                 run_summarizer=not args.no_summarize,
                 run_pusher=bool(args.push),
+                ensure_router_sub=False,
                 max_summaries_per_cycle=args.max_summaries,
             )
         finally:

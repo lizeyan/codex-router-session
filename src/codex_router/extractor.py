@@ -55,6 +55,16 @@ def short_cwd(cwd_path: Optional[str]) -> str:
     return cwd_path
 
 
+def infer_project_name(cwd_path: Optional[str]) -> str:
+    """从会话 cwd 推导所属仓库/项目名，便于 sessions_list 一次返回按项目分组视图。"""
+    if not cwd_path:
+        return "other"
+    path_obj = Path(cwd_path)
+    if path_obj.name:
+        return path_obj.name
+    return "root"
+
+
 def short_file_path(file_path: str, cwd_path: Optional[str]) -> str:
     """优先返回相对 cwd 路径，缩短变更文件列表。"""
     if cwd_path:
@@ -178,13 +188,17 @@ def detect_anomalies(
             }
         )
 
-    if consecutive_fails >= config.retry_loop_threshold:
+    # 仅在会话仍处于 active 且尾部连续失败达到阈值时判定重试死循环，避免对已结束或偶发失败误报
+    if (
+        status == "active"
+        and consecutive_fails >= config.retry_loop_threshold
+    ):
         anomalies.append(
             {
                 "level": "P1",
                 "kind": "retry_loop",
                 "signature": f"fails_{consecutive_fails}",
-                "detail": f"连续 {consecutive_fails} 次工具/命令调用失败",
+                "detail": f"连续 {consecutive_fails} 次工具/命令调用失败且无进展",
             }
         )
 
@@ -373,6 +387,9 @@ def inspect_thread_facts(
                     }
                 )
         elif item_type == "fileChange":
+            # 成功修改代码文件说明任务仍在实质推进，打断连续失败计数
+            if counting_fails and item_status != "failed":
+                counting_fails = False
             for change in item_obj.get("changes") or []:
                 raw_path = change.get("path")
                 if raw_path:

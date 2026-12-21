@@ -507,6 +507,108 @@ class RouterMcpServerTest(unittest.TestCase):
         self.assertEqual(payload["fallback_reason"], "unsupported")
         self.assertTrue(payload["confirmation_token"].startswith("cfm_"))
 
+    def test_sessions_list_is_compact_and_pregrouped_by_project(self) -> None:
+        """sessions_list 精简冗余字段并预聚合 project 统计，减少 Router 首轮 token 消耗。"""
+        now_ts = int(time.time())
+        self.store.upsert_session_facts(
+            thread_id="fs-session-0001",
+            parent_thread_id=None,
+            name="无AK鉴权改造",
+            preview="无AK鉴权改造",
+            cwd="/data00/home/user/.codex/worktrees/65cb/FaultScout",
+            git_branch="feat/no-ak",
+            source_kind="vscode",
+            status="idle",
+            active_flags=[],
+            active_turn_id=None,
+            has_unread=False,
+            last_activity_at=now_ts - 60,
+            consecutive_fails=0,
+            last_seen_item_id="i1",
+            facts={},
+        )
+        self.store.save_session_summary(
+            "fs-session-0001",
+            mission="推进 FaultScout 无 AK 鉴权改造上线",
+            progress_short="核心鉴权改造已合入发布分支",
+            progress_detail="核心鉴权改造已合入发布分支",
+            blocker_or_risk="无",
+            next_step="等待灰度验证",
+            glossary={},
+        )
+        self.store.upsert_session_facts(
+            thread_id="fs-sub-0001",
+            parent_thread_id="fs-session-0001",
+            name="Darwin",
+            preview="Darwin",
+            cwd="/data00/home/user/.codex/worktrees/65cb/FaultScout",
+            git_branch="feat/no-ak",
+            source_kind="subAgent",
+            status="active",
+            active_flags=[],
+            active_turn_id="st1",
+            has_unread=False,
+            last_activity_at=now_ts - 10,
+            consecutive_fails=0,
+            last_seen_item_id="si1",
+            facts={},
+        )
+        # 已推送的 milestone 不属于未处理异常，不应污染 sessions_list.open_alerts
+        self.store.record_event_if_not_cooled_down(
+            thread_id="fs-session-0001",
+            severity="P2",
+            event_type="milestone",
+            dedup_key="fs-session-0001:milestone:t1",
+            payload={"detail": "当前回合已完成并转入空闲"},
+        )
+
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: FakeAppClient(target_cwd=str(self.repo_dir)),
+            worktree_root=self.worktree_root,
+        )
+        responses = run_stdio_exchange(
+            server,
+            [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sessions_list",
+                        "arguments": {"scope": "recent"},
+                    },
+                },
+            ],
+        )
+        payload = json.loads(responses[1]["result"]["content"][0]["text"])
+        self.assertIn("projects_summary", payload)
+        self.assertEqual(payload["projects_summary"]["FaultScout"], {"total": 1, "active": 0})
+        fs_item = next(
+            item for item in payload["sessions"] if item["thread_id"] == "fs-session-0001"
+        )
+        self.assertEqual(fs_item["project"], "FaultScout")
+        self.assertNotIn("short_id", fs_item)
+        self.assertNotIn("cwd", fs_item)
+        self.assertNotIn("cwd_full", fs_item)
+        self.assertNotIn("git_branch", fs_item)
+        self.assertNotIn("next_step", fs_item)
+        self.assertNotIn("active_flags", fs_item)
+        self.assertNotIn("blocker_or_risk", fs_item)
+        self.assertNotIn("has_unread", fs_item)
+        self.assertNotIn("open_alerts", fs_item)
+        self.assertEqual(
+            fs_item["subagents"],
+            {"active": 1, "total": 1, "active_names": ["Darwin"]},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

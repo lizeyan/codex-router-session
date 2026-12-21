@@ -3,29 +3,34 @@
 设计原则（对齐设计文档 v1.2 第 7 节与 Spike 3/4 真机校准）：
 1. 不打断用户：仅当 Router Session 处于 idle / notLoaded 时通过 turn/start 写入推送；
    若用户正在 Router 会话中对话（active），本轮推迟不打断，事件留在 pending 中自动合并。
-2. 极简单行气泡：turn/start 的合成 userMessage 会展示在聊天流中，因此严格压缩为
-   `🔔 [Router 推送 · N 条] P0 <标题>(<短ID>) <要点>；...`，再由 Router 助手回复结构化建议卡片。
-3. 驱动未读红点：使用 turnTrigger="router_proactive_push"，稳定触发 app-server 的
-   thread/readState/changed（firstUnread: null -> turnId），点亮桌面端侧边栏未读标记。
-4. 误删/归档自愈：若已绑定的 Router Session 被删除或归档且队列中出现 P0 硬异常，
+2. 稳态去噪与推送前二次校验：非 P0 事件需经过 push_settle_seconds 稳定观察窗，且在真正推送前
+   按 SQLite 最新会话态复核是否仍然成立（已自愈的 retry_loop、已解除的阻塞、已重启的 milestone 自动标为 expired）。
+3. 极简自包含单行气泡（方案 2A）：turn/start 的合成 userMessage 压缩为
+   `🔔 [Router 推送 · N 条] P0 <标题>(<短ID>) <完整要点>；...`，让 Router 助手零工具直出通知卡片。
+4. 驱动未读红点与误删自愈：使用 turnTrigger="router_proactive_push" 点亮未读标记；
+   若已绑定的 Router Session 被删除或归档且队列中出现 P0 硬异常，
    自动重建并重新绑定 Router Session，保证关键告警不漏推。
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Optional
 
 from codex_router.app_server import RpcError
 from codex_router.config import RouterConfig
 from codex_router.extractor import truncate_text
-from codex_router.router_session import RouterSessionManager
+from codex_router.router_session import (
+    RouterSessionManager,
+    collect_disabled_plugin_ids,
+)
 from codex_router.store import RouterStore
 
 LOGGER = logging.getLogger(__name__)
 
 
-def format_push_user_line(events: list[dict[str, Any]], max_line_chars: int = 320) -> str:
+def format_push_user_line(events: list[dict[str, Any]], max_line_chars: int = 420) -> str:
     """把一批待推事件压缩为适合桌面端单行灰色用户气泡的极简触发语。"""
     clauses: list[str] = []
     for event_item in events:
@@ -35,7 +40,7 @@ def format_push_user_line(events: list[dict[str, Any]], max_line_chars: int = 32
         payload = event_item.get("payload") or {}
         detail = truncate_text(
             str(payload.get("detail") or event_item.get("event_type") or "状态更新"),
-            60,
+            100,
         )
         clauses.append(f"{severity} {title}({short_id}) {detail}")
 
@@ -45,6 +50,46 @@ def format_push_user_line(events: list[dict[str, Any]], max_line_chars: int = 32
     if len(full_text) <= max_line_chars:
         return full_text
     return full_text[: max_line_chars - 1] + "…"
+
+
+def is_event_still_valid(
+    event_item: dict[str, Any],
+    now_ts: float,
+    config: RouterConfig,
+) -> bool:
+    """推送前按 SQLite 最新事实态二次校验事件是否仍成立，防止已自愈瞬态抖动误推送。"""
+    severity = str(event_item.get("severity") or "P2")
+    event_type = str(event_item.get("event_type") or "")
+    if severity == "P0" or event_type == "hard_error":
+        return True
+
+    live_state = event_item.get("session_live")
+    if not isinstance(live_state, dict):
+        return False
+
+    live_status = str(live_state.get("status") or "unknown")
+    live_flags = list(live_state.get("active_flags") or [])
+    live_fails = int(live_state.get("consecutive_fails") or 0)
+    live_last_activity = float(live_state.get("last_activity_at") or 0)
+
+    if event_type == "retry_loop":
+        return (
+            live_status == "active"
+            and live_fails >= config.retry_loop_threshold
+        )
+    if event_type == "human_block_timeout":
+        return live_status == "active" and any(
+            flag in ("waitingOnApproval", "waitingOnUserInput")
+            for flag in live_flags
+        )
+    if event_type == "silent_hang":
+        return (
+            live_status == "active"
+            and (now_ts - live_last_activity) >= config.silent_hang_seconds
+        )
+    if event_type == "milestone":
+        return live_status != "active"
+    return True
 
 
 class ProactivePusher:
@@ -64,19 +109,63 @@ class ProactivePusher:
             client, store, config
         )
 
-    def flush_pending_events(self, *, allow_auto_heal: bool = True) -> dict[str, Any]:
+    def flush_pending_events(
+        self,
+        *,
+        allow_auto_heal: bool = True,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
         """尝试把一批 pending 事件推送进空闲 Router Session；忙态或未初始化时安全推迟。"""
-        pending = self._store.list_pending_events_for_push(
-            limit=self._config.push_batch_max_events,
+        current_ts = time.time() if now_ts is None else now_ts
+        # 多取若干候选，避免前置已自愈过期事件挤占本轮有效事件的推送名额
+        fetch_limit = max(self._config.push_batch_max_events * 4, 20)
+        candidates = self._store.list_pending_events_for_push(
+            limit=fetch_limit,
             include_milestones=self._config.push_milestones,
         )
-        if not pending:
+        if not candidates:
             return {
                 "action": "noop",
                 "reason": "no_pending_events",
                 "pushed_count": 0,
             }
 
+        expired_ids: list[str] = []
+        settling_events: list[dict[str, Any]] = []
+        ready_events: list[dict[str, Any]] = []
+        for event_item in candidates:
+            if not is_event_still_valid(event_item, current_ts, self._config):
+                expired_ids.append(str(event_item["event_id"]))
+                continue
+            severity = str(event_item.get("severity") or "P2")
+            age_s = max(0.0, current_ts - float(event_item.get("created_at") or 0))
+            # P0 硬异常 0 秒立即推送；P1/P2 需度过稳定观察窗口后再推送
+            if severity != "P0" and age_s < self._config.push_settle_seconds:
+                settling_events.append(event_item)
+                continue
+            if len(ready_events) < self._config.push_batch_max_events:
+                ready_events.append(event_item)
+
+        if expired_ids:
+            self._store.mark_events_expired(expired_ids)
+
+        if not ready_events:
+            if settling_events:
+                return {
+                    "action": "deferred",
+                    "reason": "settling",
+                    "settling_count": len(settling_events),
+                    "expired_count": len(expired_ids),
+                    "pushed_count": 0,
+                }
+            return {
+                "action": "noop",
+                "reason": "all_events_expired",
+                "expired_count": len(expired_ids),
+                "pushed_count": 0,
+            }
+
+        pending = ready_events
         has_p0 = any(item.get("severity") == "P0" for item in pending)
         router_state = self._router_manager.inspect_bound_router()
         healed_info: Optional[dict[str, Any]] = None
@@ -121,31 +210,30 @@ class ProactivePusher:
 
         # 若 Router 会话当前尚未加载进内存，先 resume 再 turn/start（保证跨重启仍可推送）
         if router_status == "notLoaded":
-            try:
-                self._client.request(
-                    "thread/resume", {"threadId": router_tid}, timeout=15.0
-                )
-            except RpcError as exc:
-                LOGGER.warning("恢复未加载的 Router 会话失败，延后重试: %s", exc)
+            resumed = self._router_manager.ensure_router_loaded(
+                router_tid, attach_mcp=False
+            )
+            if not resumed:
                 return {
                     "action": "deferred",
                     "reason": "router_resume_failed",
-                    "error": str(exc),
                     "pushed_count": 0,
                 }
 
         push_line = format_push_user_line(pending)
+        turn_params: dict[str, Any] = {
+            "threadId": router_tid,
+            "turnTrigger": "router_proactive_push",
+            "input": [{"type": "text", "text": push_line, "text_elements": []}],
+            "effort": self._config.push_effort,
+        }
+        disabled_plugins = collect_disabled_plugin_ids(self._client)
+        if disabled_plugins:
+            turn_params["disabledPluginIds"] = disabled_plugins
         try:
             turn_resp = self._client.request(
                 "turn/start",
-                {
-                    "threadId": router_tid,
-                    "turnTrigger": "router_proactive_push",
-                    "input": [
-                        {"type": "text", "text": push_line, "text_elements": []}
-                    ],
-                    "effort": self._config.push_effort,
-                },
+                turn_params,
                 timeout=20.0,
             )
         except RpcError as exc:
@@ -167,6 +255,7 @@ class ProactivePusher:
             "router_thread_id": router_tid,
             "push_turn_id": push_turn_id,
             "pushed_count": pushed_count,
+            "expired_count": len(expired_ids),
             "event_ids": event_ids,
             "push_line": push_line,
         }

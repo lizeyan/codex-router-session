@@ -4,7 +4,8 @@
 1. 建立单条全局 WebSocket 长连接监听全机广播（thread/started、thread/status/changed、
    thread/name/updated、thread/readState/changed），绝不对业务会话调用 thread/resume。
 2. 定期执行低频只读对账（reconcile_once）：采集顶层受管会话及活跃子代理的 Layer 1 事实态，
-   上浮子代理异常，写入 SQLite WAL 并按冷却窗口生成 session_events 告警记录。
+   仅对顶层主会话自身异常生成 session_events 告警（子代理问题交由父会话自治，仅作状态折叠），
+   并对 Router 会话自身保持常驻订阅防止被卸载后丢弃瘦身配置。
 3. 在关键节点（冷启动、active->idle 完成、异常进入、长任务 180s 心跳）触发 Layer 2 轻量摘要。
 """
 
@@ -65,6 +66,7 @@ class RouterDaemon:
         self._wake_event = threading.Event()
         self._dirty_lock = threading.Lock()
         self._dirty_threads: set[str] = set()
+        self._router_subscribed_tid: Optional[str] = None
 
     def _is_excluded(self, thread_obj: dict[str, Any]) -> bool:
         """判定是否应硬排除（ephemeral 临时线程、Router 会话自身、配置排除前缀）。"""
@@ -101,6 +103,10 @@ class RouterDaemon:
                 status_type = (params.get("status") or {}).get("type")
                 if status_type == "idle":
                     self._wake_event.set()
+            elif method == "thread/closed":
+                # Router 线程若被意外卸载，清除订阅标记并尽快重新以瘦身配置保活加载
+                self._router_subscribed_tid = None
+                self._wake_event.set()
             return
 
         if method == "thread/status/changed":
@@ -148,6 +154,7 @@ class RouterDaemon:
         *,
         run_summarizer: Optional[bool] = None,
         run_pusher: Optional[bool] = None,
+        ensure_router_sub: Optional[bool] = None,
         max_summaries_per_cycle: int = 4,
     ) -> dict[str, Any]:
         """执行一轮严格只读的全量对账、子代理聚合、异常记录与按需轻量摘要。"""
@@ -160,11 +167,28 @@ class RouterDaemon:
         should_push = (
             self.config.enable_proactive_push if run_pusher is None else run_pusher
         )
+        should_keep_router_sub = (
+            self.config.keep_router_subscribed
+            if ensure_router_sub is None
+            else ensure_router_sub
+        )
 
         loaded_ids = list(
             self.client.request("thread/loaded/list", {}).get("data") or []
         )
         loaded_set = set(loaded_ids)
+
+        # 仅对 Router 线程自身保持常驻订阅，防止被卸载后桌面端以默认 Coding Agent 配置重建；
+        # 绝不对任何业务会话调用 thread/resume
+        if should_keep_router_sub:
+            bound_router_tid = self.store.get_meta("router_thread_id")
+            if bound_router_tid and (
+                self._router_subscribed_tid != bound_router_tid
+                or bound_router_tid not in loaded_set
+            ):
+                if self.router_manager.ensure_router_loaded(bound_router_tid):
+                    self._router_subscribed_tid = bound_router_tid
+                    loaded_set.add(bound_router_tid)
         recent_list = (
             self.client.request(
                 "thread/list",
@@ -235,7 +259,8 @@ class RouterDaemon:
             has_unread = bool((thread_obj.get("_read_state") or {}).get("firstUnread"))
             facts["has_unread"] = has_unread
 
-            # 聚合子代理并对活跃子代理采集事实态，将其 P0/P1 异常上浮至父会话
+            # 聚合子代理并对活跃子代理采集事实态仅用于状态折叠展示；
+            # 子代理自身异常由其上级父会话处理，不再上浮为面向用户的独立告警
             descendants = (
                 self.client.request(
                     "thread/list",
@@ -281,15 +306,6 @@ class RouterDaemon:
                         last_seen_item_id=sub_facts["last_seen_item_id"],
                         facts=sub_facts,
                     )
-                    for sub_anom in sub_facts["anomalies"]:
-                        facts["anomalies"].append(
-                            {
-                                "level": sub_anom["level"],
-                                "kind": f"subagent_{sub_anom['kind']}",
-                                "signature": f"{sub_id[:8]}_{sub_anom['signature']}",
-                                "detail": f"子代理 {sub_facts.get('nickname') or sub_id[:8]}：{sub_anom['detail']}",
-                            }
-                        )
 
             facts["subagent_total"] = len(sub_map)
             facts["subagent_active_count"] = len(active_sub_facts)
@@ -403,6 +419,7 @@ class RouterDaemon:
                 if not self.client.is_connected:
                     LOGGER.info("连接本地 app-server: %s", self.config.app_server_sock)
                     self.client.connect()
+                    self._router_subscribed_tid = None
                     backoff_s = 1.0
                 stats = self.reconcile_once()
                 pushed_count = (stats.get("push_result") or {}).get("pushed_count", 0)

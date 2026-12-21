@@ -75,7 +75,7 @@ SUMMARIZER_DEV_INSTRUCTIONS = """你是 Codex Router 的全会话全局摘要器
 
 4. 【时间先后与阻塞准确】
    - recent_agent_msgs_chronological 与 recent_commands_chronological 均按从旧到新排列，最后一条才是最新状态。
-   - blocker_or_risk 仅记录当前尚未解决的风险或异常（无则严格填“无”）；绝不把已被后续提交/通过覆盖的早期失败当成当前阻塞；若输入 anomalies 非空（含子代理上浮异常），必须如实写清影响。
+   - blocker_or_risk 仅记录顶层主会话当前尚未解决的风险或异常（无则严格填“无”）；绝不把已被后续提交/通过覆盖的早期失败当成当前阻塞，也不把子代理的瞬时重试写入父会话阻塞。
 
 5. 【下一步简洁可执行】
    - next_step（<=35字）：写明接下来要推进的动作或等待的外部依赖。"""
@@ -115,7 +115,6 @@ def build_summary_input(
                 "nickname": sub.get("nickname") or sub.get("short_id"),
                 "status": sub.get("status"),
                 "silent": format_duration(sub.get("silent_duration_s")),
-                "anomalies": sub.get("anomalies") or [],
             }
             for sub in active_subagents
         ],

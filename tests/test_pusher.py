@@ -63,6 +63,20 @@ class FakePushClient:
             return {}
         if method == "threadSection/list":
             return {"data": [{"id": "sec-1", "name": "Codex Router"}], "nextCursor": None}
+        if method == "plugin/installed":
+            return {
+                "marketplaces": [
+                    {
+                        "name": "personal",
+                        "plugins": [
+                            {"id": "codex-router@personal", "enabled": True},
+                            {"id": "workspace-sync@personal", "enabled": True},
+                        ],
+                    }
+                ]
+            }
+        if method == "thread/settings/update":
+            return {}
         if method == "turn/start":
             return {"turn": {"id": "push-turn-777"}}
         raise AssertionError(f"Unexpected RPC: {method} {params}")
@@ -81,6 +95,7 @@ class ProactivePusherTest(unittest.TestCase):
         self.config = RouterConfig(
             db_path=self.db_path,
             router_cwd=self.tmp_root / "router-home",
+            push_settle_seconds=30,
         )
         self.store = RouterStore(self.db_path)
         now_ts = int(time.time())
@@ -112,6 +127,8 @@ class ProactivePusherTest(unittest.TestCase):
     def test_idle_push_orders_p0_first_and_marks_pushed(self) -> None:
         """空闲推送按 P0>P1>P2 合并为单行前缀，使用 router_proactive_push 并原子标记 pushed。"""
         self.store.set_meta("router_thread_id", "router-live-0001")
+        # sess-beta-0002 已进入 idle，milestone 事件度过稳定观察窗后可推送
+        self.store.apply_realtime_status("sess-beta-0002", status="idle", active_flags=[])
         self.store.record_event_if_not_cooled_down(
             thread_id="sess-beta-0002",
             severity="P2",
@@ -129,7 +146,7 @@ class ProactivePusherTest(unittest.TestCase):
 
         fake_client = FakePushClient(router_status="idle")
         pusher = ProactivePusher(fake_client, self.store, self.config)
-        res = pusher.flush_pending_events()
+        res = pusher.flush_pending_events(now_ts=time.time() + 35)
 
         self.assertEqual(res["action"], "pushed")
         self.assertEqual(res["pushed_count"], 2)
@@ -140,13 +157,17 @@ class ProactivePusherTest(unittest.TestCase):
         turn_calls = [params for method, params in fake_client.calls if method == "turn/start"]
         self.assertEqual(len(turn_calls), 1)
         self.assertEqual(turn_calls[0]["turnTrigger"], "router_proactive_push")
+        self.assertEqual(turn_calls[0]["disabledPluginIds"], ["workspace-sync@personal"])
         self.assertEqual(self.store.get_meta("last_push_turn_id"), "push-turn-777")
         # 已推送事件不再出现在 pending 队列中
-        self.assertEqual(pusher.flush_pending_events()["action"], "noop")
+        self.assertEqual(pusher.flush_pending_events(now_ts=time.time() + 40)["action"], "noop")
 
     def test_busy_router_defers_without_interrupting(self) -> None:
         """用户正在 Router 会话对话（active）时绝不打断，保留 pending 等待合并。"""
         self.store.set_meta("router_thread_id", "router-live-0001")
+        self.store.apply_realtime_status(
+            "sess-alpha-0001", status="active", active_flags=["waitingOnApproval"]
+        )
         self.store.record_event_if_not_cooled_down(
             thread_id="sess-alpha-0001",
             severity="P1",
@@ -156,7 +177,7 @@ class ProactivePusherTest(unittest.TestCase):
         )
         fake_client = FakePushClient(router_status="active")
         pusher = ProactivePusher(fake_client, self.store, self.config)
-        res = pusher.flush_pending_events()
+        res = pusher.flush_pending_events(now_ts=time.time() + 35)
 
         self.assertEqual(res["action"], "deferred")
         self.assertEqual(res["reason"], "router_busy")
@@ -170,6 +191,24 @@ class ProactivePusherTest(unittest.TestCase):
     def test_not_loaded_router_resumes_before_turn_start(self) -> None:
         """Router 会话处于 notLoaded 时先 thread/resume 再 turn/start。"""
         self.store.set_meta("router_thread_id", "router-live-0001")
+        # 模拟 sess-alpha-0001 确实处于静默超时状态
+        self.store.upsert_session_facts(
+            thread_id="sess-alpha-0001",
+            parent_thread_id=None,
+            name="重构告警网关",
+            preview="重构告警网关",
+            cwd="/repo/demo",
+            git_branch="main",
+            source_kind="vscode",
+            status="active",
+            active_flags=[],
+            active_turn_id="t1",
+            has_unread=False,
+            last_activity_at=int(time.time()) - 900,
+            consecutive_fails=0,
+            last_seen_item_id="i1",
+            facts={},
+        )
         self.store.record_event_if_not_cooled_down(
             thread_id="sess-alpha-0001",
             severity="P1",
@@ -179,12 +218,87 @@ class ProactivePusherTest(unittest.TestCase):
         )
         fake_client = FakePushClient(router_status="notLoaded")
         pusher = ProactivePusher(fake_client, self.store, self.config)
-        res = pusher.flush_pending_events()
+        res = pusher.flush_pending_events(now_ts=time.time() + 35)
 
         self.assertEqual(res["action"], "pushed")
         methods = [method for method, _ in fake_client.calls]
         self.assertIn("thread/resume", methods)
         self.assertLess(methods.index("thread/resume"), methods.index("turn/start"))
+
+    def test_settle_window_defers_p1_and_live_revalidation_expires_recovered_events(self) -> None:
+        """P1/P2 受 30s 观察窗延迟（P0 立即推），且已自愈的 retry_loop 与重激活 milestone 自动过期不推送。"""
+        self.store.set_meta("router_thread_id", "router-live-0001")
+        base_ts = time.time()
+
+        # sess-alpha-0001 正在经历连续 6 次失败
+        self.store.upsert_session_facts(
+            thread_id="sess-alpha-0001",
+            parent_thread_id=None,
+            name="重构告警网关",
+            preview="重构告警网关",
+            cwd="/repo/demo",
+            git_branch="main",
+            source_kind="vscode",
+            status="active",
+            active_flags=[],
+            active_turn_id="t1",
+            has_unread=False,
+            last_activity_at=int(base_ts),
+            consecutive_fails=6,
+            last_seen_item_id="i1",
+            facts={},
+        )
+        self.store.record_event_if_not_cooled_down(
+            thread_id="sess-alpha-0001",
+            severity="P1",
+            event_type="retry_loop",
+            dedup_key="rl-1",
+            payload={"detail": "连续 6 次失败"},
+        )
+        # sess-beta-0002 已重新变为 active，历史 milestone 应失效
+        self.store.record_event_if_not_cooled_down(
+            thread_id="sess-beta-0002",
+            severity="P2",
+            event_type="milestone",
+            dedup_key="ms-stale",
+            payload={"detail": "旧完成通知"},
+        )
+
+        fake_client = FakePushClient(router_status="idle")
+        pusher = ProactivePusher(fake_client, self.store, self.config)
+        # 第 1 次（刚产生 5 秒）：stale milestone 被标 expired，retry_loop 留在 settling
+        res_settle = pusher.flush_pending_events(now_ts=base_ts + 5)
+        self.assertEqual(res_settle["action"], "deferred")
+        self.assertEqual(res_settle["reason"], "settling")
+        self.assertEqual(res_settle["expired_count"], 1)
+        self.assertEqual(res_settle["settling_count"], 1)
+
+        # 观察窗期间 sess-alpha-0001 自己恢复了（consecutive_fails 归零）
+        self.store.upsert_session_facts(
+            thread_id="sess-alpha-0001",
+            parent_thread_id=None,
+            name="重构告警网关",
+            preview="重构告警网关",
+            cwd="/repo/demo",
+            git_branch="main",
+            source_kind="vscode",
+            status="active",
+            active_flags=[],
+            active_turn_id="t1",
+            has_unread=False,
+            last_activity_at=int(base_ts + 20),
+            consecutive_fails=0,
+            last_seen_item_id="i2",
+            facts={},
+        )
+        res_expired = pusher.flush_pending_events(now_ts=base_ts + 35)
+        self.assertEqual(res_expired["action"], "noop")
+        self.assertEqual(res_expired["reason"], "all_events_expired")
+        self.assertEqual(res_expired["expired_count"], 1)
+        self.assertEqual(
+            len([method for method, _ in fake_client.calls if method == "turn/start"]),
+            0,
+        )
 
     def test_deleted_router_auto_heals_on_p0_only_and_skips_when_unbound(self) -> None:
         """从未初始化（unbound）时静默跳过；已绑定但被删时，遇 P0 自动自愈并推送。"""

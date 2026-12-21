@@ -18,9 +18,9 @@
   - `extractor.py`：Layer 1 零侵入只读采集器（零 `thread/resume` 穿透 `active` 会话）、`subAgent` 与 `attachedToThreadId` 边界区分、`Response annotations` 清洗、全会话时间轴骨架采样与 4 类异常判定。
   - `summarizer.py`：Layer 2 全会话双尺度自包含摘要器（冷启动时间轴骨架 + 增量滚动更新 + 初心 Case 锚点保留 + `ephemeral: true` 轻量模型调用）。
   - `router_session.py`：单一 Router Session 生命周期管理（`sandbox="read-only"` + `approvalPolicy="on-request"` 硬约束、线程级 MCP 附挂、`threadSection` 独立侧边栏分组置顶、误删/归档自愈且不丢 SQLite 历史摘要）。
-  - `pusher.py`：空闲 `turn/start` 主动推送引擎（单行极简 `🔔 [Router 推送 · N 条]` 气泡、`turnTrigger="router_proactive_push"` 驱动未读红点、忙态自动推迟合并、`notLoaded` 自动 `resume`、P0 硬异常触发误删自愈）。
-  - `daemon.py`：本地常驻状态维护守护进程（全局广播驱动 + 低频只读对账 + 子代理异常上浮 + 4 节点增量摘要调度 + Router 回落空闲时立即唤醒主动推送）。
-  - `mcp_server.py`：stdio MCP `2025-11-25` 服务端，暴露 5 个稳定工具（`sessions_list` / `session_detail` / `session_dispatch` / `session_create` / `alerts_control`），支持单字段 `oneOf+default` Elicitation 确认卡片、`<100ms` 秒拒自动降级文本编号令牌与兼容旧版 Git 的隔离 worktree 分叉。
+  - `pusher.py`：空闲 `turn/start` 主动推送引擎（非 P0 稳定观察窗 + 推送前二次状态复核自动过期已自愈抖动、方案 2A 零工具直出卡片、`turnTrigger="router_proactive_push"` 驱动未读红点、忙态自动推迟合并、`notLoaded` 自动以瘦身配置 `resume`、P0 硬异常触发误删自愈）。
+  - `daemon.py`：本地常驻状态维护守护进程（全局广播驱动 + 低频只读对账 + 仅监控顶层主会话告警、子代理仅状态折叠 + Router 线程常驻保活订阅 + 4 节点增量摘要调度 + Router 回落空闲时立即唤醒主动推送）。
+  - `mcp_server.py`：stdio MCP `2025-11-25` 服务端，暴露 5 个稳定工具（`sessions_list` 预聚合 `project` 并压缩返回体 / `session_detail` / `session_dispatch` / `session_create` / `alerts_control`），支持单字段 `oneOf+default` Elicitation 确认卡片、`<100ms` 秒拒自动降级文本编号令牌与兼容旧版 Git 的隔离 worktree 分叉。
   - `cli.py`：统一 CLI 入口（`init-router` / `daemon` / `push-once` / `print-config` / `sync-once` / `status` / `mcp` / `hook-event`）。
 - `plugin/`：完整 Codex 本地插件包：
   - `plugin/.codex-plugin/plugin.json`：Codex 插件清单（名称、能力与默认提示词）。

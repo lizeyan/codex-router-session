@@ -61,6 +61,32 @@ class FakeRouterLifecycleClient:
             return {"section": section_obj}
         if method == "thread/section/move":
             return {}
+        if method == "plugin/installed":
+            return {
+                "marketplaces": [
+                    {
+                        "name": "personal",
+                        "plugins": [
+                            {"id": "codex-router@personal", "enabled": True},
+                            {"id": "workspace-sync@personal", "enabled": True},
+                        ],
+                    },
+                    {
+                        "name": "openai-curated",
+                        "plugins": [
+                            {"id": "google-drive@openai-curated", "enabled": True},
+                            {"id": "disabled-one@openai-curated", "enabled": False},
+                        ],
+                    },
+                ]
+            }
+        if method == "thread/settings/update":
+            return {}
+        if method == "thread/resume":
+            tid = params["threadId"]
+            if tid not in self.threads:
+                raise RpcError(method, {"code": -32004, "message": "thread not found"})
+            return {"thread": self.threads[tid]}
         raise AssertionError(f"Unexpected RPC: {method} {params}")
 
 
@@ -97,7 +123,29 @@ class RouterSessionManagerTest(unittest.TestCase):
         self.assertEqual(len(start_calls), 1)
         self.assertEqual(start_calls[0]["approvalPolicy"], "on-request")
         self.assertEqual(start_calls[0]["sandbox"], "read-only")
+        self.assertIn("Codex Router", start_calls[0]["baseInstructions"])
+        self.assertIn("严禁调用任何工具", start_calls[0]["baseInstructions"])
         self.assertIn("mcp_servers.codex_router.command", start_calls[0]["config"])
+        self.assertFalse(start_calls[0]["config"]["features.shell_tool"])
+        self.assertFalse(start_calls[0]["config"]["features.unified_exec"])
+        self.assertFalse(start_calls[0]["config"]["features.multi_agent"])
+        self.assertFalse(start_calls[0]["config"]["features.apps"])
+        self.assertEqual(start_calls[0]["config"]["model_reasoning_effort"], "low")
+
+        # 自动落盘 <router_cwd>/AGENTS.md 并通过 thread/settings/update 禁用无关插件
+        agents_file = self.config.router_cwd / "AGENTS.md"
+        self.assertTrue(agents_file.exists())
+        self.assertIn("纯路由，不亲自干活", agents_file.read_text(encoding="utf-8"))
+        settings_calls = [
+            params for method, params in fake_client.calls if method == "thread/settings/update"
+        ]
+        self.assertEqual(len(settings_calls), 1)
+        self.assertEqual(settings_calls[0]["effort"], "low")
+        self.assertEqual(
+            set(settings_calls[0]["disabledPluginIds"]),
+            {"workspace-sync@personal", "google-drive@openai-curated"},
+        )
+        self.assertNotIn("codex-router@personal", settings_calls[0]["disabledPluginIds"])
 
         # 二次调用：复用原单实例，不再新建线程也不重复建分组
         second = manager.ensure_router_session()
@@ -159,6 +207,20 @@ class RouterSessionManagerTest(unittest.TestCase):
         self.assertTrue(res["created"])
         self.assertFalse(res["section"]["pinned"])
         self.assertIn("warning", res["section"])
+
+    def test_ensure_router_loaded_applies_pruned_config_and_settings(self) -> None:
+        """常驻保活加载 Router 线程时携带瘦身 features、baseInstructions 与插件裁剪。"""
+        fake_client = FakeRouterLifecycleClient(section_supported=True)
+        manager = RouterSessionManager(fake_client, self.store, self.config)
+        created = manager.ensure_router_session()
+
+        ok = manager.ensure_router_loaded(created["thread_id"], attach_mcp=False)
+        self.assertTrue(ok)
+        resume_calls = [params for method, params in fake_client.calls if method == "thread/resume"]
+        self.assertEqual(len(resume_calls), 1)
+        self.assertTrue(resume_calls[0]["excludeTurns"])
+        self.assertFalse(resume_calls[0]["config"]["features.shell_tool"])
+        self.assertNotIn("mcp_servers.codex_router.command", resume_calls[0]["config"])
 
 
 if __name__ == "__main__":

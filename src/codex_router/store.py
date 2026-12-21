@@ -481,6 +481,7 @@ class RouterStore:
                 """
                 SELECT * FROM session_events
                 WHERE state IN ('pending', 'pushed')
+                  AND event_type != 'milestone'
                 ORDER BY created_at DESC
                 """
             ).fetchall()
@@ -684,7 +685,14 @@ class RouterStore:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT e.*, s.display_title AS session_display_title, s.name AS session_name
+                SELECT
+                    e.*,
+                    s.display_title AS session_display_title,
+                    s.name AS session_name,
+                    s.status AS session_status,
+                    s.active_flags_json AS session_active_flags_json,
+                    s.consecutive_fails AS session_consecutive_fails,
+                    s.last_activity_at AS session_last_activity_at
                 FROM session_events AS e
                 LEFT JOIN managed_sessions AS s ON s.thread_id = e.thread_id
                 WHERE e.state = 'pending' {severity_filter}
@@ -704,8 +712,33 @@ class RouterStore:
                 or event_dict["payload"].get("name")
                 or event_dict["thread_id"][:8]
             )
+            if row["session_status"] is not None:
+                event_dict["session_live"] = {
+                    "status": str(row["session_status"]),
+                    "active_flags": json.loads(row["session_active_flags_json"] or "[]"),
+                    "consecutive_fails": int(row["session_consecutive_fails"] or 0),
+                    "last_activity_at": int(row["session_last_activity_at"] or 0),
+                }
+            else:
+                event_dict["session_live"] = None
             results.append(event_dict)
         return results
+
+    def mark_events_expired(self, event_ids: list[str]) -> int:
+        """将推送前二次校验确认已自愈或失效的 pending 事件标记为 expired，不再打扰用户。"""
+        if not event_ids:
+            return 0
+        placeholders = ",".join("?" for _ in event_ids)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE session_events
+                SET state = 'expired'
+                WHERE state = 'pending' AND event_id IN ({placeholders})
+                """,
+                list(event_ids),
+            )
+            return cursor.rowcount
 
     def mark_events_pushed(
         self, event_ids: list[str], *, push_turn_id: Optional[str] = None

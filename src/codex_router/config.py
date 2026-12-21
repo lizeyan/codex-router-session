@@ -39,7 +39,8 @@ class RouterConfig:
     # 4 类异常判定阈值（对齐设计文档 v1.2）
     approval_timeout_seconds: int = 5 * 60
     silent_hang_seconds: int = 10 * 60
-    retry_loop_threshold: int = 3
+    # 偶发 1~5 次工具调用失败属正常现象，默认仅在连续失败达到 6 次且无进展时判定为重试死循环
+    retry_loop_threshold: int = 6
     # 同类异常冷却去重窗口（秒）
     alert_cooldown_seconds: int = 15 * 60
     # Layer 2 复用本机 Codex 鉴权调用轻量模型（在 ephemeral 临时线程内执行）
@@ -62,4 +63,11 @@ class RouterConfig:
     push_milestones: bool = True
     push_batch_max_events: int = 5
     push_effort: str = "low"
+    # 非 P0 事件推送前稳定观测窗口（秒），配合推送前二次状态校验过滤瞬时自愈抖动
+    push_settle_seconds: int = 30
     auto_heal_router_on_p0: bool = True
+    # Router Harness 瘦身与常驻保活配置（禁用 shell/多代理/Apps 等无关能力，降低首轮开销）
+    router_default_effort: str = "low"
+    router_disable_shell: bool = True
+    router_disable_extra_features: bool = True
+    keep_router_subscribed: bool = True

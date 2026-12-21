@@ -10,6 +10,7 @@ from codex_router.extractor import (
     clean_user_prompt,
     detect_anomalies,
     extract_subagent_parent_id,
+    infer_project_name,
     inspect_thread_facts,
     select_spine_indices,
 )
@@ -213,6 +214,104 @@ class ExtractorTest(unittest.TestCase):
         self.assertIn("早期报错", msgs[0])
         self.assertIn("测试已全部通过", msgs[1])
 
+    def test_retry_loop_threshold_idle_and_file_change_progress(self) -> None:
+        """偶发 1~5 次工具报错、已空闲会话或中间有文件修改进展时，均不误报 retry_loop。"""
+        default_cfg = RouterConfig()
+        self.assertEqual(default_cfg.retry_loop_threshold, 6)
+
+        # 5 次失败低于默认阈值 6 -> 不告警
+        below_thresh = detect_anomalies(
+            status="active",
+            active_flags=[],
+            latest_turn_status="inProgress",
+            latest_turn_error=None,
+            consecutive_fails=5,
+            silent_duration_s=15,
+            in_progress_item=None,
+            config=default_cfg,
+        )
+        self.assertEqual(below_thresh, [])
+
+        # 已转入 idle 的会话即使尾部有 6 次失败也不报 retry_loop
+        idle_session = detect_anomalies(
+            status="idle",
+            active_flags=[],
+            latest_turn_status="completed",
+            latest_turn_error=None,
+            consecutive_fails=6,
+            silent_duration_s=15,
+            in_progress_item=None,
+            config=default_cfg,
+        )
+        self.assertEqual(idle_session, [])
+
+        # active 且连续失败 >= 6 -> 触发 retry_loop
+        at_thresh = detect_anomalies(
+            status="active",
+            active_flags=[],
+            latest_turn_status="inProgress",
+            latest_turn_error=None,
+            consecutive_fails=6,
+            silent_duration_s=15,
+            in_progress_item=None,
+            config=default_cfg,
+        )
+        self.assertEqual([item["kind"] for item in at_thresh], ["retry_loop"])
+
+        # 工具失败之间夹有成功 fileChange 说明仍在实质推进，打断连续失败统计
+        now_ts = 1_700_000_000.0
+        fake_client = FakeReadOnlyClient(
+            turns=[{"id": "t1", "status": "inProgress", "startedAt": now_ts - 60}],
+            items_desc=[
+                {
+                    "completedAtMs": int((now_ts - 5) * 1000),
+                    "item": {
+                        "id": "cmd-fail-1",
+                        "type": "commandExecution",
+                        "command": "pytest",
+                        "status": "failed",
+                        "exitCode": 1,
+                    },
+                },
+                {
+                    "completedAtMs": int((now_ts - 10) * 1000),
+                    "item": {
+                        "id": "edit-1",
+                        "type": "fileChange",
+                        "status": "completed",
+                        "changes": [{"path": "/workspace/faultscout/a.py"}],
+                    },
+                },
+                {
+                    "completedAtMs": int((now_ts - 20) * 1000),
+                    "item": {
+                        "id": "cmd-fail-2",
+                        "type": "commandExecution",
+                        "command": "pytest",
+                        "status": "failed",
+                        "exitCode": 1,
+                    },
+                },
+            ],
+            items_asc=[],
+        )
+        facts = inspect_thread_facts(
+            fake_client,
+            {
+                "id": "tid-progress-1",
+                "status": {"type": "active", "activeFlags": []},
+                "cwd": "/workspace/.codex/worktrees/65cb/FaultScout",
+                "updatedAt": now_ts - 5,
+                "source": "vscode",
+            },
+            now_ts=now_ts,
+            is_loaded=True,
+            config=default_cfg,
+        )
+        self.assertEqual(facts["consecutive_fails"], 1)
+        self.assertEqual(infer_project_name("/workspace/.codex/worktrees/65cb/FaultScout"), "FaultScout")
+        self.assertEqual(infer_project_name("/home/user/api_server"), "api_server")
+        self.assertEqual(infer_project_name(None), "other")
 
 if __name__ == "__main__":
     unittest.main()

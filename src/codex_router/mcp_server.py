@@ -33,6 +33,7 @@ from codex_router.extractor import (
     clean_user_prompt,
     extract_user_text_from_item,
     format_duration,
+    infer_project_name,
     short_cwd,
     truncate_text,
 )
@@ -610,9 +611,9 @@ class RouterMcpServer:
                         "short_id": thread_obj["id"][:8],
                         "display_title": thread_obj.get("name")
                         or truncate_text(thread_obj.get("preview"), 32),
+                        "project": infer_project_name(thread_obj.get("cwd")),
                         "status": status_obj.get("type") or "notLoaded",
                         "cwd": short_cwd(thread_obj.get("cwd")),
-                        "cwd_full": thread_obj.get("cwd"),
                         "archived": bool(thread_obj.get("archived")),
                         "updated_at": thread_obj.get("updatedAt"),
                     }
@@ -630,12 +631,14 @@ class RouterMcpServer:
             exclude_thread_id=router_tid,
         )
         overview: list[dict[str, Any]] = []
+        projects_summary: dict[str, dict[str, int]] = {}
         query_lower = query_text.lower()
         cwd_lower = cwd_filter.lower()
 
         for sess in sessions:
             if cwd_lower and cwd_lower not in str(sess.get("cwd") or "").lower():
                 continue
+            project_name = infer_project_name(sess.get("cwd"))
             summary = sess.get("summary") or {}
             if query_lower:
                 haystack = " ".join(
@@ -643,6 +646,7 @@ class RouterMcpServer:
                     for part in (
                         sess.get("display_title"),
                         sess.get("name"),
+                        project_name,
                         sess.get("cwd"),
                         summary.get("mission"),
                         summary.get("progress_short"),
@@ -652,33 +656,67 @@ class RouterMcpServer:
                 if query_lower not in haystack:
                     continue
 
-            silent_s = max(0.0, now_ts - float(sess["last_activity_at"]))
-            overview.append(
-                {
-                    "thread_id": sess["thread_id"],
-                    "short_id": sess["short_id"],
-                    "display_title": sess["display_title"] or sess["short_id"],
-                    "title_source": sess["title_source"],
-                    "status": sess["status"],
-                    "active_flags": sess["active_flags"],
-                    "cwd": short_cwd(sess.get("cwd")),
-                    "cwd_full": sess.get("cwd"),
-                    "git_branch": sess.get("git_branch"),
-                    "has_unread": sess["has_unread"],
-                    "silent_duration": format_duration(silent_s),
-                    "mission": summary.get("mission"),
-                    "progress_short": summary.get("progress_short"),
-                    "blocker_or_risk": summary.get("blocker_or_risk"),
-                    "next_step": summary.get("next_step"),
-                    "subagents_summary": sess.get("subagents_summary"),
-                    "open_alerts": sess.get("open_alerts") or [],
-                    "summary_updated_at": summary.get("updated_at"),
-                }
+            proj_bucket = projects_summary.setdefault(
+                project_name, {"total": 0, "active": 0}
             )
+            proj_bucket["total"] += 1
+            if sess["status"] == "active":
+                proj_bucket["active"] += 1
+
+            silent_s = max(0.0, now_ts - float(sess["last_activity_at"]))
+            # 精简返回体：移除冗余 short_id/路径/分支/next_step（详情可由 session_detail 按需查看），
+            # 仅保留项目归属、实时状态与总览摘要，把 13~15 个会话的返回体稳定压在 ~4KB
+            compact_entry: dict[str, Any] = {
+                "thread_id": sess["thread_id"],
+                "display_title": sess["display_title"] or sess["short_id"],
+                "project": project_name,
+                "status": sess["status"],
+                "silent_duration": format_duration(silent_s),
+            }
+            if sess.get("active_flags"):
+                compact_entry["active_flags"] = sess["active_flags"]
+            if sess.get("has_unread"):
+                compact_entry["has_unread"] = True
+            if summary.get("mission"):
+                compact_entry["mission"] = summary["mission"]
+            if summary.get("progress_short"):
+                compact_entry["progress_short"] = summary["progress_short"]
+            blocker_text = str(summary.get("blocker_or_risk") or "").strip()
+            if blocker_text and blocker_text != "无":
+                compact_entry["blocker_or_risk"] = blocker_text
+
+            sub_info = sess.get("subagents_summary") or {}
+            tracked_subs = int(sub_info.get("tracked_count") or 0)
+            if tracked_subs > 0:
+                compact_subs: dict[str, Any] = {
+                    "active": int(sub_info.get("active_count") or 0),
+                    "total": tracked_subs,
+                }
+                active_names = [
+                    str(sub_item.get("title") or sub_item.get("short_id"))
+                    for sub_item in (sub_info.get("active") or [])
+                ]
+                if active_names:
+                    compact_subs["active_names"] = active_names
+                compact_entry["subagents"] = compact_subs
+
+            raw_alerts = sess.get("open_alerts") or []
+            if raw_alerts:
+                compact_entry["open_alerts"] = [
+                    {
+                        "level": alert_item.get("severity"),
+                        "type": alert_item.get("event_type"),
+                        "detail": (alert_item.get("payload") or {}).get("detail"),
+                    }
+                    for alert_item in raw_alerts
+                ]
+
+            overview.append(compact_entry)
 
         return {
             "scope": scope,
             "count": len(overview),
+            "projects_summary": projects_summary,
             "sessions": overview,
         }
 
@@ -1604,7 +1642,9 @@ class RouterMcpServer:
                                 {
                                     "type": "text",
                                     "text": json.dumps(
-                                        result_obj, ensure_ascii=False
+                                        result_obj,
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
                                     ),
                                 }
                             ],

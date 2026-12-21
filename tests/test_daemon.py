@@ -14,14 +14,17 @@ from codex_router.store import RouterStore
 
 
 class FakeDaemonClient:
-    """模拟 app-server 全局只读接口，验证 Daemon 零侵入对账与异常上浮。"""
+    """模拟 app-server 全局只读接口，验证 Daemon 对业务会话零 resume、子代理不上浮告警与 Router 保活订阅。"""
 
     def __init__(self, now_ts: float) -> None:
         self.now_ts = now_ts
         self.is_connected = True
         self.methods_called: list[str] = []
+        self.resume_targets: list[str] = []
         self._handler: Any = None
         self.parent_status = "active"
+        self.parent_turn_status = "inProgress"
+        self.parent_turn_error: Any = None
 
     def set_notification_handler(self, handler: Any) -> None:
         self._handler = handler
@@ -131,13 +134,26 @@ class FakeDaemonClient:
                 "data": [
                     {
                         "id": "parent-turn-1",
-                        "status": "inProgress" if self.parent_status == "active" else "completed",
+                        "status": self.parent_turn_status
+                        if self.parent_status == "active"
+                        else "completed",
+                        "error": self.parent_turn_error,
                         "startedAt": self.now_ts - 30,
                     }
                 ]
             }
         if method == "thread/items/list":
             return {"data": []}
+        if method == "thread/resume":
+            tid = params["threadId"]
+            if tid != "router-self-9999":
+                raise AssertionError(f"严禁对业务会话调用 thread/resume: {tid}")
+            self.resume_targets.append(tid)
+            return {"thread": {"id": tid}}
+        if method == "plugin/installed":
+            return {"marketplaces": []}
+        if method == "thread/settings/update":
+            return {}
         if method == "turn/start":
             return {"turn": {"id": "daemon-push-turn-1"}}
         raise AssertionError(f"Unexpected RPC: {method} {params}")
@@ -158,36 +174,54 @@ class RouterDaemonTest(unittest.TestCase):
             db_path=self.db_path,
             enable_summarizer=False,
             silent_hang_seconds=600,
+            router_cwd=Path(self._tmp_dir.name) / "router-home",
         )
 
     def tearDown(self) -> None:
         self._tmp_dir.cleanup()
 
-    def test_reconcile_escalates_subagent_hang_and_excludes_router_and_exec(self) -> None:
-        """子代理静默卡死应上浮至父会话告警，同时排除 router_thread_id / ephemeral / exec。"""
+    def test_reconcile_does_not_escalate_subagent_alerts_and_keeps_router_subscribed(self) -> None:
+        """子代理静默卡死仅作状态折叠、不生成用户告警；排除 router/ephemeral/exec，且保活订阅仅针对 Router。"""
         now_ts = time.time()
         fake_client = FakeDaemonClient(now_ts)
         daemon = RouterDaemon(self.config, store=self.store, client=fake_client)
 
         stats = daemon.reconcile_once(run_summarizer=False)
         self.assertEqual(stats["managed_sessions"], 1)
-        self.assertEqual(stats["events_created"], 1)
-        self.assertEqual(stats["push_result"]["action"], "pushed")
-        self.assertEqual(stats["push_result"]["pushed_count"], 1)
-        self.assertNotIn("thread/resume", fake_client.methods_called)
+        self.assertEqual(stats["events_created"], 0)
+        self.assertEqual(stats["push_result"]["action"], "noop")
+        # 仅对 Router 自身做过一次保活订阅，绝不侵入任何业务会话
+        self.assertEqual(fake_client.resume_targets, ["router-self-9999"])
 
         # 确认被排除会话未入库
         self.assertIsNone(self.store.get_session("router-self-9999"))
         self.assertIsNone(self.store.get_session("ephem-temp-0001"))
         self.assertIsNone(self.store.get_session("exec-oneshot-01"))
 
-        # 父会话应收到子代理上浮的 P1 silent_hang 告警，且已被自动推送进空闲 Router 会话
+        # 子代理仍入库用于父会话折叠展示，但不会产生推给用户的告警
+        self.assertIsNotNone(self.store.get_session("sub-child-0001"))
+        parent_events = self.store.list_events(thread_id="parent-top-0001")
+        self.assertEqual(parent_events, [])
+
+        # 若顶层主会话自身发生 P0 硬异常，则立即建档并推送
+        fake_client.parent_turn_status = "failed"
+        fake_client.parent_turn_error = {"code": "contextWindowExceeded"}
+        stats_p0 = daemon.reconcile_once(run_summarizer=False)
+        self.assertEqual(stats_p0["events_created"], 1)
+        self.assertEqual(stats_p0["push_result"]["action"], "pushed")
         parent_events = self.store.list_events(thread_id="parent-top-0001")
         self.assertEqual(len(parent_events), 1)
-        self.assertEqual(parent_events[0]["severity"], "P1")
-        self.assertEqual(parent_events[0]["event_type"], "subagent_silent_hang")
+        self.assertEqual(parent_events[0]["severity"], "P0")
+        self.assertEqual(parent_events[0]["event_type"], "hard_error")
         self.assertEqual(parent_events[0]["state"], "pushed")
-        self.assertIn("ExploreSub", parent_events[0]["payload"]["detail"])
+
+    def test_sync_once_mode_skips_router_subscription(self) -> None:
+        """ensure_router_sub=False（如 sync-once）保持绝对零 thread/resume 只读。"""
+        now_ts = time.time()
+        fake_client = FakeDaemonClient(now_ts)
+        daemon = RouterDaemon(self.config, store=self.store, client=fake_client)
+        daemon.reconcile_once(run_summarizer=False, run_pusher=False, ensure_router_sub=False)
+        self.assertEqual(fake_client.resume_targets, [])
 
     def test_handle_global_broadcast_updates_status_and_unread(self) -> None:
         """全局 WebSocket 广播应即时同步状态、未读标记与用户改名。"""
