@@ -54,3 +54,12 @@ class RouterConfig:
     excluded_thread_prefixes: tuple[str, ...] = ()
     # 确认卡片秒拒（approvalPolicy=never 覆写）快速降级阈值（毫秒）
     fast_decline_threshold_ms: float = 100.0
+    # MVP 2：单一 Router Session 与空闲主动推送配置
+    router_session_name: str = "Codex Router"
+    router_section_name: str = "Codex Router"
+    router_cwd: Path = field(default_factory=lambda: default_db_path().parent)
+    enable_proactive_push: bool = True
+    push_milestones: bool = True
+    push_batch_max_events: int = 5
+    push_effort: str = "low"
+    auto_heal_router_on_p0: bool = True

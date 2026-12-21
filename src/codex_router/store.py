@@ -673,6 +673,68 @@ class RouterStore:
             )
             return cursor.rowcount
 
+    def list_pending_events_for_push(
+        self,
+        *,
+        limit: int = 5,
+        include_milestones: bool = True,
+    ) -> list[dict[str, Any]]:
+        """按严重级别（P0 > P1 > P2）与产生时间先后读取待推送的 pending 事件。"""
+        severity_filter = "" if include_milestones else "AND e.severity IN ('P0', 'P1')"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT e.*, s.display_title AS session_display_title, s.name AS session_name
+                FROM session_events AS e
+                LEFT JOIN managed_sessions AS s ON s.thread_id = e.thread_id
+                WHERE e.state = 'pending' {severity_filter}
+                ORDER BY
+                    CASE e.severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END ASC,
+                    e.created_at ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            event_dict = self._row_to_event(row)
+            event_dict["display_title"] = (
+                row["session_display_title"]
+                or row["session_name"]
+                or event_dict["payload"].get("name")
+                or event_dict["thread_id"][:8]
+            )
+            results.append(event_dict)
+        return results
+
+    def mark_events_pushed(
+        self, event_ids: list[str], *, push_turn_id: Optional[str] = None
+    ) -> int:
+        """将一批已成功通过 turn/start 写入 Router 会话的事件原子标记为 pushed。"""
+        if not event_ids:
+            return 0
+        now_ts = int(time.time())
+        placeholders = ",".join("?" for _ in event_ids)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE session_events
+                SET state = 'pushed', pushed_at = ?
+                WHERE state = 'pending' AND event_id IN ({placeholders})
+                """,
+                [now_ts, *event_ids],
+            )
+            if push_turn_id:
+                conn.execute(
+                    """
+                    INSERT INTO router_meta(key, value, updated_at)
+                    VALUES('last_push_turn_id', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (push_turn_id, now_ts),
+                )
+            return cursor.rowcount
+
     # ---------- dispatch_audit ----------
 
     def record_dispatch_audit(

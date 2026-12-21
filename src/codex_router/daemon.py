@@ -21,6 +21,8 @@ from codex_router.extractor import (
     extract_subagent_parent_id,
     inspect_thread_facts,
 )
+from codex_router.pusher import ProactivePusher
+from codex_router.router_session import RouterSessionManager
 from codex_router.store import RouterStore
 from codex_router.summarizer import SessionSummarizer
 
@@ -37,6 +39,8 @@ class RouterDaemon:
         store: Optional[RouterStore] = None,
         client: Optional[Any] = None,
         summarizer: Optional[SessionSummarizer] = None,
+        router_manager: Optional[RouterSessionManager] = None,
+        pusher: Optional[ProactivePusher] = None,
     ) -> None:
         self.config = config
         self.store = store or RouterStore(config.db_path)
@@ -49,6 +53,12 @@ class RouterDaemon:
             self.client.set_notification_handler(self.handle_notification)
         self.summarizer = summarizer or SessionSummarizer(
             self.client, self.store, self.config
+        )
+        self.router_manager = router_manager or RouterSessionManager(
+            self.client, self.store, self.config
+        )
+        self.pusher = pusher or ProactivePusher(
+            self.client, self.store, self.config, self.router_manager
         )
 
         self._stop_event = threading.Event()
@@ -86,6 +96,11 @@ class RouterDaemon:
             return
         router_tid = self.store.get_meta("router_thread_id")
         if router_tid and thread_id == router_tid:
+            # Router 自身绝不纳入业务会话监控；但一旦它从忙态恢复空闲，立即唤醒循环冲刷积压推送
+            if method == "thread/status/changed":
+                status_type = (params.get("status") or {}).get("type")
+                if status_type == "idle":
+                    self._wake_event.set()
             return
 
         if method == "thread/status/changed":
@@ -132,6 +147,7 @@ class RouterDaemon:
         self,
         *,
         run_summarizer: Optional[bool] = None,
+        run_pusher: Optional[bool] = None,
         max_summaries_per_cycle: int = 4,
     ) -> dict[str, Any]:
         """执行一轮严格只读的全量对账、子代理聚合、异常记录与按需轻量摘要。"""
@@ -140,6 +156,9 @@ class RouterDaemon:
         dirty_ids = self._drain_dirty()
         should_summarize = (
             self.config.enable_summarizer if run_summarizer is None else run_summarizer
+        )
+        should_push = (
+            self.config.enable_proactive_push if run_pusher is None else run_pusher
         )
 
         loaded_ids = list(
@@ -355,6 +374,10 @@ class RouterDaemon:
                     if summary_res is not None:
                         summaries_refreshed += 1
 
+        push_result: Optional[dict[str, Any]] = None
+        if should_push:
+            push_result = self.pusher.flush_pending_events()
+
         elapsed_ms = round((time.perf_counter() - start_clock) * 1000.0, 1)
         return {
             "elapsed_ms": elapsed_ms,
@@ -362,6 +385,7 @@ class RouterDaemon:
             "managed_sessions": managed_count,
             "events_created": events_created,
             "summaries_refreshed": summaries_refreshed,
+            "push_result": push_result,
         }
 
     def stop(self) -> None:
@@ -381,11 +405,13 @@ class RouterDaemon:
                     self.client.connect()
                     backoff_s = 1.0
                 stats = self.reconcile_once()
+                pushed_count = (stats.get("push_result") or {}).get("pushed_count", 0)
                 LOGGER.info(
-                    "对账完成: managed=%d events=%d summaries=%d elapsed=%.1fms",
+                    "对账完成: managed=%d events=%d summaries=%d pushed=%d elapsed=%.1fms",
                     stats["managed_sessions"],
                     stats["events_created"],
                     stats["summaries_refreshed"],
+                    pushed_count,
                     stats["elapsed_ms"],
                 )
                 self._wake_event.wait(timeout=self.config.reconcile_interval_seconds)

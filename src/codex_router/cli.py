@@ -11,10 +11,13 @@ import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from codex_router.app_server import AppServerClient
 from codex_router.config import RouterConfig, default_db_path, default_sock_path
 from codex_router.daemon import RouterDaemon
 from codex_router.extractor import format_duration, short_cwd
 from codex_router.mcp_server import RouterMcpServer
+from codex_router.pusher import ProactivePusher
+from codex_router.router_session import RouterSessionManager
 from codex_router.store import RouterStore
 
 
@@ -67,6 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="仅维护 Layer 1 事实态与异常记录，跳过 Layer 2 轻量摘要",
     )
     daemon_cmd.add_argument(
+        "--no-push",
+        action="store_true",
+        help="禁用空闲 turn/start 主动推送（事件仍记录在 SQLite 供手动查询）",
+    )
+    daemon_cmd.add_argument(
         "--exclude-prefix",
         action="append",
         default=[],
@@ -81,6 +89,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-summarize",
         action="store_true",
         help="仅同步 Layer 1 事实态与异常，不触发轻量模型摘要",
+    )
+    sync_cmd.add_argument(
+        "--push",
+        action="store_true",
+        help="对账完成后顺便触发一次空闲主动推送（默认关闭以保持 sync-once 严格只读）",
     )
     sync_cmd.add_argument(
         "--max-summaries",
@@ -120,6 +133,79 @@ def build_parser() -> argparse.ArgumentParser:
 
     mcp_cmd = subparsers.add_parser("mcp", help="以 stdio 模式运行 MCP 2025-11-25 服务端")
     _add_shared_args(mcp_cmd, suppress_defaults=True)
+
+    init_cmd = subparsers.add_parser(
+        "init-router",
+        help="初始化、置顶或自愈本机唯一的 Codex Router 中控会话",
+    )
+    _add_shared_args(init_cmd, suppress_defaults=True)
+    init_cmd.add_argument(
+        "--force-recreate",
+        action="store_true",
+        help="强制新建并重新绑定 Router 会话（保留 SQLite 全部历史受管摘要）",
+    )
+    init_cmd.add_argument(
+        "--no-pin",
+        action="store_true",
+        help="跳过创建/移入独立侧边栏分组（threadSection）",
+    )
+    init_cmd.add_argument(
+        "--no-attach-mcp",
+        action="store_true",
+        help="不在线程级 config 中注入 codex_router MCP（改用全局 ~/.codex/config.toml 或插件）",
+    )
+    init_cmd.add_argument(
+        "--cwd",
+        type=Path,
+        default=None,
+        help="Router 会话工作目录（默认 ~/.codex/router）",
+    )
+    init_cmd.add_argument(
+        "--name",
+        type=str,
+        default="Codex Router",
+        help="Router 会话与置顶分组展示名（默认 Codex Router）",
+    )
+    init_cmd.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以纯 JSON 输出初始化结果",
+    )
+
+    push_cmd = subparsers.add_parser(
+        "push-once",
+        help="立即尝试将待推送的 pending 事件写入空闲 Router 会话",
+    )
+    _add_shared_args(push_cmd, suppress_defaults=True)
+    push_cmd.add_argument(
+        "--no-auto-heal",
+        action="store_true",
+        help="若已绑定 Router 会话被删/归档，不自动重建",
+    )
+    push_cmd.add_argument(
+        "--no-milestones",
+        action="store_true",
+        help="仅推送 P0/P1 异常告警，跳过 P2 里程碑完成通知",
+    )
+    push_cmd.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以纯 JSON 输出推送结果",
+    )
+
+    cfg_cmd = subparsers.add_parser(
+        "print-config",
+        help="打印一键挂载本地 MCP、插件与常驻 Daemon 的完整配置指引（不修改本机文件）",
+    )
+    _add_shared_args(cfg_cmd, suppress_defaults=True)
+    cfg_cmd.add_argument(
+        "--format",
+        choices=("all", "toml", "plugin", "daemon"),
+        default="all",
+        help="输出段落：all（默认）/ toml / plugin / daemon",
+    )
 
     hook_cmd = subparsers.add_parser(
         "hook-event",
@@ -170,6 +256,56 @@ def _format_status_dashboard(sessions: list[dict[str, Any]], now_ts: float) -> s
     return "\n".join(lines)
 
 
+def _render_setup_guide(config: RouterConfig, section: str) -> str:
+    """生成面向本机真实路径的只读挂载指引，绝不擅自改写用户的 ~/.codex 配置。"""
+    py_bin = sys.executable
+    src_dir = Path(__file__).resolve().parents[1]
+    repo_root = src_dir.parent
+    plugin_dir = repo_root / "plugin"
+    blocks: list[str] = []
+
+    if section in ("all", "toml"):
+        blocks.append(
+            "=== 1. 全局挂载 MCP（可选，二选一：codex mcp add 或追加 ~/.codex/config.toml）===\n"
+            "# 方式 A：一行官方 CLI 写入全局 MCP 配置：\n"
+            f"codex mcp add codex_router --env PYTHONPATH={src_dir} "
+            f"--env CODEX_ROUTER_DB_PATH={config.db_path} "
+            f"--env CODEX_ROUTER_APP_SERVER_SOCK={config.app_server_sock} "
+            f"-- {py_bin} -m codex_router mcp\n\n"
+            "# 方式 B：手动追加到 ~/.codex/config.toml：\n"
+            "[mcp_servers.codex_router]\n"
+            f'command = "{py_bin}"\n'
+            'args = ["-m", "codex_router", "mcp"]\n'
+            f'env = {{ PYTHONPATH = "{src_dir}", CODEX_ROUTER_DB_PATH = "{config.db_path}", CODEX_ROUTER_APP_SERVER_SOCK = "{config.app_server_sock}" }}\n'
+            "# 提示：如果直接运行 `codex-router init-router`（默认开启 --attach-mcp），\n"
+            "# 会通过线程级 config 自动为 Codex Router 会话挂载上述 MCP，无需改动全局 config.toml。"
+        )
+
+    if section in ("all", "plugin"):
+        blocks.append(
+            "=== 2. 安装入口命令与本地插件目录（含 Skill + 互斥 Stop/Interrupt Async Hooks）===\n"
+            f"# (a) 可编辑安装 CLI 入口 `codex-router`：\n"
+            f"pip install --no-build-isolation -e {repo_root}\n\n"
+            f"# (b) 将本地插件包放入个人插件缓存目录（或注册到 ~/.agents/plugins/marketplace.json 后执行 `codex plugin add codex-router@personal`）：\n"
+            f"mkdir -p ~/.codex/plugins/cache/personal/codex-router\n"
+            f"cp -R {plugin_dir} ~/.codex/plugins/cache/personal/codex-router/0.1.0\n\n"
+            "# (c) 在 ~/.codex/config.toml 中启用该个人插件（刷新 Codex 后按提示信任插件 Hooks）：\n"
+            '[plugins."codex-router@personal"]\n'
+            "enabled = true"
+        )
+
+    if section in ("all", "daemon"):
+        blocks.append(
+            "=== 3. 初始化单一 Router 会话并启动常驻状态维护 Daemon ===\n"
+            f"# (a) 创建并置顶唯一的 Codex Router 会话（自动锁定 approvalPolicy=on-request + 附挂 MCP）：\n"
+            f"PYTHONPATH={src_dir} {py_bin} -m codex_router init-router\n\n"
+            f"# (b) 启动常驻 Daemon（全机广播驱动 + 15s 只读对账 + 轻量摘要 + 空闲主动推送）：\n"
+            f"PYTHONPATH={src_dir} {py_bin} -m codex_router daemon --interval 15"
+        )
+
+    return "\n\n".join(blocks)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """解析参数并分发到对应子命令。"""
     parser = build_parser()
@@ -190,6 +326,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "daemon":
         config.reconcile_interval_seconds = args.interval
         config.enable_summarizer = not args.no_summarize
+        config.enable_proactive_push = not args.no_push
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
         daemon = RouterDaemon(config)
 
@@ -203,12 +340,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "sync-once":
         config.enable_summarizer = not args.no_summarize
+        config.enable_proactive_push = bool(args.push)
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
         daemon = RouterDaemon(config)
         try:
             daemon.client.connect()
             stats = daemon.reconcile_once(
                 run_summarizer=not args.no_summarize,
+                run_pusher=bool(args.push),
                 max_summaries_per_cycle=args.max_summaries,
             )
         finally:
@@ -216,11 +355,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.as_json:
             print(json.dumps(stats, ensure_ascii=False))
         else:
+            pushed_count = (stats.get("push_result") or {}).get("pushed_count", 0)
+            push_suffix = f"，主动推送 {pushed_count} 条" if args.push else ""
             print(
                 f"同步完成：已加载 {stats['loaded_threads']} 个线程，"
                 f"受管顶层会话 {stats['managed_sessions']} 个，"
                 f"新增告警/里程碑 {stats['events_created']} 条，"
-                f"刷新摘要 {stats['summaries_refreshed']} 条（耗时 {stats['elapsed_ms']}ms）"
+                f"刷新摘要 {stats['summaries_refreshed']} 条{push_suffix}（耗时 {stats['elapsed_ms']}ms）"
             )
         return 0
 
@@ -241,6 +382,73 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "mcp":
         server = RouterMcpServer(config)
         server.serve_forever()
+        return 0
+
+    if args.command == "init-router":
+        config.router_session_name = args.name
+        config.router_section_name = args.name
+        store = RouterStore(config.db_path)
+        client = AppServerClient(
+            sock_path=config.app_server_sock,
+            client_name="codex-router-init",
+        )
+        try:
+            client.connect()
+            manager = RouterSessionManager(client, store, config)
+            result = manager.ensure_router_session(
+                force_recreate=bool(args.force_recreate),
+                pin_section=not args.no_pin,
+                attach_mcp=not args.no_attach_mcp,
+                cwd_override=args.cwd,
+            )
+        finally:
+            client.close()
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            state_label = (
+                "已自愈重建"
+                if result.get("healed")
+                else ("已创建" if result.get("created") else "已复用现有单实例")
+            )
+            pin_label = (
+                f"已置顶到分组「{result['section']['section_name']}」"
+                if (result.get("section") or {}).get("pinned")
+                else "未置顶分组（仅按名称展示）"
+            )
+            print(
+                f"Codex Router {state_label}：{result['name']} ({result['short_id']}) | "
+                f"thread_id={result['thread_id']} | {pin_label}"
+            )
+        return 0
+
+    if args.command == "push-once":
+        config.push_milestones = not args.no_milestones
+        store = RouterStore(config.db_path)
+        client = AppServerClient(
+            sock_path=config.app_server_sock,
+            client_name="codex-router-pusher",
+        )
+        try:
+            client.connect()
+            pusher = ProactivePusher(client, store, config)
+            result = pusher.flush_pending_events(
+                allow_auto_heal=not args.no_auto_heal
+            )
+        finally:
+            client.close()
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"推送执行完成：action={result['action']} "
+                f"pushed={result.get('pushed_count', 0)} "
+                f"reason={result.get('reason') or result.get('push_turn_id', '-')}"
+            )
+        return 0
+
+    if args.command == "print-config":
+        print(_render_setup_guide(config, args.format))
         return 0
 
     if args.command == "hook-event":

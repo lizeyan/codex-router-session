@@ -11,19 +11,23 @@
 ## 仓库目录
 
 - `docs/codex-router-product-design.html`：自包含离线单页产品与架构设计文档（**v1.2 · 真机 Spike + 活会话追踪与摘要/标题规范校准版**），直接用浏览器打开即可阅读。
-- `src/codex_router/`：MVP 1 零第三方依赖 Python 实现（Python >= 3.10）：
-  - `config.py`：连接路径、异常判定阈值、轻量摘要模型与秒拒降级阈值统一配置。
+- `src/codex_router/`：MVP 1 + MVP 2 零第三方依赖 Python 实现（Python >= 3.10）：
+  - `config.py`：连接路径、异常判定阈值、轻量摘要模型、秒拒降级阈值与主动推送/Router 单实例配置。
   - `app_server.py`：标准库 Unix Socket WebSocket JSON-RPC 2.0 客户端，支持实时消费全机广播通知与有界环形缓冲。
-  - `store.py`：SQLite WAL 4 表存储（`router_meta` / `managed_sessions` / `session_events` / `dispatch_audit`），落实人工标题永久锁定、sub-agent 折叠、冷却去重与告警静默。
+  - `store.py`：SQLite WAL 4 表存储（`router_meta` / `managed_sessions` / `session_events` / `dispatch_audit`），落实人工标题永久锁定、sub-agent 折叠、冷却去重、告警静默与待推事件按优先级出队/原子标记 `pushed`。
   - `extractor.py`：Layer 1 零侵入只读采集器（零 `thread/resume` 穿透 `active` 会话）、`subAgent` 与 `attachedToThreadId` 边界区分、`Response annotations` 清洗、全会话时间轴骨架采样与 4 类异常判定。
   - `summarizer.py`：Layer 2 全会话双尺度自包含摘要器（冷启动时间轴骨架 + 增量滚动更新 + 初心 Case 锚点保留 + `ephemeral: true` 轻量模型调用）。
-  - `daemon.py`：本地常驻状态维护守护进程（全局广播驱动 + 低频只读对账 + 子代理异常上浮 + 4 节点增量摘要调度）。
+  - `router_session.py`：单一 Router Session 生命周期管理（`sandbox="read-only"` + `approvalPolicy="on-request"` 硬约束、线程级 MCP 附挂、`threadSection` 独立侧边栏分组置顶、误删/归档自愈且不丢 SQLite 历史摘要）。
+  - `pusher.py`：空闲 `turn/start` 主动推送引擎（单行极简 `🔔 [Router 推送 · N 条]` 气泡、`turnTrigger="router_proactive_push"` 驱动未读红点、忙态自动推迟合并、`notLoaded` 自动 `resume`、P0 硬异常触发误删自愈）。
+  - `daemon.py`：本地常驻状态维护守护进程（全局广播驱动 + 低频只读对账 + 子代理异常上浮 + 4 节点增量摘要调度 + Router 回落空闲时立即唤醒主动推送）。
   - `mcp_server.py`：stdio MCP `2025-11-25` 服务端，暴露 5 个稳定工具（`sessions_list` / `session_detail` / `session_dispatch` / `session_create` / `alerts_control`），支持单字段 `oneOf+default` Elicitation 确认卡片、`<100ms` 秒拒自动降级文本编号令牌与兼容旧版 Git 的隔离 worktree 分叉。
-  - `cli.py`：统一 CLI 入口（`daemon` / `sync-once` / `status` / `mcp` / `hook-event`）。
-- `plugin/`：Codex 插件骨架：
+  - `cli.py`：统一 CLI 入口（`init-router` / `daemon` / `push-once` / `print-config` / `sync-once` / `status` / `mcp` / `hook-event`）。
+- `plugin/`：完整 Codex 本地插件包：
+  - `plugin/.codex-plugin/plugin.json`：Codex 插件清单（名称、能力与默认提示词）。
+  - `plugin/.mcp.json`：插件内置 `codex_router` stdio MCP 服务声明。
   - `plugin/skills/codex-router/SKILL.md`：Router Session 专属行为规范（两档展示、忙态研判与确认降级、规范自动标题、主动推送渲染）。
   - `plugin/hooks/hooks.json`：Async Hooks 配置，同时订阅严格互斥的 `Stop` 与 `Interrupt`（及 `SessionStart` / `PermissionRequest`）。
-- `tests/`：基于标准库 `unittest` 的 19 项自动化单元测试，覆盖存储、只读采集、摘要器、Daemon 与 MCP Server 全链路。
+- `tests/`：基于标准库 `unittest` 的 28 项自动化单元测试，覆盖存储、只读采集、摘要器、Router 单实例管理、主动推送引擎、Daemon 与 MCP Server 全链路。
 - `spikes/`：针对 `codex-cli 0.174.0` 真机 `app-server` 与 CLI TUI 的最小验证脚本集（零第三方 Python 依赖，不修改 `~/.codex/config.toml` 或 `~/.codex/hooks.json`）：
   - `spikes/app_server_client.py`：标准库实现的 Unix Socket WebSocket JSON-RPC 2.0 客户端。
   - `spikes/spike1_busy_fork.py`：忙态 `thread/fork(beforeTurnId)` 与 Git worktree `cwd` 覆写并发验证。
@@ -42,30 +46,50 @@
 4. **全局广播升级为状态同步主总线 + 极简推送前缀**：未订阅连接也能实时收到全机 `thread/started` / `thread/status/changed` / `thread/readState/changed` / `thread/name/updated` 广播；`turn/start` 推送可稳定驱动 `firstUnread: null -> turnId` 且无需先 `thread/resume`，但合成 `userMessage` 会出现在聊天流中，须保持单行极简可读；`thread/inject_items` 仅对模型可见、UI 零可见。
 5. **Hook 互斥与插件分发**：`Stop` 与 `Interrupt` 严格互斥，插件 `hooks/hooks.json` 必须同时注册两者，并利用插件级 `source: "plugin"` / `trusted` 全局生效能力避免目录信任限制。
 
-## 快速运行 MVP 1（零第三方依赖）
+## 快速上手（MVP 1 + MVP 2，零第三方依赖）
 
 ```bash
-# 1. 运行全部单元测试（19 项）
+# 1. 运行全部单元测试（28 项）
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# 2. 执行一次严格只读状态同步（可先加 --no-summarize 零模型成本体验）
+# 2. 零改全局配置，一键创建并置顶本机唯一的 Codex Router 会话（自动附挂 MCP 与 on-request 策略）
+PYTHONPATH=src python3 -m codex_router init-router
+
+# 3. 执行一次严格只读状态同步（可加 --no-summarize 零模型成本体验；加 --push 顺带触发空闲推送）
 PYTHONPATH=src python3 -m codex_router sync-once --no-summarize
 PYTHONPATH=src python3 -m codex_router status
 
-# 3. 启用 Layer 2 轻量摘要同步（单轮限制最多刷新 2 条）
-PYTHONPATH=src python3 -m codex_router sync-once --max-summaries 2
-
-# 4. 启动常驻状态维护守护进程
+# 4. 启动常驻 Daemon（全机广播驱动 + 15s 只读对账 + 轻量摘要 + 空闲 turn/start 主动推送）
+#    如需仅维护状态不主动推送，可附加 --no-push
 PYTHONPATH=src python3 -m codex_router daemon --interval 15
 
-# 5. 以 stdio 模式启动 MCP 2025-11-25 服务端（供 Codex 插件 / Router Session 挂载）
-PYTHONPATH=src python3 -m codex_router mcp
+# 5. 手动触发一次待推事件下发（如排查推送队列）
+PYTHONPATH=src python3 -m codex_router push-once
 ```
 
-也支持以可编辑模式安装入口命令 `codex-router`：
+### 一键生成本机挂载指引（MCP / 本地插件 / 常驻 Daemon）
+
+直接运行以下命令即可按当前机器实际路径打印完整挂载片段（纯只读输出，不会自动改动 `~/.codex/config.toml` 或 `~/.codex/hooks.json`）：
 
 ```bash
+PYTHONPATH=src python3 -m codex_router print-config --format all
+```
+
+如需全局安装 `codex-router` CLI 命令并挂载本地插件包（含 Skill 与互斥 `Stop`/`Interrupt` Async Hooks）：
+
+```bash
+# 1. 安装入口命令 codex-router
 pip install --no-build-isolation -e .
+
+# 2. （可选）全局注册 MCP 服务（若仅使用 init-router 线程级附挂可跳过）
+codex mcp add codex_router -- codex-router mcp
+
+# 3. （可选）安装本地插件到个人插件缓存目录，并在 ~/.codex/config.toml 启用
+mkdir -p ~/.codex/plugins/cache/personal/codex-router
+cp -R ./plugin ~/.codex/plugins/cache/personal/codex-router/0.1.0
+# 然后在 ~/.codex/config.toml 追加：
+# [plugins."codex-router@personal"]
+# enabled = true
 ```
 
 ## 运行 Spike（本地需已启动 `codex app-server`）

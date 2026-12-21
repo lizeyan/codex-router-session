@@ -26,7 +26,9 @@ class FakeDaemonClient:
     def set_notification_handler(self, handler: Any) -> None:
         self._handler = handler
 
-    def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def request(
+        self, method: str, params: dict[str, Any], timeout: float = 30.0
+    ) -> dict[str, Any]:
         self.methods_called.append(method)
         if method == "thread/loaded/list":
             return {
@@ -136,6 +138,8 @@ class FakeDaemonClient:
             }
         if method == "thread/items/list":
             return {"data": []}
+        if method == "turn/start":
+            return {"turn": {"id": "daemon-push-turn-1"}}
         raise AssertionError(f"Unexpected RPC: {method} {params}")
 
     def close(self) -> None:
@@ -168,6 +172,8 @@ class RouterDaemonTest(unittest.TestCase):
         stats = daemon.reconcile_once(run_summarizer=False)
         self.assertEqual(stats["managed_sessions"], 1)
         self.assertEqual(stats["events_created"], 1)
+        self.assertEqual(stats["push_result"]["action"], "pushed")
+        self.assertEqual(stats["push_result"]["pushed_count"], 1)
         self.assertNotIn("thread/resume", fake_client.methods_called)
 
         # 确认被排除会话未入库
@@ -175,11 +181,12 @@ class RouterDaemonTest(unittest.TestCase):
         self.assertIsNone(self.store.get_session("ephem-temp-0001"))
         self.assertIsNone(self.store.get_session("exec-oneshot-01"))
 
-        # 父会话应收到子代理上浮的 P1 silent_hang 告警
+        # 父会话应收到子代理上浮的 P1 silent_hang 告警，且已被自动推送进空闲 Router 会话
         parent_events = self.store.list_events(thread_id="parent-top-0001")
         self.assertEqual(len(parent_events), 1)
         self.assertEqual(parent_events[0]["severity"], "P1")
         self.assertEqual(parent_events[0]["event_type"], "subagent_silent_hang")
+        self.assertEqual(parent_events[0]["state"], "pushed")
         self.assertIn("ExploreSub", parent_events[0]["payload"]["detail"])
 
     def test_handle_global_broadcast_updates_status_and_unread(self) -> None:

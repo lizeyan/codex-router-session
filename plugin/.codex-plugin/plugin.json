@@ -1,0 +1,25 @@
+{
+  "name": "codex-router",
+  "version": "0.1.0",
+  "description": "Single-entry Codex Router control center for cross-session monitoring, self-contained summaries, busy-state Elicitation dispatch, and proactive push alerts.",
+  "author": {
+    "name": "Lizeyan"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Codex Router",
+    "shortDescription": "Unified multi-session monitor, summarizer, and task router.",
+    "longDescription": "Connects to the local shared codex app-server to track active top-level sessions, roll up sub-agents, generate zero-prerequisite summaries, dispatch tasks with busy-state worktree fork confirmation, and push P0/P1 anomalies to a single pinned Codex Router session.",
+    "developerName": "Lizeyan",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "给我看下所有活跃会话的大方向、当前进展和卡点。",
+      "把新的单测任务派发给正在跑的会话，若正忙请给出推荐策略让我确认。",
+      "查看并确认当前未处理的告警，或对长任务会话临时静默 60 分钟。"
+    ]
+  }
+}
