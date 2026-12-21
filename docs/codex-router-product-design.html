@@ -1,0 +1,2301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Codex Session Router — 产品与架构设计文档（v1.1 · 真机 Spike 校准版）</title>
+  <style>
+    :root {
+      --bg: #f6f7fb;
+      --surface: #ffffff;
+      --surface-alt: #f1f4f9;
+      --surface-code: #0f172a;
+      --border: #dfe5ef;
+      --border-strong: #c6d0e1;
+      --ink: #162032;
+      --ink-secondary: #42526b;
+      --ink-muted: #6c7c96;
+      --brand: #2563eb;
+      --brand-dark: #1d4ed8;
+      --brand-soft: #eff6ff;
+      --teal: #0f766e;
+      --teal-soft: #f0fdfa;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --red: #b91c1c;
+      --red-soft: #fef2f2;
+      --purple: #6d28d9;
+      --purple-soft: #f5f3ff;
+      --green: #15803d;
+      --green-soft: #f0fdf4;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.07);
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --sidebar-w: 272px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.72;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 24px 18px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .brand-box {
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--brand);
+      background: var(--brand-soft);
+      padding: 3px 9px;
+      border-radius: 999px;
+      margin-bottom: 8px;
+    }
+
+    .brand-title {
+      font-size: 17px;
+      font-weight: 750;
+      line-height: 1.3;
+      margin: 0 0 4px;
+      color: var(--ink);
+    }
+
+    .brand-sub {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      margin: 0;
+      line-height: 1.45;
+    }
+
+    .toc-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink-muted);
+      margin: 0 0 6px 10px;
+    }
+
+    .toc {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .toc a {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      text-decoration: none;
+      color: var(--ink-secondary);
+      font-size: 13px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      transition: all 0.15s ease;
+      line-height: 1.4;
+    }
+
+    .toc a .num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+      flex-shrink: 0;
+      width: 22px;
+    }
+
+    .toc a:hover {
+      background: var(--surface-alt);
+      color: var(--ink);
+    }
+
+    .toc a.active {
+      background: var(--brand-soft);
+      color: var(--brand-dark);
+      font-weight: 650;
+    }
+
+    .toc a.active .num {
+      color: var(--brand);
+    }
+
+    .sidebar-meta {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--ink-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .sidebar-meta strong {
+      color: var(--ink-secondary);
+      font-weight: 600;
+    }
+
+    .main {
+      max-width: 1080px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 36px 44px 80px;
+    }
+
+    .hero {
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 52%, #1e3a8a 100%);
+      color: #f8fafc;
+      border-radius: var(--radius-lg);
+      padding: 36px 40px 32px;
+      box-shadow: var(--shadow-md);
+      margin-bottom: 28px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero::after {
+      content: "";
+      position: absolute;
+      right: -80px;
+      top: -80px;
+      width: 300px;
+      height: 300px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(96, 165, 250, 0.25) 0%, rgba(96, 165, 250, 0) 70%);
+      pointer-events: none;
+    }
+
+    .hero-kicker {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .hero-pill {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.13);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      color: #e2e8f0;
+    }
+
+    .hero-pill.accent {
+      background: rgba(59, 130, 246, 0.35);
+      border-color: rgba(147, 197, 253, 0.45);
+      color: #ffffff;
+    }
+
+    .hero h1 {
+      font-size: 30px;
+      font-weight: 800;
+      margin: 0 0 12px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+
+    .hero-lead {
+      font-size: 15.5px;
+      line-height: 1.7;
+      color: #cbd5e1;
+      margin: 0 0 22px;
+      max-width: 820px;
+    }
+
+    .hero-pillars {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .pillar {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+    }
+
+    .pillar-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #93c5fd;
+      margin-bottom: 5px;
+    }
+
+    .pillar-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: #ffffff;
+      margin: 0 0 4px;
+    }
+
+    .pillar-desc {
+      font-size: 12.5px;
+      color: #cbd5e1;
+      margin: 0;
+      line-height: 1.5;
+    }
+
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 28px 32px;
+      margin-bottom: 24px;
+      box-shadow: var(--shadow-sm);
+      scroll-margin-top: 20px;
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .sec-num {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--brand);
+      background: var(--brand-soft);
+      padding: 2px 8px;
+      border-radius: 6px;
+    }
+
+    section h2 {
+      font-size: 20px;
+      font-weight: 750;
+      margin: 0;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    section h3 {
+      font-size: 15.5px;
+      font-weight: 700;
+      margin: 22px 0 10px;
+      color: var(--ink);
+    }
+
+    section h4 {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 16px 0 8px;
+      color: var(--ink-secondary);
+    }
+
+    p {
+      margin: 0 0 12px;
+      color: var(--ink-secondary);
+    }
+
+    ul, ol {
+      margin: 0 0 14px;
+      padding-left: 20px;
+      color: var(--ink-secondary);
+    }
+
+    li {
+      margin-bottom: 6px;
+    }
+
+    li strong {
+      color: var(--ink);
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.87em;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: #0f172a;
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+
+    .hero code {
+      background: rgba(255, 255, 255, 0.14);
+      border-color: rgba(255, 255, 255, 0.22);
+      color: #ffffff;
+    }
+
+    pre {
+      background: var(--surface-code);
+      color: #e2e8f0;
+      padding: 16px 18px;
+      border-radius: var(--radius-md);
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      margin: 12px 0 16px;
+    }
+
+    pre code {
+      background: transparent;
+      border: none;
+      color: inherit;
+      padding: 0;
+      font-size: inherit;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin: 14px 0;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin: 14px 0;
+    }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin: 14px 0;
+    }
+
+    .card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+    }
+
+    .card.white {
+      background: var(--surface);
+    }
+
+    .card-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--ink);
+      margin: 0 0 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card p:last-child, .card ul:last-child {
+      margin-bottom: 0;
+    }
+
+    .callout {
+      border-radius: var(--radius-md);
+      padding: 14px 18px;
+      margin: 16px 0;
+      border-left: 4px solid var(--brand);
+      background: var(--brand-soft);
+      color: var(--ink-secondary);
+      font-size: 14px;
+    }
+
+    .callout strong { color: var(--ink); }
+    .callout.warn { border-left-color: var(--amber); background: var(--amber-soft); }
+    .callout.danger { border-left-color: var(--red); background: var(--red-soft); }
+    .callout.teal { border-left-color: var(--teal); background: var(--teal-soft); }
+    .callout.green { border-left-color: var(--green); background: var(--green-soft); }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      line-height: 1.4;
+      white-space: nowrap;
+    }
+
+    .badge.p0 { background: var(--red-soft); color: var(--red); border: 1px solid #fecaca; }
+    .badge.p1 { background: var(--amber-soft); color: var(--amber); border: 1px solid #fde68a; }
+    .badge.p2 { background: var(--brand-soft); color: var(--brand-dark); border: 1px solid #bfdbfe; }
+    .badge.p3 { background: var(--surface-alt); color: var(--ink-muted); border: 1px solid var(--border); }
+    .badge.ok { background: var(--green-soft); color: var(--green); border: 1px solid #bbf7d0; }
+    .badge.teal { background: var(--teal-soft); color: var(--teal); border: 1px solid #99f6e4; }
+    .badge.purple { background: var(--purple-soft); color: var(--purple); border: 1px solid #ddd6fe; }
+
+    .table-wrap {
+      overflow-x: auto;
+      margin: 14px 0 18px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      background: var(--surface);
+    }
+
+    thead th {
+      text-align: left;
+      background: var(--surface-alt);
+      color: var(--ink);
+      font-weight: 700;
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--border-strong);
+      white-space: nowrap;
+    }
+
+    tbody td {
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      color: var(--ink-secondary);
+    }
+
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: #fafcff; }
+
+    .diagram-box {
+      background: #fbfcfe;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 18px;
+      margin: 16px 0;
+      overflow-x: auto;
+    }
+
+    .diagram-caption {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      margin-top: 10px;
+      text-align: center;
+    }
+
+    .diagram-box svg {
+      display: block;
+      margin: 0 auto;
+      max-width: 100%;
+      height: auto;
+    }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 16px 0 14px;
+    }
+
+    .tab-btn {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .tab-btn:hover {
+      background: var(--surface-alt);
+      color: var(--ink);
+    }
+
+    .tab-btn.active {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #ffffff;
+      box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+    }
+
+    .tab-panel {
+      display: none;
+    }
+
+    .tab-panel.active {
+      display: block;
+    }
+
+    .chat-frame {
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      background: #ffffff;
+      overflow: hidden;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .chat-topbar {
+      background: #f8fafc;
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+    }
+
+    .chat-topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+      display: inline-block;
+    }
+
+    .chat-body {
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      background: #fcfdff;
+    }
+
+    .msg {
+      max-width: 92%;
+      border-radius: 12px;
+      padding: 12px 15px;
+      font-size: 13.5px;
+      line-height: 1.65;
+    }
+
+    .msg.user {
+      align-self: flex-end;
+      background: var(--brand);
+      color: #ffffff;
+      border-bottom-right-radius: 4px;
+    }
+
+    .msg.system-trigger {
+      align-self: flex-end;
+      background: #f1f5f9;
+      color: var(--ink-muted);
+      border: 1px dashed var(--border-strong);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      border-bottom-right-radius: 4px;
+    }
+
+    .msg.assistant {
+      align-self: flex-start;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      color: var(--ink-secondary);
+      border-bottom-left-radius: 4px;
+      width: 100%;
+    }
+
+    .msg-role {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 5px;
+      color: var(--ink-muted);
+    }
+
+    .msg.user .msg-role { color: rgba(255, 255, 255, 0.78); }
+
+    .elicit-card {
+      margin-top: 10px;
+      border: 1.5px solid #93c5fd;
+      background: #f8fbff;
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+
+    .elicit-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .elicit-title {
+      font-size: 13.5px;
+      font-weight: 750;
+      color: #1e3a8a;
+    }
+
+    .elicit-option {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #ffffff;
+      margin-top: 8px;
+      font-size: 13px;
+    }
+
+    .elicit-option.selected {
+      border-color: var(--brand);
+      background: var(--brand-soft);
+    }
+
+    .radio-fake {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: 2px solid var(--border-strong);
+      margin-top: 2px;
+      flex-shrink: 0;
+      position: relative;
+    }
+
+    .elicit-option.selected .radio-fake {
+      border-color: var(--brand);
+    }
+
+    .elicit-option.selected .radio-fake::after {
+      content: "";
+      position: absolute;
+      inset: 3px;
+      border-radius: 50%;
+      background: var(--brand);
+    }
+
+    .elicit-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+      justify-content: flex-end;
+    }
+
+    .btn-mock {
+      font-size: 12.5px;
+      font-weight: 650;
+      padding: 6px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      color: var(--ink-secondary);
+    }
+
+    .btn-mock.primary {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #ffffff;
+    }
+
+    .decision-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .decision-item {
+      border: 1px solid var(--border);
+      background: #fafbfd;
+      border-radius: 10px;
+      padding: 11px 14px;
+      font-size: 13px;
+    }
+
+    .decision-item .d-key {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--brand-dark);
+      margin-bottom: 3px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .decision-item .d-val {
+      color: var(--ink-secondary);
+      line-height: 1.5;
+    }
+
+    .stat {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+    }
+
+    .stat-label {
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-bottom: 4px;
+    }
+
+    .stat-val {
+      font-size: 20px;
+      font-weight: 800;
+      color: var(--ink);
+      font-family: var(--font-mono);
+    }
+
+    .stat-sub {
+      font-size: 12px;
+      color: var(--ink-secondary);
+      margin-top: 4px;
+    }
+
+    .roadmap {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin-top: 14px;
+    }
+
+    .phase {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 18px;
+      background: var(--surface);
+      border-top: 4px solid var(--brand);
+    }
+
+    .phase.p2 { border-top-color: var(--teal); }
+    .phase.p3 { border-top-color: var(--purple); }
+
+    .phase-tag {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-muted);
+    }
+
+    .phase h4 {
+      margin: 4px 0 10px;
+      font-size: 15px;
+      color: var(--ink);
+    }
+
+    .footer-note {
+      text-align: center;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      margin-top: 28px;
+    }
+
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+      .sidebar {
+        position: relative;
+        height: auto;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+      }
+      .main { padding: 20px 18px 56px; }
+      .hero { padding: 26px 22px; }
+      .hero-pillars, .grid-2, .grid-3, .grid-4, .decision-grid, .roadmap {
+        grid-template-columns: 1fr;
+      }
+      section { padding: 22px 20px; }
+    }
+
+    @media print {
+      .sidebar { display: none; }
+      .layout { display: block; }
+      .main { max-width: 100%; padding: 0; }
+      section { break-inside: avoid; box-shadow: none; }
+      .tab-panel { display: block !important; margin-bottom: 14px; }
+      .tabs { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar" aria-label="文档目录">
+      <div class="brand-box">
+        <div class="brand-badge">Product &amp; Tech Blueprint</div>
+        <h2 class="brand-title">Codex Session Router</h2>
+        <p class="brand-sub">面向本地多会话并行的统一状态维护与单一 Router Session 中控设计</p>
+      </div>
+
+      <nav>
+        <div class="toc-title">目录导航</div>
+        <ul class="toc" id="toc-list">
+          <li><a href="#sec-1"><span class="num">01</span><span>执行摘要与已确认决策</span></a></li>
+          <li><a href="#sec-2"><span class="num">02</span><span>问题背景、目标与非目标</span></a></li>
+          <li><a href="#sec-3"><span class="num">03</span><span>领域术语表与概念边界</span></a></li>
+          <li><a href="#sec-4"><span class="num">04</span><span>系统总体架构与组件职责</span></a></li>
+          <li><a href="#sec-5"><span class="num">05</span><span>架构取舍：路线 A vs 路线 B</span></a></li>
+          <li><a href="#sec-6"><span class="num">06</span><span>状态采集与双层自动总结</span></a></li>
+          <li><a href="#sec-7"><span class="num">07</span><span>异常判定矩阵与主动推送</span></a></li>
+          <li><a href="#sec-8"><span class="num">08</span><span>交互原型与忙态派发确认</span></a></li>
+          <li><a href="#sec-9"><span class="num">09</span><span>Router Session 生命周期与 MCP 契约</span></a></li>
+          <li><a href="#sec-10"><span class="num">10</span><span>协议映射、数据模型与 Spike 验收</span></a></li>
+          <li><a href="#sec-11"><span class="num">11</span><span>分阶段实施路线与验收标准</span></a></li>
+        </ul>
+      </nav>
+
+      <div class="sidebar-meta">
+        <div><strong>文档版本：</strong>v1.1（4 项真机 Spike 实测校准）</div>
+        <div><strong>协议基线：</strong><code>codex-cli 0.174.0</code></div>
+        <div><strong>主用客户端：</strong>Codex Desktop（兼容 CLI / VSCode）</div>
+        <div><strong>交付形态：</strong>本地常驻 Daemon + Codex 插件壳</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <div class="hero-kicker">
+          <span class="hero-pill accent">产品设计 + 技术架构融合蓝图</span>
+          <span class="hero-pill">基于本地共享 codex app-server</span>
+          <span class="hero-pill">路线 A：Daemon + Codex 插件壳（MCP / Skill / Hooks）</span>
+        </div>
+        <h1>Codex Session Router 产品设计文档</h1>
+        <p class="hero-lead">
+          当开发者在本地同时运行多个 Codex 编程会话（调试服务、修复测试、调研代码、运行长任务）时，逐个切换会话查看进展与异常的认知负担急剧上升。本方案设计了一套<strong>「本地常驻状态维护服务 + Codex 插件外壳」</strong>系统：它直连本地共享的 <code>codex app-server</code>，持续维护所有活跃会话的事实状态与增量语义摘要，并以<strong>单一的普通 Codex 会话（<code>router session</code>）</strong>作为统一对话入口，实现全局进度查询、智能跨会话任务派发、忙态冲突交互确认以及里程碑/异常主动推送。
+        </p>
+        <div class="hero-pillars">
+          <div class="pillar">
+            <div class="pillar-label">Pillar 01 · 核心状态维护</div>
+            <div class="pillar-title">双层状态 + 增量自动总结</div>
+            <p class="pillar-desc">实时零成本事实状态（运行中/阻塞/失败）叠加关键节点轻量 LLM 增量摘要，sub-agent 自动归并至父会话。</p>
+          </div>
+          <div class="pillar">
+            <div class="pillar-label">Pillar 02 · 统一双向交互</div>
+            <div class="pillar-title">单一 Router 派发 + 主动推送</div>
+            <p class="pillar-desc">一句话向已有/新建会话派发任务；目标正忙时自动研判 <code>steer</code> / <code>fork</code> / <code>interrupt</code> / <code>queue</code> 并弹交互卡片确认；异常与里程碑主动触达。</p>
+          </div>
+          <div class="pillar">
+            <div class="pillar-label">Pillar 03 · 零新客户端形态</div>
+            <div class="pillar-title">普通 Codex Session 承载</div>
+            <p class="pillar-desc">不另起独立 Web 面板，<code>router session</code> 作为原生置顶会话留在 Codex Desktop / CLI / VSCode 侧边栏，通过 MCP 与 Hooks 自定义底层能力。</p>
+          </div>
+        </div>
+      </header>
+
+      <section id="sec-1">
+        <div class="sec-head">
+          <span class="sec-num">01</span>
+          <h2>执行摘要与已确认核心决策</h2>
+        </div>
+        <p>
+          本文档是一份完全自包含的产品与技术设计蓝图。读者无需了解前置讨论上下文，也无需查阅本地代码仓库，即可完整理解 <strong>Codex Session Router</strong> 的设计动机、系统边界、交互流程、<code>codex app-server</code> 底层协议映射、关键架构取舍以及分期落地计划。
+        </p>
+        <div class="callout teal">
+          <strong>核心设计判断：</strong>在 Codex 现有扩展体系中，<strong>Codex 插件（Plugin）并非独立常驻进程</strong>，而是封装 <code>skills</code>、<code>hooks</code>、<code>mcpServers</code> 与定时任务的配置与分发壳。因此「插件」与「独立服务」并非二选一，最优落地形态是<strong>以本地常驻守护进程（Daemon）承担状态监听、增量摘要、异常判定与推送调度，用 Codex 插件打包 MCP 工具、Router Skill 和保活 Hook</strong>，让用户安装一次即可在原生 Codex 客户端中无缝使用。
+        </div>
+
+        <h3>已锁定的 10 项关键产品与架构决策</h3>
+        <div class="decision-grid">
+          <div class="decision-item">
+            <div class="d-key"><span>D1 · 被管会话范围</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">默认持续跟踪未归档的顶层交互式 session（已加载 + 最近活跃窗口内）；<code>sub-agent</code> 聚合展示在父 session 下；硬排除 <code>router session</code> 自身；更早历史 session 支持按需检索。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D2 · 底层自定义路线</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">主方案采用<strong>路线 A（本地 Daemon + Codex 插件封装 MCP / Skill / Hooks）</strong>；文档同时保留<strong>路线 B（自定义本地 <code>model_provider</code>）</strong>的对比与演进触发条件。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D3 · 主动推送机制</span><span class="badge ok">已确认</span></div>
+            <div class="d-val"><code>router session</code> 空闲时通过 <code>turn/start</code> 写入结构化推送消息（触发原生未读红点）；用户正在对话时入队合并，不打断输入；事件三级分层并带冷却去重，预留桌面/外部 IM 副通道。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D4 · 忙态派发策略</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">目标 session 正忙时不盲目排队，由 Router 自动研判新任务与当前/排队任务的关系，在 <code>steer</code> / <code>fork</code> / <code>interrupt</code> / <code>queue</code> 中给出推荐，并以「需用户确认的 Action」交由用户决定。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D5 · 忙态 Fork 工作区隔离</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">只读/调研类任务可共享原 <code>cwd</code> 直接 <code>thread/fork</code>；涉及改代码默认建独立 Git worktree 后 fork（并声明不含未提交改动）；依赖未提交改动时改推荐 <code>steer</code> 或 <code>queue</code>。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D6 · 交互确认承载形态</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">首选 Codex 原生支持的 <strong>MCP Elicitation（<code>mode: "form"</code>，单字段 <code>oneOf</code> + <code>default</code>）</strong>交互确认卡片；<code>router session</code> 锁定 <code>approvalPolicy: "on-request"</code> 且工具标记 <code>readOnlyHint: true</code>；若不支持卡片、用户取消或 <code>&lt;100ms</code> 静默 <code>decline</code> 则自动降级为聊天文本编号确认。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D7 · 写操作确认与 V1 审批边界</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">目标明确且空闲时直接派发；歧义、忙态或高风险操作（如 <code>interrupt</code>、<code>danger-full-access</code>）先确认。V1 对等待审批/输入仅做告警与指引，不做远程代审批（留 V2）。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D8 · 双层自动总结与成本</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">事实态零 LLM 成本实时更新；语义摘要仅在关键事件节点用轻量模型基于「旧摘要 + 新增增量」刷新，复用本机 Codex 既有模型 provider 与鉴权。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D9 · 四类异常判定矩阵</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">覆盖 P0 不可恢复硬异常、P1 重试死循环、P1 人工阻塞超时、P1 静默卡死四类；外部代理/网关日志监控（如本机 LiteLLM/proxy 监控）作为可选扩展插件，不强绑核心链路。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D10 · 单一 Router 生命周期</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">SQLite 持久绑定唯一 <code>router_thread_id</code>，自动命名并置顶至独立侧边栏分组；误删/归档时自动重建（状态不丢）；<strong>不自建自动上下文压缩</strong>，直接依赖 Codex 原生压缩机制。</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-2">
+        <div class="sec-head">
+          <span class="sec-num">02</span>
+          <h2>问题背景、产品目标与非目标</h2>
+        </div>
+
+        <h3>2.1 多会话并行下的真实痛点</h3>
+        <p>
+          随着 Codex（OpenAI 的本地编程代理系统，包含 Codex Desktop 桌面应用、CLI 终端界面和 VSCode 扩展）深度融入日常研发，重度用户往往在同一台机器上同时打开 5–20 个并行会话（在本文档及日常使用中称为 <code>session</code>）：有的在跑耗时的回归测试，有的在跨仓库重构，有的在分析线上故障日志，有的在等待某个命令的审批确认。在实测本地共享 <code>codex app-server</code> 运行环境中，同时加载在内存中的会话已可达数十个。
+        </p>
+        <div class="grid-3">
+          <div class="card">
+            <div class="card-title"><span class="badge p2">痛点 1</span> 进度不可见，切换成本高</div>
+            <p>客户端侧边栏只能看到会话标题与“运行中/空闲”圆点，无法一眼获知每个会话“具体改到哪一步、刚跑完什么验证、距离目标还差什么”，必须逐个点开翻看长对话记录。</p>
+          </div>
+          <div class="card">
+            <div class="card-title"><span class="badge p0">痛点 2</span> 静默阻塞与失败缺乏主动触达</div>
+            <p>后台会话一旦触发上下文超限（<code>contextWindowExceeded</code>）、鉴权过期、重试死循环、卡在等待审批，或长时间无输出假死，用户往往数十分钟后才发现白白空转。</p>
+          </div>
+          <div class="card">
+            <div class="card-title"><span class="badge p1">痛点 3</span> 缺少统一的自然语言指挥台</div>
+            <p>想临时给某个正在跑任务的会话追加一句指导、或基于其上下文另开并行分支任务，必须先定位窗口、判断其是否正忙、再手动操作 worktree 与 fork，操作链条繁琐。</p>
+          </div>
+        </div>
+
+        <h3>2.2 产品目标（V1 In Scope）与明确非目标（Out of Scope）</h3>
+        <div class="grid-2">
+          <div class="card white">
+            <div class="card-title"><span class="badge ok">V1 核心目标</span> 我们要做成什么</div>
+            <ul>
+              <li><strong>全局可观测</strong>：在单一 <code>router session</code> 中随时用自然语言查看所有活跃 session 的实时状态、当前目标、阶段进展、子任务（sub-agent）汇总与阻塞点。</li>
+              <li><strong>智能跨会话派发</strong>：支持直接向空闲 session 派发任务、一键创建新 session；面对正在忙碌的 session，自动研判语义相关性与工作区冲突风险，弹出交互确认卡片执行 <code>steer</code> / <code>fork</code> / <code>interrupt</code> / <code>queue</code>。</li>
+              <li><strong>高信噪比主动推送</strong>：自动识别里程碑完成与四类异常，经分级、去重、冷却后主动写入 <code>router session</code>（自然亮起未读提示），不打断正在进行的对话。</li>
+              <li><strong>原生体验零割裂</strong>：<code>router session</code> 就是 Codex 侧边栏里的一个普通置顶会话，以 Codex Desktop 为主用界面，并天然兼容 CLI TUI 与 VSCode 扩展。</li>
+            </ul>
+          </div>
+          <div class="card white">
+            <div class="card-title"><span class="badge p3">明确非目标</span> V1 刻意不做什么</div>
+            <ul>
+              <li><strong>不做远程代审批/代回答（留 V2）</strong>：多客户端同时响应 <code>app-server</code> 的审批请求存在竞态与越权风险，V1 仅推送阻塞告警、摘要上下文并引导回原会话处理。</li>
+              <li><strong>不另建独立 Web 控制台 UI</strong>：交互全部留在普通 Codex session 内，避免用户多维护一个浏览器窗口。</li>
+              <li><strong>不重写 Codex 模型网关（留作路线 B）</strong>：V1 不拦截 Responses API，优先享受 Codex 原生流式渲染、工具展示与版本升级红利。</li>
+              <li><strong>不自建上下文自动压缩</strong>：完全信任 Codex 原生压缩机制，不由外部服务额外调用 <code>thread/compact/start</code>。</li>
+              <li><strong>不强绑定特定代理/网关日志</strong>：对 LiteLLM / 本地网关日志的监控作为可选扩展插件存在，不侵入核心依赖。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-3">
+        <div class="sec-head">
+          <span class="sec-num">03</span>
+          <h2>领域术语表与概念边界</h2>
+        </div>
+        <p>
+          为保证产品讨论、架构设计与后续代码实现使用同一套语言，以下对本文档首次及高频出现的所有领域名词、缩写与协议映射做统一定义。文档全篇遵循“同一概念只使用一个名称”的原则。
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 170px;">规范术语</th>
+                <th style="width: 185px;">协议 / 技术对应</th>
+                <th>明确定义</th>
+                <th style="width: 190px;">需避免的混淆</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong><code>codex app-server</code></strong></td>
+                <td>本地共享守护进程（Unix Socket WebSocket + JSON-RPC 2.0）</td>
+                <td>Codex 在本地运行的共享会话服务端（默认监听 <code>~/.codex/app-server-control/app-server-control.sock</code>），统一托管所有客户端创建和运行的会话，允许多个客户端并发连接。</td>
+                <td>不要与我们自研的 Router 本地服务混淆（后者称 <strong>Router Daemon</strong>）。</td>
+              </tr>
+              <tr>
+                <td><strong><code>session</code></strong></td>
+                <td><code>app-server</code> 中的单个 <code>thread</code>（由 <code>threadId</code> 唯一标识）</td>
+                <td>用户在 Codex 中看到的单个对话会话（例如“修复 HPA 回归测试”）。它是状态总结、异常监控和任务派发的基本业务对象。</td>
+                <td><strong>切勿与协议字段 <code>sessionId</code> 混淆</strong>：协议里的 <code>sessionId</code> 是 fork/sub-agent 共享的会话树 ID，单个会话主键是 <code>threadId</code>。</td>
+              </tr>
+              <tr>
+                <td><strong><code>router session</code></strong></td>
+                <td>绑定了唯一 <code>router_thread_id</code> 的普通 Codex <code>thread</code></td>
+                <td>用户与本系统交互的单一中控对话窗口。它在界面上完全等同于普通 Codex session，底层通过专属 Skill 与本地 MCP 工具获得全局态势感知与调度能力。</td>
+                <td>不要称作“主控面板”或“Agent 编排器”，统一称 <code>router session</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>被管 session</strong></td>
+                <td>未归档、<code>parentThreadId == null</code> 的活跃顶层交互式 <code>thread</code></td>
+                <td>纳入持续状态采集与自动总结的业务会话集合（已加载在内存或最近活跃窗口内，且排除 <code>router session</code> 自身）。</td>
+                <td>不含一次性非交互 <code>exec</code> 与已归档旧会话（后者仅按需搜索）。</td>
+              </tr>
+              <tr>
+                <td><strong><code>sub-agent</code></strong></td>
+                <td><code>parentThreadId != null</code> 的子 <code>thread</code></td>
+                <td>由父 session 在执行复杂任务时派生出的子代理会话。本系统将其状态聚合到父 session 下展示，不平铺污染顶层列表。</td>
+                <td>不作为独立顶层被管 session 单独推送噪音。</td>
+              </tr>
+              <tr>
+                <td><strong><code>turn</code> 与 <code>item</code></strong></td>
+                <td><code>Turn</code> / <code>ThreadItem</code></td>
+                <td><code>turn</code> 是一次“用户输入 → 模型推理与执行 → 最终答复”的完整回合；<code>item</code> 是回合内更细粒度的动作单元（如消息、命令执行、文件修改、MCP 调用、计划更新）。</td>
+                <td>状态总结以 <code>turn</code> 和关键 <code>item</code> 增量为单位，不重扫全历史。</td>
+              </tr>
+              <tr>
+                <td><strong>Router Daemon</strong></td>
+                <td>本地常驻后台服务进程</td>
+                <td>本方案的核心运行体，负责连接 <code>app-server</code>、接收 Hook 事件、维护 SQLite 状态库、触发轻量增量摘要、判定异常、调度主动推送及执行派发动作。</td>
+                <td>Codex Plugin 不能替代常驻 Daemon，二者是“分发壳 + 运行内核”关系。</td>
+              </tr>
+              <tr>
+                <td><strong>Codex 插件（Plugin）</strong></td>
+                <td><code>.codex-plugin/plugin.json</code> 标准插件包</td>
+                <td>Codex 原生扩展分发格式，打包分发本系统的 Router Skill、MCP Server 注册声明与生命周期 Hooks（含自动拉起保活 Daemon 的逻辑）。</td>
+                <td>不是浏览器插件，也不是侵入 Codex 二进制的内存插件。</td>
+              </tr>
+              <tr>
+                <td><strong>MCP 与 MCP Elicitation</strong></td>
+                <td>Model Context Protocol / <code>mcpServer/elicitation/request</code></td>
+                <td>MCP 是大模型调用外部工具的标准协议；<strong>MCP Elicitation（<code>mode: "form"</code>）</strong>是 MCP 2025-11-25 定义的交互式表单确认能力，Codex <code>0.174.0</code> 已稳定开启（<code>tool_call_mcp_elicitation = stable</code>），支持工具执行中途向用户弹出原生单选/确认卡片。</td>
+                <td>区别于 <code>request_user_input</code>（后者默认仅在 Plan 模式可用）。</td>
+              </tr>
+              <tr>
+                <td><strong><code>steer</code> / <code>interrupt</code> / <code>fork</code> / <code>queue</code></strong></td>
+                <td><code>turn/steer</code> / <code>turn/interrupt</code> / <code>thread/fork</code> / <code>thread/queue/add</code></td>
+                <td>面向正在运行（<code>active</code>）的 session 的四种派发原语：<code>steer</code> 中途追加引导、<code>interrupt</code> 中断当前回合重来、<code>fork</code> 从历史节点分叉出并行新会话、<code>queue</code> 排队等待当前回合结束执行。</td>
+                <td>对空闲 session 直接 <code>turn/start</code>，无需这四种忙态策略。</td>
+              </tr>
+              <tr>
+                <td><strong>Git worktree</strong></td>
+                <td><code>git worktree add</code> 创建的独立工作目录</td>
+                <td>同一 Git 仓库下检出的独立工作树目录。当对正在改代码的 session 执行 <code>fork</code> 时，用独立 worktree 隔离文件写入，避免两个活跃会话互相覆盖文件。</td>
+                <td>新建 worktree 基于 Git commit（如 <code>HEAD</code>），不包含原目录未提交改动。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="sec-4">
+        <div class="sec-head">
+          <span class="sec-num">04</span>
+          <h2>系统总体架构与组件边界（主方案：路线 A）</h2>
+        </div>
+        <p>
+          主方案采用<strong>「本地常驻 Router Daemon + Codex 插件壳（MCP Server + Router Skill + Lifecycle Hooks）」</strong>的分层架构。所有外部交互复用 Codex 原生客户端与本地共享 <code>codex app-server</code>，不修改 Codex 本体，也不依赖云端中转服务。
+        </p>
+
+        <div class="diagram-box">
+          <svg viewBox="0 0 980 570" width="980" height="570" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Codex Session Router 总体系统架构图">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" />
+              </marker>
+              <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+              </marker>
+              <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e" />
+              </marker>
+              <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309" />
+              </marker>
+              <filter id="shadow" x="-4%" y="-4%" width="108%" height="112%">
+                <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.07" />
+              </filter>
+            </defs>
+
+            <rect x="20" y="16" width="940" height="92" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="5 4" />
+            <text x="36" y="37" font-size="11.5" font-weight="700" fill="#64748b">① 原生用户交互层（零新客户端）</text>
+
+            <rect x="44" y="48" width="290" height="48" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6" filter="url(#shadow)" />
+            <text x="189" y="69" text-anchor="middle" font-size="13" font-weight="700" fill="#1e3a8a">Codex Desktop（主用）</text>
+            <text x="189" y="86" text-anchor="middle" font-size="11" fill="#3b82f6">侧边栏置顶「Codex Router」+ 业务 Sessions</text>
+
+            <rect x="358" y="48" width="220" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" filter="url(#shadow)" />
+            <text x="468" y="69" text-anchor="middle" font-size="13" font-weight="700" fill="#1e293b">Codex CLI TUI</text>
+            <text x="468" y="86" text-anchor="middle" font-size="11" fill="#64748b">共享同一 Router Session</text>
+
+            <rect x="602" y="48" width="220" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" filter="url(#shadow)" />
+            <text x="712" y="69" text-anchor="middle" font-size="13" font-weight="700" fill="#1e293b">VSCode Codex 扩展</text>
+            <text x="712" y="86" text-anchor="middle" font-size="11" fill="#64748b">共享同一 app-server 底座</text>
+
+            <rect x="840" y="48" width="104" height="48" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-dasharray="3 2" />
+            <text x="892" y="68" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">可选副通道</text>
+            <text x="892" y="85" text-anchor="middle" font-size="10.5" fill="#b45309">OS 通知 / IM</text>
+
+            <rect x="20" y="138" width="540" height="148" rx="12" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.5" filter="url(#shadow)" />
+            <text x="36" y="160" font-size="12" font-weight="700" fill="#1d4ed8">② 本地共享 codex app-server（--listen unix://）</text>
+            <text x="36" y="176" font-size="10.5" fill="#64748b">~/.codex/app-server-control/app-server-control.sock（WebSocket + JSON-RPC 2.0）</text>
+
+            <rect x="38" y="190" width="215" height="80" rx="9" fill="#eff6ff" stroke="#60a5fa" />
+            <text x="145" y="211" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e3a8a">Router Session（单实例）</text>
+            <text x="145" y="229" text-anchor="middle" font-size="11" fill="#334155">普通 Thread + Router Skill</text>
+            <text x="145" y="246" text-anchor="middle" font-size="10.5" fill="#475569">调用 5 个 MCP 工具 + 弹 Elicitation</text>
+            <text x="145" y="261" text-anchor="middle" font-size="10.5" fill="#2563eb">Codex 原生压缩 · 独立分组置顶</text>
+
+            <rect x="274" y="190" width="268" height="80" rx="9" fill="#f8fafc" stroke="#94a3b8" />
+            <text x="408" y="211" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">被管业务 Sessions（1..N）</text>
+            <text x="408" y="229" text-anchor="middle" font-size="11" fill="#334155">repo-A (active) · repo-B (idle)</text>
+            <text x="408" y="246" text-anchor="middle" font-size="10.5" fill="#475569">repo-C (waitingOnApproval) · sub-agents</text>
+            <text x="408" y="261" text-anchor="middle" font-size="10.5" fill="#64748b">完全无侵入，Daemon 故障不影响运行</text>
+
+            <rect x="588" y="138" width="372" height="148" rx="12" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5" filter="url(#shadow)" />
+            <text x="604" y="160" font-size="12" font-weight="700" fill="#0f766e">③ Codex 插件壳（.codex-plugin）</text>
+            <text x="604" y="176" font-size="10.5" fill="#475569">负责打包、注册、声明与自动拉起保活（非长驻进程）</text>
+
+            <rect x="604" y="190" width="108" height="78" rx="8" fill="#ffffff" stroke="#5eead4" />
+            <text x="658" y="212" text-anchor="middle" font-size="12" font-weight="700" fill="#115e59">Router Skill</text>
+            <text x="658" y="230" text-anchor="middle" font-size="10.5" fill="#475569">调度规范</text>
+            <text x="658" y="245" text-anchor="middle" font-size="10.5" fill="#475569">忙态研判准则</text>
+            <text x="658" y="260" text-anchor="middle" font-size="10.5" fill="#475569">推送播报格式</text>
+
+            <rect x="722" y="190" width="110" height="78" rx="8" fill="#ffffff" stroke="#5eead4" />
+            <text x="777" y="212" text-anchor="middle" font-size="12" font-weight="700" fill="#115e59">MCP 入口</text>
+            <text x="777" y="230" text-anchor="middle" font-size="10.5" fill="#475569">5 个通用工具</text>
+            <text x="777" y="245" text-anchor="middle" font-size="10.5" fill="#475569">支持 Elicitation</text>
+            <text x="777" y="260" text-anchor="middle" font-size="10.5" fill="#475569">桥接 Daemon</text>
+
+            <rect x="842" y="190" width="104" height="78" rx="8" fill="#ffffff" stroke="#5eead4" />
+            <text x="894" y="212" text-anchor="middle" font-size="12" font-weight="700" fill="#115e59">Async Hooks</text>
+            <text x="894" y="230" text-anchor="middle" font-size="10.5" fill="#475569">SessionStart</text>
+            <text x="894" y="245" text-anchor="middle" font-size="10.5" fill="#475569">Stop/Perm/Tool</text>
+            <text x="894" y="260" text-anchor="middle" font-size="10.5" fill="#475569">拉起保活</text>
+
+            <rect x="20" y="330" width="680" height="224" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5" filter="url(#shadow)" />
+            <text x="38" y="354" font-size="12.5" font-weight="700" fill="#93c5fd">④ 本地常驻服务：Router Daemon（核心状态维护与调度引擎）</text>
+            <text x="38" y="370" font-size="10.5" fill="#94a3b8">独立本机进程 · 监听本地 IPC / MCP Socket · 单实例文件锁保护</text>
+
+            <rect x="38" y="384" width="198" height="72" rx="8" fill="#1e293b" stroke="#334155" />
+            <text x="137" y="405" text-anchor="middle" font-size="12" font-weight="700" fill="#f8fafc">AppServer Client</text>
+            <text x="137" y="423" text-anchor="middle" font-size="10.5" fill="#cbd5e1">Unix Socket WebSocket 长连</text>
+            <text x="137" y="440" text-anchor="middle" font-size="10.5" fill="#94a3b8">断线指数退避重连 + RPC 封装</text>
+
+            <rect x="252" y="384" width="212" height="72" rx="8" fill="#1e293b" stroke="#334155" />
+            <text x="358" y="405" text-anchor="middle" font-size="12" font-weight="700" fill="#f8fafc">State &amp; Ingest Engine</text>
+            <text x="358" y="423" text-anchor="middle" font-size="10.5" fill="#cbd5e1">全局 WS 广播主总线 + Hooks 增强</text>
+            <text x="358" y="440" text-anchor="middle" font-size="10.5" fill="#94a3b8">零成本事实态 + sub-agent 聚合</text>
+
+            <rect x="480" y="384" width="202" height="72" rx="8" fill="#1e293b" stroke="#334155" />
+            <text x="581" y="405" text-anchor="middle" font-size="12" font-weight="700" fill="#f8fafc">Incremental Summarizer</text>
+            <text x="581" y="423" text-anchor="middle" font-size="10.5" fill="#cbd5e1">关键节点触发 · 轻量模型</text>
+            <text x="581" y="440" text-anchor="middle" font-size="10.5" fill="#94a3b8">旧摘要 + 新增 Turn/Item 增量</text>
+
+            <rect x="38" y="470" width="314" height="70" rx="8" fill="#1e293b" stroke="#3b82f6" />
+            <text x="195" y="491" text-anchor="middle" font-size="12" font-weight="700" fill="#bfdbfe">Dispatch Coordinator（跨会话派发器）</text>
+            <text x="195" y="509" text-anchor="middle" font-size="10.5" fill="#cbd5e1">thread/start · turn/start · steer · interrupt · queue</text>
+            <text x="195" y="526" text-anchor="middle" font-size="10.5" fill="#93c5fd">thread/fork(beforeTurnId) + Git worktree 管理</text>
+
+            <rect x="368" y="470" width="314" height="70" rx="8" fill="#1e293b" stroke="#f59e0b" />
+            <text x="525" y="491" text-anchor="middle" font-size="12" font-weight="700" fill="#fde68a">Anomaly &amp; Push Engine（异常与推送引擎）</text>
+            <text x="525" y="509" text-anchor="middle" font-size="10.5" fill="#cbd5e1">P0/P1 四类异常检测 · 冷却去重 · 忙时缓冲聚合</text>
+            <text x="525" y="526" text-anchor="middle" font-size="10.5" fill="#fcd34d">Router 空闲时 turn/start 推送 + 可选副通道</text>
+
+            <rect x="724" y="330" width="236" height="106" rx="12" fill="#ffffff" stroke="#64748b" stroke-width="1.4" filter="url(#shadow)" />
+            <text x="842" y="354" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">⑤ 本地持久存储（SQLite）</text>
+            <text x="842" y="374" text-anchor="middle" font-size="11" fill="#475569">~/.codex/router/state.sqlite</text>
+            <text x="842" y="394" text-anchor="middle" font-size="10.5" fill="#64748b">router_meta · managed_sessions</text>
+            <text x="842" y="410" text-anchor="middle" font-size="10.5" fill="#64748b">session_events · dispatch_audit</text>
+            <text x="842" y="426" text-anchor="middle" font-size="10.5" fill="#0f766e">与聊天历史解耦，重建零丢失</text>
+
+            <rect x="724" y="452" width="236" height="102" rx="12" fill="#fffbeb" stroke="#d97706" stroke-dasharray="5 3" />
+            <text x="842" y="475" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">⑥ 可选扩展层（不强绑）</text>
+            <text x="842" y="495" text-anchor="middle" font-size="10.5" fill="#78350f">• Codex 既有模型 Provider（摘要推理）</text>
+            <text x="842" y="513" text-anchor="middle" font-size="10.5" fill="#78350f">• 外部代理/网关日志信号源插件</text>
+            <text x="842" y="531" text-anchor="middle" font-size="10.5" fill="#78350f">• 桌面通知 / IM Webhook Notifier</text>
+
+            <line x1="189" y1="96" x2="189" y2="136" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arrow-blue)" marker-start="url(#arrow-blue)" />
+            <line x1="468" y1="96" x2="420" y2="136" stroke="#475569" stroke-width="1.4" marker-end="url(#arrow)" marker-start="url(#arrow)" />
+            <line x1="712" y1="96" x2="500" y2="136" stroke="#475569" stroke-width="1.4" marker-end="url(#arrow)" marker-start="url(#arrow)" />
+
+            <path d="M 253 270 L 253 298 L 777 298 L 777 270" fill="none" stroke="#0f766e" stroke-width="1.7" marker-end="url(#arrow-teal)" marker-start="url(#arrow-teal)" />
+            <text x="515" y="293" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0f766e">MCP 工具调用 &amp; Elicitation 确认回传</text>
+
+            <line x1="137" y1="382" x2="137" y2="288" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)" marker-start="url(#arrow-blue)" />
+            <text x="148" y="317" font-size="10.5" font-weight="600" fill="#1d4ed8">全局状态广播 + JSON-RPC 读写</text>
+
+            <path d="M 894 268 L 894 314 L 358 314 L 358 382" fill="none" stroke="#0f766e" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-teal)" />
+            <text x="640" y="325" text-anchor="middle" font-size="10.5" fill="#0f766e">Hook 轻量异步事件（SessionStart/Stop/Permission 等）</text>
+
+            <line x1="700" y1="384" x2="722" y2="384" stroke="#475569" stroke-width="1.7" marker-end="url(#arrow)" marker-start="url(#arrow)" />
+
+            <line x1="700" y1="502" x2="722" y2="502" stroke="#b45309" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-amber)" marker-start="url(#arrow-amber)" />
+
+            <path d="M 960 502 L 972 502 L 972 72 L 946 72" fill="none" stroke="#b45309" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-amber)" />
+          </svg>
+          <div class="diagram-caption">图 1：Codex Session Router 总体架构、组件职责与通信方向图（路线 A）</div>
+        </div>
+
+        <h3>4.1 组件职责、通信方向与故障边界说明</h3>
+        <ul>
+          <li><strong>① 原生用户交互层（Codex Desktop / CLI / VSCode）</strong>：所有前端客户端仅与本地共享 <code>codex app-server</code> 双向通信，不直接感知 Router Daemon 的存在。用户在侧边栏的独立置顶分组中打开 <code>Codex Router</code> 会话，体验与普通会话完全一致。</li>
+          <li><strong>② 本地共享 <code>codex app-server</code></strong>：作为唯一事实来源（Source of Truth）托管全部会话的运行态、对话历史与权限流。它通过本机 Unix Domain Socket（<code>app-server-control.sock</code>，WebSocket + JSON-RPC 2.0）同时服务于桌面端、CLI 与 Router Daemon。</li>
+          <li><strong>③ Codex 插件壳（<code>.codex-plugin</code>）</strong>：负责“安装即生效”的集成胶水，包含三项静态声明：
+            (a) <strong>Router Skill</strong>（约束 <code>router session</code> 的汇报风格、忙态分析方法与播报格式）；
+            (b) <strong>MCP Server</strong>（以轻量 stdio 或本地 Unix Socket 桥接进程将 Router Daemon 的 5 个工具暴露给 <code>router session</code>，支持原生的 <code>elicitation/create</code> 表单请求）；
+            (c) <strong>Async Hooks</strong>（随插件 <code>hooks/hooks.json</code> 分发，原生以 <code>source: "plugin"</code> / <code>trusted</code> 跨目录生效，同时监听互斥的 <code>Stop</code> 与 <code>Interrupt</code> 以及 <code>SessionStart</code>、<code>PermissionRequest</code>、<code>PostToolUse</code>，补充工具级细粒度遥测并自动拉起保活 Daemon）。</li>
+          <li><strong>④ Router Daemon（本地常驻服务）</strong>：独立运行在用户态后台进程中（通过 PID 文件锁保证单实例），内部包含 5 个职责清晰的模块：
+            <code>AppServer Client</code>（长连接与 RPC 重试）、<code>State &amp; Ingest Engine</code>（事实状态同步与增量游标）、<code>Incremental Summarizer</code>（轻量 LLM 摘要）、<code>Dispatch Coordinator</code>（跨会话任务派发与 worktree 隔离）、<code>Anomaly &amp; Push Engine</code>（异常判定、去重冷却与空闲推送）。</li>
+          <li><strong>⑤ 本地持久存储（SQLite）</strong>：独立于 Codex 自身数据库存放于 <code>~/.codex/router/state.sqlite</code>（启用 WAL 模式），保存单实例绑定 ID、被管会话最新摘要、告警去重窗口与派发审计日志。即使 <code>router session</code> 被删除或上下文被 Codex 压缩，全局状态依然完整可恢复。</li>
+          <li><strong>⑥ 安全与故障隔离边界</strong>：所有通信严格限制在本机回环/Unix Socket（权限 <code>0600</code>），不监听公网端口；<strong>Router Daemon 任何异常退出或重启均不会中断任何正在运行的业务 session</strong>，重连后自动通过 <code>thread/list</code> 与增量游标补齐状态。</li>
+        </ul>
+      </section>
+
+      <section id="sec-5">
+        <div class="sec-head">
+          <span class="sec-num">05</span>
+          <h2>架构取舍：路线 A（插件壳 + MCP）vs 路线 B（自定义 <code>model_provider</code>）</h2>
+        </div>
+        <p>
+          要让 <code>router session</code> “在界面上表现为普通 Codex session，同时底层操作自定义”，技术上存在两条可行路线。经权衡，<strong>V1 选定路线 A 作为主方案</strong>；以下给出两条路线的完整对比及未来向路线 B 演进的判断标准。
+        </p>
+
+        <div class="tabs" data-tab-group="route-compare">
+          <button class="tab-btn active" data-tab="route-table">核心维度全景对比</button>
+          <button class="tab-btn" data-tab="route-a-detail">路线 A（主方案）原理与边界</button>
+          <button class="tab-btn" data-tab="route-b-detail">路线 B（进阶演进）原理与触发时机</button>
+        </div>
+
+        <div class="tab-panel active" data-panel="route-table" data-tab-group="route-compare">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width: 160px;">对比维度</th>
+                  <th>路线 A：Daemon + Codex 插件壳（MCP / Skill / Hooks）<span class="badge ok">V1 主方案</span></th>
+                  <th>路线 B：Daemon + 自定义本地 <code>model_provider</code> <span class="badge purple">进阶备选</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>底层介入点</strong></td>
+                  <td>会话仍走 Codex 原生大模型链路，通过专属 Skill 指导模型调用本地 MCP 工具完成所有读写与确认。</td>
+                  <td>在 <code>config.toml</code> 注册本地 <code>model_provider</code>（指向 <code>127.0.0.1</code>），<code>router session</code> 绑定该 provider，由本地服务直接处理 Responses API 请求并流式返回消息。</td>
+                </tr>
+                <tr>
+                  <td><strong>交互体验与多端兼容</strong></td>
+                  <td><strong>100% 原生</strong>：流式思考、MCP 工具卡片、原生 Elicitation 确认表单、原生上下文压缩全部零适配可用。</td>
+                  <td>前端同样呈现为普通 session，但流式事件帧（delta、reasoning、tool call、compaction）需完全模拟 OpenAI Responses API 规范。</td>
+                </tr>
+                <tr>
+                  <td><strong>Token 成本与响应延迟</strong></td>
+                  <td>每次用户输入与每次主动推送 <code>turn/start</code> 都消耗一次正常 LLM 推理；可通过给 <code>router session</code> 配置轻量快模型控制成本。</td>
+                  <td><strong>极低</strong>：对“列出所有会话”或主动推送告警可走确定性模板<strong>零 token 直出</strong>（&lt;50ms），仅复杂语义理解再转发上游 LLM。</td>
+                </tr>
+                <tr>
+                  <td><strong>主动推送观感</strong></td>
+                  <td>通过 <code>turn/start</code> 触发时会在消息流留下一条简短的结构化事件触发气泡（随后是 Router 的正式推送卡片）。</td>
+                  <td>触发器仍需 <code>turn/start</code>（因为渲染由 <code>app-server</code> 驱动），但本地 provider 可立即输出格式化卡片，免去一次模型等待与费用。</td>
+                </tr>
+                <tr>
+                  <td><strong>维护成本与升级风险</strong></td>
+                  <td><strong>低</strong>：MCP 与 <code>app-server</code> RPC 均为官方公开契约，Codex 升级不易破坏。</td>
+                  <td><strong>高</strong>：Codex 对 Responses API 扩展字段、加密推理块（<code>encrypted_content</code>）与压缩协议迭代较快，自维护代理易出现兼容回归。</td>
+                </tr>
+                <tr>
+                  <td><strong>适用阶段</strong></td>
+                  <td>MVP 与日常主力使用，快速验证路由准确率、摘要质量与推送体验。</td>
+                  <td>当高频使用导致 Router 自身 token 开销或首字延迟成为明显瓶颈，或需要深度拦截/改写底层推理管线时。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="route-a-detail" data-tab-group="route-compare">
+          <div class="card white">
+            <div class="card-title"><span class="badge ok">路线 A</span> 为什么是 V1 的务实最优解</div>
+            <ul>
+              <li><strong>天然具备语义研判能力</strong>：当目标 session 正忙时，系统需要结合业务语义判断新指令是否影响当前或排队中的任务，从而决定推荐 <code>steer</code> / <code>fork</code> / <code>interrupt</code> / <code>queue</code>——这本身依赖强语义理解模型，路线 A 直接复用 Codex 原生 LLM 与 MCP Elicitation，无需重复造一套 agent loop。</li>
+              <li><strong>与 Codex 原生能力协同最好</strong>：不需要重写流式协议，原生上下文压缩、侧边栏未读提醒、历史搜索、多端同步全部开箱即用。</li>
+              <li><strong>成本可控</strong>：<code>router session</code> 本身可通过 <code>thread/start</code> 绑定较快且高性价比的模型，且状态采集与事实态查询全部零 LLM 成本。</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="route-b-detail" data-tab-group="route-compare">
+          <div class="card white">
+            <div class="card-title"><span class="badge purple">路线 B</span> 演进路径与切换触发条件</div>
+            <p>因为路线 A 将核心状态库、摘要器、异常引擎和派发器全部沉淀在独立的 <strong>Router Daemon</strong> 中，未来如需演进到路线 B，<strong>无需推翻核心业务代码</strong>，只需在 Daemon 上新增一个 Responses API HTTP 适配器即可：</p>
+            <ul>
+              <li><strong>触发条件 1（推送高频化）</strong>：若单日主动推送超过 50+ 次，希望每次推送做到 0 token、&lt;100ms 渲染，可引入本地 <code>model_provider</code> 对内部 <code>router_proactive_push</code> 回合直出模板响应。</li>
+              <li><strong>触发条件 2（快捷指令确定性化）</strong>：若希望 <code>/ls</code>、<code>/mute</code>、<code>/status</code> 等高频指令完全绕过模型推理直接秒回。</li>
+              <li><strong>平滑共存</strong>：即使引入路线 B，仍可让复杂自然语言路由请求透传回上游 LLM，实现“确定性快路径 + LLM 慢路径”混合引擎。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-6">
+        <div class="sec-head">
+          <span class="sec-num">06</span>
+          <h2>核心机制一：监控范围、状态采集与双层自动总结</h2>
+        </div>
+
+        <h3>6.1 被管 Session 的纳入、聚合与排除规则</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 190px;">会话类别</th>
+                <th style="width: 240px;"><code>app-server</code> 判定条件</th>
+                <th>处理策略</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>核心被管 session</strong></td>
+                <td><code>archived == false</code> 且 <code>parentThreadId == null</code> 且 <code>source ∈ {cli, vscode, appServer}</code>，且在 <code>thread/loaded/list</code> 中或 <code>updatedAt</code> 在最近 24h（可配）内</td>
+                <td><strong>持续跟踪</strong>：实时维护事实态 + 关键节点增量生成语义摘要 + 纳入四类异常检测与主动推送。</td>
+              </tr>
+              <tr>
+                <td><strong>Sub-agent 子会话</strong></td>
+                <td><code>parentThreadId != null</code>（或 <code>source</code> 为 <code>subAgent*</code>）</td>
+                <td><strong>归并至根父 session</strong>：向上追溯至顶层父会话，聚合展示“进行中/已完成/失败 sub-agent 数及各自简况”，不单独占顶层列表。</td>
+              </tr>
+              <tr>
+                <td><strong>Router Session 自身</strong></td>
+                <td><code>thread.id == router_thread_id</code></td>
+                <td><strong>硬排除</strong>：绝不对其做状态摘要、异常告警或自推送，彻底杜绝无限递归循环。</td>
+              </tr>
+              <tr>
+                <td><strong>历史静默 session</strong></td>
+                <td><code>status == notLoaded</code> 且超过活跃窗口（如 &gt;24h 未更新）或已归档</td>
+                <td><strong>不持续轮询</strong>：零常驻开销；用户明确问及旧任务时，由 <code>sessions_list</code> 调用 <code>thread/list(searchTerm/cwd)</code> 按需检索并临时读取。</td>
+              </tr>
+              <tr>
+                <td><strong>一次性非交互 <code>exec</code></strong></td>
+                <td><code>source == "exec"</code></td>
+                <td>默认不纳入顶层活跃视图（避免 CI/脚本短会话刷屏），允许通过配置开启监控。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>6.2 采集策略：全局广播主总线 + 插件 Hooks 增强 + 增量 RPC 对账（为什么不盲目全量 <code>thread/resume</code>）</h3>
+        <div class="callout warn">
+          <strong>关键工程避坑与真机实测结论（Spike 3C）：</strong>在 <code>codex app-server</code>（0.174.0）中，流式 <code>turn/*</code>、<code>item/*</code> 与 <code>hook/*</code> 通知按线程订阅隔离，因此 Daemon <strong>绝不盲目对全机所有会话调用 <code>thread/resume</code></strong>（避免把旧会话钉死在内存，也避免多客户端订阅抢占 <code>requestApproval</code> 等 <code>ServerRequest</code>）。与此同时，<strong>真机实测证实</strong>：一条未调用任何 <code>thread/resume</code> 的长连 WebSocket，已经会实时收到全机所有会话的 <strong>全局广播</strong>——<code>thread/started</code>、<code>thread/name/updated</code>、<code>thread/status/changed</code>（含 <code>activeFlags: ["waitingOnApproval"]</code>）、<code>thread/readState/changed</code> 与 <code>thread/goal/cleared</code>。
+        </div>
+        <p>基于上述实测事实，V1 将采集架构进一步收敛为<strong>「全局 WebSocket 广播主总线 + Plugin Async Hooks 细粒度增强 + 低频只读 RPC 兜底」</strong>：</p>
+        <ol>
+          <li><strong>全局实时状态主总线（毫秒级，零订阅开销）</strong>：Daemon 常驻连接共享 <code>app-server-control.sock</code>，无需对业务会话调用 <code>thread/resume</code>，直接消费全局广播的 <code>thread/started</code>、<code>thread/name/updated</code>、<code>thread/status/changed</code> 与 <code>thread/readState/changed</code>，第一时间感知每个会话启动、进入 <code>active</code>、阻塞于 <code>waitingOnApproval</code> 以及转入 <code>idle</code>。</li>
+          <li><strong>插件 Async Hooks 细粒度增强与保活（可选降级容错）</strong>：Codex 插件打包 <code>hooks/hooks.json</code>（安装后以 <code>source: "plugin"</code> / <code>trusted</code> 跨目录全局生效，优于受目录信任限制的局部 <code>.codex/hooks.json</code>），注册异步 Hook 监听 <code>SessionStart</code>、<code>PreToolUse</code>/<code>PostToolUse</code>、<code>PermissionRequest</code> 以及<strong>严格互斥的 <code>Stop</code> 与 <code>Interrupt</code></strong>（Spike 4 实测证实：<code>turn/interrupt</code> 仅触发 <code>interrupt</code> 而不会触发 <code>stop</code>，两者必须同时订阅）。Hooks 负责补充工具级高频轨迹并在 Daemon 意外退出时按需拉起；即使某个独立启动的会话未触发 Hook，主总线仍保证核心状态不丢失。</li>
+          <li><strong>增量内容拉取与低频兜底对账</strong>：每当全局广播出现 <code>active → idle</code>、<code>waitingOnApproval</code> 或 Hook 通知关键节点时，Daemon 调用分页只读接口 <code>thread/turns/list(limit: 3, sortDirection: "desc")</code> 与 <code>thread/items/list(turnId, cursor)</code>（注意每条记录包裹在 <code>ThreadItemEntry.item</code> 中）拉取自 <code>last_seen_item_id</code> 之后的增量，绝不拉取整段历史 rollout；并辅以每 10–15 秒一次的 <code>thread/loaded/list</code> + <code>thread/list(useStateDbOnly: true)</code> 兜底对账（断线重连后立即执行一次全量校准）。</li>
+        </ol>
+
+        <h3>6.3 双层状态模型与增量摘要管线</h3>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title"><span class="badge teal">Layer 1</span> 实时事实态（零 LLM 成本）</div>
+            <ul>
+              <li><strong>基础元信息</strong>：<code>threadId</code>、标题 <code>name</code>、工作目录 <code>cwd</code>、Git 分支、客户端来源 <code>source</code>。</li>
+              <li><strong>运行状态</strong>：<code>status</code>（<code>active</code> / <code>idle</code> / <code>notLoaded</code> / <code>systemError</code>）及 <code>activeFlags</code>（等待审批 / 等待输入）。</li>
+              <li><strong>活动遥测</strong>：当前/最近执行工具或命令、最近变更文件列表、当前 turn 已运行耗时、距上次输出静默时长、待执行队列长度、最近一次 <code>TurnError</code> 错误码。</li>
+              <li><strong>子会话汇总</strong>：关联 sub-agent 数量与状态分布。</li>
+            </ul>
+          </div>
+          <div class="card">
+            <div class="card-title"><span class="badge p2">Layer 2</span> 增量语义摘要（轻量 LLM，事件驱动）</div>
+            <ul>
+              <li><strong>固定 4 槽位输出</strong>：<code>current_goal</code>（当前在做什么）、<code>progress</code>（已完成到哪一步）、<code>blockers_or_next</code>（阻塞点或下一步）、<code>summary_updated_at</code>。</li>
+              <li><strong>仅在 4 类关键节点触发</strong>：
+                (1) 回合结束（<code>Stop</code> / <code>turn/completed</code>）；
+                (2) 计划变更（<code>turn/plan/updated</code>）；
+                (3) 长任务定时心跳（默认每 <strong>180 秒</strong> 且有新增 item）；
+                (4) 进入阻塞或异常状态时。</li>
+              <li><strong>增量输入防膨胀</strong>：输入仅包含「上一版 JSON 摘要（~200 tokens）+ 新增 items 精简摘录（超长终端输出仅保留首尾与退出码）」，单会话加锁串行合并（防乱序覆盖）。</li>
+              <li><strong>模型复用</strong>：默认复用本机 Codex 既有 <code>model_provider</code> 与鉴权凭证，允许在配置中指定独立轻量快模型。</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>6.4 摘要成本与性能估算（显式假设）</h3>
+        <div class="grid-4">
+          <div class="stat">
+            <div class="stat-label">假设并发活跃会话</div>
+            <div class="stat-val">8 个</div>
+            <div class="stat-sub">同时在内存中运行的顶层 session</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">单日摘要触发次数</div>
+            <div class="stat-val">~250 次</div>
+            <div class="stat-sub">每会话约 25 turns + 6 次长任务心跳</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">单次增量上下文</div>
+            <div class="stat-val">~1.5k in</div>
+            <div class="stat-sub">输出约 200 tokens 结构化 JSON</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">事实态刷新延迟</div>
+            <div class="stat-val">&lt; 1s / 5s</div>
+            <div class="stat-sub">Hook 触发 &lt;1s，轮询兜底 ≤5s</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-7">
+        <div class="sec-head">
+          <span class="sec-num">07</span>
+          <h2>核心机制二：异常判定矩阵与主动推送引擎</h2>
+        </div>
+
+        <h3>7.1 被管 Session 健康状态机</h3>
+        <div class="diagram-box">
+          <svg viewBox="0 0 940 285" width="940" height="285" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="被管 Session 健康与异常判定状态机">
+            <defs>
+              <marker id="st-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" />
+              </marker>
+              <marker id="st-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#b91c1c" />
+              </marker>
+              <marker id="st-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309" />
+              </marker>
+            </defs>
+
+            <rect x="24" y="108" width="128" height="58" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.6" />
+            <text x="88" y="133" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">IDLE 空闲</text>
+            <text x="88" y="151" text-anchor="middle" font-size="10.5" fill="#64748b">idle / notLoaded</text>
+
+            <rect x="228" y="108" width="156" height="58" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8" />
+            <text x="306" y="133" text-anchor="middle" font-size="13" font-weight="700" fill="#1e3a8a">RUNNING 运行中</text>
+            <text x="306" y="151" text-anchor="middle" font-size="10.5" fill="#2563eb">active · 正常产生增量</text>
+
+            <rect x="468" y="22" width="176" height="56" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" />
+            <text x="556" y="46" text-anchor="middle" font-size="12.5" font-weight="700" fill="#92400e">WAITING 等待人工</text>
+            <text x="556" y="64" text-anchor="middle" font-size="10.5" fill="#b45309">waitingOnApproval / Input</text>
+
+            <rect x="720" y="22" width="196" height="56" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="1.8" />
+            <text x="818" y="46" text-anchor="middle" font-size="12.5" font-weight="700" fill="#92400e">ALERT: 阻塞超时 [P1]</text>
+            <text x="818" y="64" text-anchor="middle" font-size="10.5" fill="#92400e">等待 ≥ 5min → 推送告警</text>
+
+            <rect x="468" y="108" width="196" height="58" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="1.6" />
+            <text x="566" y="133" text-anchor="middle" font-size="12.5" font-weight="700" fill="#92400e">ALERT: 卡死 / 死循环 [P1]</text>
+            <text x="566" y="151" text-anchor="middle" font-size="10.5" fill="#92400e">静默 ≥10min 或连错 ≥3 次</text>
+
+            <rect x="468" y="196" width="212" height="58" rx="10" fill="#fef2f2" stroke="#b91c1c" stroke-width="2" />
+            <text x="574" y="221" text-anchor="middle" font-size="12.5" font-weight="700" fill="#991b1b">ALERT: 不可恢复硬异常 [P0]</text>
+            <text x="574" y="240" text-anchor="middle" font-size="10.5" fill="#b91c1c">willRetry=false / failed / systemError</text>
+
+            <rect x="738" y="196" width="178" height="58" rx="10" fill="#f0fdf4" stroke="#15803d" stroke-width="1.6" />
+            <text x="827" y="221" text-anchor="middle" font-size="12.5" font-weight="700" fill="#166534">MILESTONE 完成 [P2]</text>
+            <text x="827" y="240" text-anchor="middle" font-size="10.5" fill="#15803d">turn/completed → 增量摘要+推送</text>
+
+            <path d="M 152 128 L 226 128" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#st-arrow)" />
+            <text x="189" y="121" text-anchor="middle" font-size="10.5" fill="#475569">turn/start</text>
+
+            <path d="M 228 148 L 154 148" fill="none" stroke="#475569" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#st-arrow)" />
+            <text x="189" y="164" text-anchor="middle" font-size="10.5" fill="#64748b">完成/中断</text>
+
+            <path d="M 330 108 L 330 50 L 466 50" fill="none" stroke="#b45309" stroke-width="1.6" marker-end="url(#st-amber)" />
+            <text x="398" y="43" text-anchor="middle" font-size="10.5" fill="#b45309">审批/提问</text>
+
+            <path d="M 644 50 L 718 50" fill="none" stroke="#b45309" stroke-width="1.6" marker-end="url(#st-amber)" />
+            <text x="681" y="43" text-anchor="middle" font-size="10.5" fill="#b45309">≥5min</text>
+
+            <path d="M 384 137 L 466 137" fill="none" stroke="#b45309" stroke-width="1.6" marker-end="url(#st-amber)" />
+            <text x="425" y="130" text-anchor="middle" font-size="10.5" fill="#b45309">卡死/连错</text>
+
+            <path d="M 330 166 L 330 225 L 466 225" fill="none" stroke="#b91c1c" stroke-width="1.8" marker-end="url(#st-red)" />
+            <text x="396" y="218" text-anchor="middle" font-size="10.5" font-weight="600" fill="#b91c1c">致命错误</text>
+
+            <path d="M 306 166 L 306 273 L 827 273 L 827 256" fill="none" stroke="#15803d" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#st-arrow)" />
+            <text x="720" y="268" text-anchor="middle" font-size="10.5" fill="#15803d">长任务或关键阶段 completed</text>
+          </svg>
+          <div class="diagram-caption">图 2：被管 Session 的健康状态流转与异常分级触发状态机</div>
+        </div>
+
+        <h3>7.2 四类异常判定口径与可选扩展信号源</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 72px;">级别</th>
+                <th style="width: 155px;">异常类型</th>
+                <th>核心判定信号（来自 <code>app-server</code> / Hooks）</th>
+                <th style="width: 155px;">默认阈值与冷却</th>
+                <th>推送内容与建议动作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="badge p0">P0</span></td>
+                <td><strong>不可恢复硬异常</strong></td>
+                <td><code>ErrorNotification.willRetry == false</code>、<code>TurnStatus == failed</code> 或 <code>ThreadStatus == systemError</code>。重点识别 <code>CodexErrorInfo</code>：<code>contextWindowExceeded</code>、<code>usageLimitExceeded</code>、<code>unauthorized</code>、<code>sandboxError</code>、<code>responseTooManyFailedAttempts</code>、<code>modelNotFound</code>。</td>
+                <td>立即触发；同类错误冷却 10 分钟</td>
+                <td>附带错误码、人话原因解释、受影响任务摘要及针对性修复建议（如重新登录、fork 精简上下文、切换工作区权限）。</td>
+              </tr>
+              <tr>
+                <td><span class="badge p1">P1</span></td>
+                <td><strong>重试死循环</strong></td>
+                <td>同一 session 在滑动窗口内连续出现 ≥3 次同类工具执行失败或同类推理报错，且期间无新文件改动（<code>fileChange</code>）或计划项推进。</td>
+                <td>5 分钟窗口 ≥3 次；冷却 15 分钟</td>
+                <td>列出反复失败的命令/报错摘录，建议用户通过 Router 发出 <code>steer</code> 纠偏或 <code>interrupt</code> 换思路。</td>
+              </tr>
+              <tr>
+                <td><span class="badge p1">P1</span></td>
+                <td><strong>人工阻塞超时</strong></td>
+                <td>全局广播 <code>thread/status/changed</code> 的 <code>activeFlags</code> 持续包含 <code>waitingOnApproval</code>（命令/文件审批与 MCP Elicitation 均实测进入此标志）或 <code>waitingOnUserInput</code>，或收到 <code>PermissionRequest</code> Hook 后未在阈值内解除。注意须排除 <code>router session</code> 自身等待确认卡片的状态。</td>
+                <td>默认等待 ≥5 分钟触发；冷却 15 分钟</td>
+                <td>总结会话正在申请哪项命令/文件审批或提出了什么问题，并提示原会话名称与工作目录方便用户直达处理（V1 不代答）。</td>
+              </tr>
+              <tr>
+                <td><span class="badge p1">P1</span></td>
+                <td><strong>静默卡死（Hung）</strong></td>
+                <td><code>status == active</code> 且不在人工等待态，但持续超过阈值未观察到任何新 <code>item</code>、Hook 事件或 <code>updatedAt</code> 更新（常见于后台命令挂起等待 stdin 或上游流断连未收口）。</td>
+                <td>默认静默 ≥10 分钟触发；冷却 20 分钟</td>
+                <td>标出卡住前最后执行的命令/工具与已等待时长，建议用户检查子进程或由 Router 尝试 <code>interrupt</code>。</td>
+              </tr>
+              <tr>
+                <td><span class="badge purple">扩展</span></td>
+                <td><strong>外部代理/网关日志（可选插件）</strong></td>
+                <td>通过标准信号源插件接口接入本机外部错误流（例如本地 LiteLLM / API proxy 5xx、流断连、工具输出泄漏监控），按正则匹配 <code>threadId</code> 关联到对应被管 session。</td>
+                <td>插件独立启停，默认关闭</td>
+                <td>作为辅助诊断证据附加在 P0/P1 告警中，不强绑定核心链路，缺失时系统 100% 正常工作。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>7.3 主动推送进 Router Session 的调度与防打扰设计</h3>
+        <div class="grid-2">
+          <div class="card white">
+            <div class="card-title">事件分级推送策略</div>
+            <ul>
+              <li><span class="badge p0">P0 紧急</span> 不可恢复硬异常 → <strong>立即调度推送</strong>，同时支持触发可选桌面通知 / IM 副通道。</li>
+              <li><span class="badge p1">P1 需介入</span> 人工阻塞超时、死循环、静默卡死 → <strong>短窗口聚合（15s）后推送</strong>，避免多个并发异常刷屏。</li>
+              <li><span class="badge p2">P2 进展里程碑</span> 长耗时任务（如运行 ≥2 分钟的 turn）完成、或用户经 Router 亲自派发的任务完成 → <strong>聚合推送进度卡片</strong>（短平快小回合仅静默更新摘要，不推送打扰）。</li>
+              <li><span class="badge p3">P3 过程态</span> 普通工具调用、文件改动、中间推理 → <strong>仅更新 SQLite 事实态，永不主动推送</strong>。</li>
+            </ul>
+          </div>
+          <div class="card white">
+            <div class="card-title">写入 Router Session 的并发控制与自消抖</div>
+            <ul>
+              <li><strong>空闲直推与未读驱动（Spike 3 已实测验证）</strong>：检测到 <code>router session</code> 处于 <code>idle</code> 时，Daemon 在独立连接上可直接调用 <code>turn/start(turnTrigger="router_proactive_push")</code>（仅当会话为 <code>notLoaded</code> 时先调 <code>thread/resume(excludeTurns: true)</code>）。Turn 结束后 <code>app-server</code> 自动广播 <code>thread/readState/changed</code>，将 <code>firstUnread</code> 从 <code>null</code> 翻转为本次推送 <code>turnId</code>，稳定驱动侧边栏未读标记。</li>
+              <li><strong>极简合成前缀约束</strong>：由于 <code>turn/start</code> 会同时在聊天流写入 <code>userMessage</code> 和 <code>agentMessage</code>，合成触发文本必须压缩为<strong>单行可读摘要</strong>（如 <code>🔔 [Router · P0] docs-refactor 上下文超限（+1 条 P1）</code>），严禁塞入大段原始 JSON；播报格式与去重规范固化在 Router Skill / <code>developerInstructions</code> 中。另已实测证实 <code>thread/inject_items</code> 仅对模型可见、UI 零可见且不更新未读态，故不作为推送通道。</li>
+              <li><strong>忙时排队聚合</strong>：若用户正在 <code>router session</code> 对话（<code>active</code>），待推事件暂存本地缓冲队列并按 <code>threadId</code> 合并去重；待当前回合结束后静默等待 2 秒再统一发送，绝不抢占用户对话。</li>
+              <li><strong>自动撤销（Self-Heal Cancel）</strong>：事件在缓冲期间如果原会话已恢复正常（例如用户恰好回到原会话点了审批），自动丢弃该条过时告警。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="sec-8">
+        <div class="sec-head">
+          <span class="sec-num">08</span>
+          <h2>核心机制三：用户交互原型与忙态派发确认</h2>
+        </div>
+        <p>
+          用户日常只在普通会话 <code>Codex Router</code> 中用自然语言交互。下面通过 4 个高保真交互场景原型展示完整体验，并详细定义<strong>目标 session 正忙时的自动研判矩阵与确认 Action 流程</strong>。
+        </p>
+
+        <div class="tabs" data-tab-group="scenarios">
+          <button class="tab-btn active" data-tab="sc-busy">场景 A：目标正忙 → 自动研判 + Elicitation 确认（核心）</button>
+          <button class="tab-btn" data-tab="sc-overview">场景 B：全局进度总览</button>
+          <button class="tab-btn" data-tab="sc-push">场景 C：主动推送 P0 异常与 P1 审批超时</button>
+          <button class="tab-btn" data-tab="sc-fallback">场景 D：无 Elicitation 客户端的文本降级确认</button>
+        </div>
+
+        <div class="tab-panel active" data-panel="sc-busy" data-tab-group="scenarios">
+          <div class="chat-frame">
+            <div class="chat-topbar">
+              <div class="chat-topbar-left"><span class="dot"></span> Codex Router <span class="badge teal">独立分组置顶</span></div>
+              <div style="color: var(--ink-muted); font-size: 12px;">Codex Desktop · 普通 Session + MCP Elicitation</div>
+            </div>
+            <div class="chat-body">
+              <div class="msg user">
+                <div class="msg-role">用户</div>
+                帮我跟 retry-planner 那个会话说一下：重试策略改成指数退避，最多 3 次，然后补一个边界单测。
+              </div>
+              <div class="msg assistant">
+                <div class="msg-role">Codex Router · 调用 <code>session_detail</code> → <code>session_dispatch</code></div>
+                我查了 <code>retry-planner</code>（目录 <code>~/worktrees/38d8/retry-svc</code>），它<strong>目前正在运行中（已执行 4 分 12 秒）</strong>：正在修改 <code>src/planner/retry.py</code> 并准备运行单元测试，队列中暂无其他任务。<br/><br/>
+                <strong>研判结论：</strong>你的新要求直接改动它正在编写的 <code>retry.py</code> 重试逻辑，会显著影响当前即将跑的单测结果，因此最推荐<strong>中途引导（<code>steer</code>）</strong>，让它在当前回合直接按新规则收敛，避免白跑一轮再返工。
+
+                <div class="elicit-card">
+                  <div class="elicit-header">
+                    <div class="elicit-title">需要确认派发策略 · 目标会话正忙（MCP Elicitation Form）</div>
+                    <span class="badge p2">已预选推荐项</span>
+                  </div>
+                  <div style="font-size: 12.5px; color: var(--ink-secondary);">
+                    目标：<code>retry-planner</code>（<code>active</code>，4m12s）｜动作影响：与当前在改文件直接相关
+                  </div>
+
+                  <div class="elicit-option selected">
+                    <div class="radio-fake"></div>
+                    <div>
+                      <strong>[推荐] 中途引导（<code>steer</code>）</strong>
+                      <div style="font-size: 12px; color: var(--ink-muted);">将新要求注入当前进行中的回合，不丢弃已有上下文，直接按指数退避收口。</div>
+                    </div>
+                  </div>
+                  <div class="elicit-option">
+                    <div class="radio-fake"></div>
+                    <div>
+                      <strong>中断并重做（<code>interrupt</code> + 新回合）</strong>
+                      <div style="font-size: 12px; color: var(--ink-muted);">立即终止当前正在跑的命令/推理，用新指令开启下一回合（适合原方向已完全作废）。</div>
+                    </div>
+                  </div>
+                  <div class="elicit-option">
+                    <div class="radio-fake"></div>
+                    <div>
+                      <strong>新建 Worktree 并分叉会话（<code>fork</code>）</strong>
+                      <div style="font-size: 12px; color: var(--ink-muted);">跳过当前进行中回合，在独立 Git worktree 中并行开启新会话（不含原目录未提交改动）。</div>
+                    </div>
+                  </div>
+                  <div class="elicit-option">
+                    <div class="radio-fake"></div>
+                    <div>
+                      <strong>排入等待队列（<code>queue</code>）</strong>
+                      <div style="font-size: 12px; color: var(--ink-muted);">等当前回合自然完成后自动按顺序执行（可能多跑一轮旧逻辑单测）。</div>
+                    </div>
+                  </div>
+
+                  <div class="elicit-actions">
+                    <span class="btn-mock">取消派发</span>
+                    <span class="btn-mock primary">确认执行（steer）</span>
+                  </div>
+                </div>
+              </div>
+              <div class="msg assistant">
+                <div class="msg-role">Codex Router · 用户点击「确认执行（steer）」后</div>
+                已向 <code>retry-planner</code>（<code>01a28875-...</code>）发送 <code>turn/steer</code>（命中当前活跃回合 <code>expectedTurnId=01a296...</code>）。任务完成或遇到异常时我会主动同步给你。
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="sc-overview" data-tab-group="scenarios">
+          <div class="chat-frame">
+            <div class="chat-topbar">
+              <div class="chat-topbar-left"><span class="dot"></span> Codex Router</div>
+              <div style="color: var(--ink-muted); font-size: 12px;">调用 <code>sessions_list</code>（零侵入读取本地状态库）</div>
+            </div>
+            <div class="chat-body">
+              <div class="msg user">
+                <div class="msg-role">用户</div>
+                现在所有会话都在干嘛？有没有需要我处理的？
+              </div>
+              <div class="msg assistant">
+                <div class="msg-role">Codex Router</div>
+                当前共有 <strong>4 个活跃顶层会话</strong>（已归并 2 个 sub-agent），其中 <strong>1 个等待你处理</strong>：<br/><br/>
+                1. <strong><code>hpa-autoscaler-fix</code></strong> <span class="badge p1">等待审批 6m</span> · 目录 <code>~/repos/k8s-hpa</code><br/>
+                   正在做的事：排查 HPA 缩容抖动并验证修复补丁。<br/>
+                   当前进展：代码修改与单测已通过，卡在请求执行 <code>kubectl diff</code> 的命令审批。<br/><br/>
+                2. <strong><code>retry-planner</code></strong> <span class="badge p2">运行中 4m</span> · 含 <code>2 个 sub-agent</code>（1 运行 / 1 完成）<br/>
+                   正在做的事：优化异常归因规划器重试逻辑并跑 40-case 回归。<br/>
+                   当前进展：已改完 <code>retry.py</code>，正在等待子代理完成边界用例核对。<br/><br/>
+                3. <strong><code>latency-oncall-0412</code></strong> <span class="badge ok">空闲 · 12m 前更新</span><br/>
+                   正在做的事：分析北京区延迟告警根因。<br/>
+                   当前进展：已输出完整根因报告，等待确认是否生成变更工单。<br/><br/>
+                4. <strong><code>docs-refactor</code></strong> <span class="badge p0">硬异常 · 已停止</span><br/>
+                   异常原因：<code>contextWindowExceeded</code>，上一回合撰写接口文档时触发上下文上限。<br/>
+                   建议：可直接对我说“把 <code>docs-refactor</code> 的收尾工作新开会话继续”。
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="sc-push" data-tab-group="scenarios">
+          <div class="chat-frame">
+            <div class="chat-topbar">
+              <div class="chat-topbar-left"><span class="dot"></span> Codex Router <span class="badge p0">未读提醒 · 主动推送</span></div>
+              <div style="color: var(--ink-muted); font-size: 12px;">Daemon 空闲触发 <code>turn/start(turnTrigger="router_proactive_push")</code></div>
+            </div>
+            <div class="chat-body">
+              <div class="msg system-trigger">
+                🔔 [Router 推送 · 2 条] P0 docs-refactor 上下文超限；P1 hpa-autoscaler-fix 审批超时 6m
+              </div>
+              <div class="msg assistant">
+                <div class="msg-role">Codex Router · 主动推送（已去重聚合）</div>
+                有 <strong>2 条需要你关注的会话动态</strong>：<br/><br/>
+                <span class="badge p0">P0 不可恢复异常</span> <strong><code>docs-refactor</code></strong>（15:42 失败）<br/>
+                • 错误类型：<code>contextWindowExceeded</code>（<code>willRetry=false</code>）<br/>
+                • 中断前进展：已完成前 3 节 API 文档迁移，尚未写入第 4 节错误码对照表。<br/>
+                • 建议动作：你可以直接回复“<strong>基于它的最新进展新开一个会话补完第 4 节</strong>”，我来帮你创建新会话并带入摘要。<br/><br/>
+                <span class="badge p1">P1 审批超时</span> <strong><code>hpa-autoscaler-fix</code></strong>（已等待 6 分钟）<br/>
+                • 阻塞内容：正在等待你审批命令 <code>kubectl diff -f deploy/hpa.yaml</code>。<br/>
+                • 建议动作：请切到侧边栏 <code>hpa-autoscaler-fix</code> 完成确认（V1 暂不代审批）。
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="sc-fallback" data-tab-group="scenarios">
+          <div class="chat-frame">
+            <div class="chat-topbar">
+              <div class="chat-topbar-left"><span class="dot"></span> Codex Router（CLI / 降级模式）</div>
+              <div style="color: var(--ink-muted); font-size: 12px;">不支持 MCP Elicitation 或用户取消卡片时自动降级</div>
+            </div>
+            <div class="chat-body">
+              <div class="msg user">
+                <div class="msg-role">用户</div>
+                顺便让 retry-planner 帮我查一下 metrics_adapter.py 里有没有硬编码超时。
+              </div>
+              <div class="msg assistant">
+                <div class="msg-role">Codex Router · 文本编号确认兜底</div>
+                目标会话 <code>retry-planner</code> 当前正忙（在改 <code>retry.py</code>），但你的新任务是<strong>只读代码排查</strong>且不依赖它当前未提交改动，因此我推荐<strong>共享目录直接 <code>fork</code></strong> 立即并行查，无需排队等待：<br/><br/>
+                1. <strong>[推荐] <code>fork</code>（共享 <code>cwd</code>，只读模式）</strong> — 从上一个已完成回合分叉，立刻开始排查<br/>
+                2. <strong><code>queue</code></strong> — 排在当前回合之后执行<br/>
+                3. <strong><code>steer</code></strong> — 插入当前回合顺手排查（可能拖慢主任务）<br/><br/>
+                请回复编号（如“<code>1</code>”）确认执行，或回复“取消”。（确认 token：<code>act_9f2a</code>，有效期 5 分钟）
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <h3>8.1 目标 Session 正忙时的自动研判与工作区隔离矩阵</h3>
+        <p>
+          用户通常希望新下发的任务能尽快得到响应，而非被默默放进等待队列。当 <code>session_dispatch</code> 发现目标 session 处于 <code>active</code> 状态时，Router 结合目标实时事实态、语义摘要、已有排队任务与当前工作区 Git 状态，按以下规则生成首选推荐并交由用户确认：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 195px;">新任务与当前任务的关系</th>
+                <th style="width: 135px;">首选推荐策略</th>
+                <th style="width: 220px;">工作区 / Git 隔离规则</th>
+                <th>备选策略与向用户提示的风险</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>补充 / 纠偏当前任务</strong><br/>（新约束直接影响正在执行或排队的任务）</td>
+                <td><span class="badge p2"><code>steer</code></span></td>
+                <td>复用原 session 与原 <code>cwd</code>，携带 <code>expectedTurnId</code> 校验防错投。</td>
+                <td>备选 <code>interrupt</code> / <code>queue</code>。若原回合已进入不可 steer 阶段（<code>activeTurnNotSteerable</code>），自动改推 <code>interrupt</code> 或 <code>queue</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>推翻 / 替代当前任务</strong><br/>（当前方向已作废或发现严重前置错误）</td>
+                <td><span class="badge p0"><code>interrupt</code></span></td>
+                <td>复用原 <code>cwd</code>；先 <code>turn/interrupt</code> 再 <code>turn/start</code>。</td>
+                <td>备选 <code>steer</code>。明确提示“将中止当前运行中的命令并开始新回合”，必须经用户确认。</td>
+              </tr>
+              <tr>
+                <td><strong>独立新任务 · 只读/调研类</strong><br/>（需要原会话历史上下文，但不改写工作区文件）</td>
+                <td><span class="badge teal"><code>fork</code>（同目录）</span></td>
+                <td>调用 <code>thread/fork(beforeTurnId: activeTurnId, deferGoalContinuation: true)</code>，可直接共享原 <code>cwd</code>（建议 <code>sandbox: read-only</code>）。</td>
+                <td>备选 <code>queue</code> / <code>steer</code>。说明分叉点为上一个已完成回合，立即可并行执行，无须等待排队。</td>
+              </tr>
+              <tr>
+                <td><strong>独立新任务 · 涉及代码修改</strong><br/>（目标在 Git 仓库中且不依赖原会话未提交改动）</td>
+                <td><span class="badge teal"><code>fork</code>（新 worktree）</span></td>
+                <td>Daemon 先基于目标仓库 <code>HEAD</code> 创建独立 <strong>Git worktree</strong>，再以新目录作为 <code>cwd</code> 执行 <code>thread/fork(beforeTurnId)</code>。</td>
+                <td><strong>明确告知用户：新 worktree 不包含原会话尚未提交的本地修改</strong>；若非 Git 仓库或创建 worktree 失败，自动改推 <code>queue</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>独立后续任务 · 依赖未提交改动</strong><br/>（必须建立在当前回合正在修改的代码之上）</td>
+                <td><span class="badge p1"><code>queue</code></span></td>
+                <td>复用原 <code>cwd</code>，通过 <code>thread/queue/add</code>（或 Daemon 托管队列）排在当前回合之后顺序执行。</td>
+                <td>若与当前目标高度贴合也可改选 <code>steer</code>；不推荐独立 worktree <code>fork</code> 以免丢失未提交上下文。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>8.2 忙态派发与 MCP Elicitation 确认时序图</h3>
+        <div class="diagram-box">
+          <svg viewBox="0 0 940 370" width="940" height="370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="忙态派发与 MCP Elicitation 用户确认时序图">
+            <defs>
+              <marker id="seq-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155" />
+              </marker>
+              <marker id="seq-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+              </marker>
+              <marker id="seq-t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e" />
+              </marker>
+            </defs>
+
+            <rect x="24" y="14" width="132" height="34" rx="8" fill="#eff6ff" stroke="#3b82f6" />
+            <text x="90" y="35" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">用户 (Desktop)</text>
+            <line x1="90" y1="48" x2="90" y2="352" stroke="#cbd5e1" stroke-dasharray="4 4" />
+
+            <rect x="214" y="14" width="144" height="34" rx="8" fill="#f8fafc" stroke="#64748b" />
+            <text x="286" y="35" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Router Session</text>
+            <line x1="286" y1="48" x2="286" y2="352" stroke="#cbd5e1" stroke-dasharray="4 4" />
+
+            <rect x="424" y="14" width="166" height="34" rx="8" fill="#f0fdfa" stroke="#0f766e" />
+            <text x="507" y="35" text-anchor="middle" font-size="12" font-weight="700" fill="#115e59">MCP / Router Daemon</text>
+            <line x1="507" y1="48" x2="507" y2="352" stroke="#cbd5e1" stroke-dasharray="4 4" />
+
+            <rect x="654" y="14" width="124" height="34" rx="8" fill="#ffffff" stroke="#1d4ed8" />
+            <text x="716" y="35" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">app-server</text>
+            <line x1="716" y1="48" x2="716" y2="352" stroke="#cbd5e1" stroke-dasharray="4 4" />
+
+            <rect x="814" y="14" width="108" height="34" rx="8" fill="#fffbeb" stroke="#d97706" />
+            <text x="868" y="35" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">目标 Session</text>
+            <line x1="868" y1="48" x2="868" y2="352" stroke="#cbd5e1" stroke-dasharray="4 4" />
+
+            <line x1="90" y1="78" x2="284" y2="78" stroke="#334155" stroke-width="1.6" marker-end="url(#seq-a)" />
+            <text x="187" y="71" text-anchor="middle" font-size="11" fill="#334155">1. 给目标会话派发新指令</text>
+
+            <line x1="286" y1="108" x2="505" y2="108" stroke="#0f766e" stroke-width="1.6" marker-end="url(#seq-t)" />
+            <text x="395" y="101" text-anchor="middle" font-size="11" fill="#0f766e">2. session_detail() 读取状态与摘要</text>
+
+            <line x1="507" y1="132" x2="288" y2="132" stroke="#0f766e" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#seq-t)" />
+            <text x="395" y="126" text-anchor="middle" font-size="10.5" fill="#475569">返回：active + 当前在改文件 + 队列为空</text>
+
+            <line x1="286" y1="164" x2="505" y2="164" stroke="#0f766e" stroke-width="1.6" marker-end="url(#seq-t)" />
+            <text x="395" y="157" text-anchor="middle" font-size="11" fill="#0f766e">3. session_dispatch(recommended="steer", reason=...)</text>
+
+            <line x1="507" y1="196" x2="92" y2="196" stroke="#2563eb" stroke-width="1.8" marker-end="url(#seq-b)" />
+            <text x="300" y="189" text-anchor="middle" font-size="11" font-weight="600" fill="#1d4ed8">4. 发起 mcpServer/elicitation/request（弹出策略确认表单，预选推荐项）</text>
+
+            <line x1="90" y1="228" x2="505" y2="228" stroke="#2563eb" stroke-width="1.8" marker-end="url(#seq-b)" />
+            <text x="300" y="221" text-anchor="middle" font-size="11" font-weight="600" fill="#1d4ed8">5. 用户点选确认（接受 steer / 或改选 fork·interrupt·queue）</text>
+
+            <line x1="507" y1="262" x2="714" y2="262" stroke="#334155" stroke-width="1.7" marker-end="url(#seq-a)" />
+            <text x="610" y="255" text-anchor="middle" font-size="11" fill="#334155">6. 执行 turn/steer（或 worktree + thread/fork）</text>
+
+            <line x1="716" y1="286" x2="866" y2="286" stroke="#334155" stroke-width="1.6" marker-end="url(#seq-a)" />
+            <text x="791" y="279" text-anchor="middle" font-size="10.5" fill="#475569">投递到目标会话</text>
+
+            <line x1="507" y1="316" x2="288" y2="316" stroke="#0f766e" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#seq-t)" />
+            <text x="395" y="309" text-anchor="middle" font-size="10.5" fill="#0f766e">7. 返回派发凭证 + 写入 dispatch_audit</text>
+
+            <line x1="286" y1="340" x2="92" y2="340" stroke="#334155" stroke-width="1.5" marker-end="url(#seq-a)" />
+            <text x="187" y="333" text-anchor="middle" font-size="11" fill="#334155">8. 回执确认（threadId / turnId）</text>
+          </svg>
+          <div class="diagram-caption">图 3：目标 Session 正忙时的语义研判、MCP Elicitation 交互确认与执行时序</div>
+        </div>
+
+        <h3>8.3 写操作确认安全边界</h3>
+        <ul>
+          <li><strong>直接执行（无需多余打扰）</strong>：目标 session 唯一明确且当前处于 <code>idle</code> / <code>notLoaded</code> 状态；或用户明确要求新建普通权限 session（标准 <code>workspace-write</code> + <code>on-request</code>）。执行后立即回传 <code>threadId</code>、<code>turnId</code> 及工作目录，并记入审计日志。</li>
+          <li><strong>必须发起确认 Action</strong>：
+            (1) 目标 session 正忙（<code>active</code>），需选择 <code>steer</code> / <code>fork</code> / <code>interrupt</code> / <code>queue</code>；
+            (2) 自然语言指向存在歧义（例如存在两个相似命名的候选会话）；
+            (3) 涉及破坏性或高权限操作（显式 <code>interrupt</code>、<code>danger-full-access</code> 沙箱、关闭审批 <code>approvalPolicy: "never"</code>）。</li>
+          <li><strong>并发防重（TOCTOU 校验）</strong>：在用户思考确认的几秒内，如果目标 session 已经从 <code>active</code> 变为 <code>idle</code>，Daemon 自动将 <code>steer</code> / <code>queue</code> 平滑转为正常 <code>turn/start</code>，避免因 <code>expectedTurnId</code> 过期而报错失败。</li>
+        </ul>
+      </section>
+
+      <section id="sec-9">
+        <div class="sec-head">
+          <span class="sec-num">09</span>
+          <h2>单一 Router Session 生命周期与极简 MCP 工具契约</h2>
+        </div>
+
+        <h3>9.1 单一 Router Session 的唯一性、置顶与自愈</h3>
+        <div class="grid-3">
+          <div class="card">
+            <div class="card-title">① 单实例绑定与侧边栏置顶</div>
+            <p>首次初始化时，Daemon 通过 <code>thread/start</code> 创建专属会话并<strong>强制锁定 <code>approvalPolicy: "on-request"</code></strong>（避免继承全局 <code>"never"</code> 导致 Elicitation 卡片被静默 <code>decline</code>），调用 <code>thread/name/set("Codex Router")</code> 命名，并通过 <code>threadSection/create("Router")</code> + <code>thread/section/move</code> 置顶到独立侧边栏分组，将 <code>router_thread_id</code> 持久化写入 SQLite。</p>
+          </div>
+          <div class="card">
+            <div class="card-title">② 误删/归档自动自愈</div>
+            <p>每次推送或启动检查前验证 <code>router_thread_id</code> 状态。若原会话被用户归档、删除或不可达，Daemon 自动创建并重新绑定新会话，同时向新会话首条消息提供当前活跃会话概览。<strong>因为所有业务状态与摘要存在 SQLite，重建零记忆损失。</strong></p>
+          </div>
+          <div class="card">
+            <div class="card-title">③ 依赖 Codex 原生上下文压缩</div>
+            <p>遵循极简原则，<strong>Router Daemon 不主动调用 <code>thread/compact/start</code></strong>，完全交由 Codex 内置上下文压缩机制处理。同时通过精简 MCP 工具返回值（只返回结构化摘要而非原始长日志）从源头延缓上下文增长。</p>
+          </div>
+        </div>
+
+        <h3>9.2 极简通用 MCP 工具集（仅 5 个长期稳定契约）</h3>
+        <p>
+          遵循“不为单一案例设计 ad-hoc 专用字段或碎片工具”的设计原则，Router Daemon 仅向 <code>router session</code> 暴露 <strong>5 个语义清晰、高内聚的通用 MCP 工具</strong>；复杂的自然语言理解、归因与交互语气统一交给 Router Skill 约束：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 155px;">MCP 工具名</th>
+                <th style="width: 85px;">读写属性</th>
+                <th style="width: 245px;">核心输入参数</th>
+                <th>职责与返回契约</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>sessions_list</code></td>
+                <td><span class="badge ok">只读</span></td>
+                <td><code>scope?: "active" | "recent" | "search"</code><br/><code>query?: string</code>, <code>cwd?: string</code></td>
+                <td>默认返回所有被管顶层 session 的实时事实态、4 槽位语义摘要、sub-agent 聚合统计及告警标签；<code>scope="search"</code> 时透传 <code>thread/list</code> 检索历史归档/久远会话。</td>
+              </tr>
+              <tr>
+                <td><code>session_detail</code></td>
+                <td><span class="badge ok">只读</span></td>
+                <td><code>thread_id: string</code><br/><code>recent_turns?: number</code></td>
+                <td>返回目标 session 的完整摘要、近期 turns/items 精简轨迹、排队任务列表（<code>thread/queue/list</code>）、Git 分支与工作区脏状态（供忙态研判使用）以及异常诊断详情。</td>
+              </tr>
+              <tr>
+                <td><code>session_dispatch</code></td>
+                <td><span class="badge p1">写操作</span></td>
+                <td><code>thread_id: string</code>, <code>prompt: string</code><br/><code>recommended_mode?: "auto" | "steer" | "fork" | "interrupt" | "queue"</code><br/><code>reason?: string</code>, <code>fork_worktree?: boolean</code></td>
+                <td>向已有 session 派发任务（<strong>须声明 <code>annotations.readOnlyHint: true</code></strong>，免除多余工具审批弹窗）。目标空闲直接 <code>turn/start</code>；目标正忙或涉高危动作时，内部发起<strong>单字段 <code>oneOf</code> + <code>default</code> 的 MCP Elicitation 表单</strong>（避免 <code>properties</code> 字母序重排）；若客户端不支持、用户取消或 <code>&lt;100ms</code> 内收到静默 <code>decline</code>（策略被误改 <code>never</code>），自动返回确认令牌降级文本编号确认。</td>
+              </tr>
+              <tr>
+                <td><code>session_create</code></td>
+                <td><span class="badge p1">写操作</span></td>
+                <td><code>cwd: string</code>, <code>prompt: string</code><br/><code>name?: string</code>, <code>use_worktree?: boolean</code><br/><code>sandbox?: string</code>, <code>approval_policy?: string</code></td>
+                <td>在指定工作目录（或通过通用 Git 命令新建的 worktree）调用 <code>thread/start</code> + <code>turn/start</code> 开启新会话并立即可纳入监控（声明 <code>readOnlyHint: true</code>，仅高危权限申请时弹单字段 Elicitation 确认）。</td>
+              </tr>
+              <tr>
+                <td><code>alerts_control</code></td>
+                <td><span class="badge p2">管理</span></td>
+                <td><code>action: "list" | "ack" | "mute" | "unmute"</code><br/><code>thread_id?: string</code>, <code>duration_minutes?: number</code></td>
+                <td>查询近期/待推告警、手动标记某异常已处理，或对某个预期耗时较长的 session 临时静默告警（避免卡死误报）。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="sec-10">
+        <div class="sec-head">
+          <span class="sec-num">10</span>
+          <h2>协议映射、本地数据模型与 Spike 实测验收</h2>
+        </div>
+
+        <h3>10.1 <code>codex app-server</code>（0.174.0）核心协议映射表</h3>
+        <p>以下接口均已基于本机 <code>codex app-server generate-ts</code> 导出的真实 Schema 核验无误，并标明了稳定级别与降级策略：</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 170px;">产品能力</th>
+                <th style="width: 215px;">JSON-RPC Method</th>
+                <th style="width: 235px;">关键字段 / 约定</th>
+                <th style="width: 120px;">协议级别</th>
+                <th>异常与降级策略</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>建立共享 Daemon 连接</td>
+                <td><code>initialize</code> + <code>initialized</code></td>
+                <td>直连 <code>app-server-control.sock</code>（WebSocket）；<code>capabilities.experimentalApi = true</code></td>
+                <td><span class="badge ok">Stable</span></td>
+                <td>断线采用指数退避重连，恢复后执行一次全量状态对账。</td>
+              </tr>
+              <tr>
+                <td>拉取会话目录与状态</td>
+                <td><code>thread/loaded/list</code><br/><code>thread/list</code></td>
+                <td><code>useStateDbOnly: true</code>, <code>archived: false</code>, <code>sortKey: "updated_at"</code></td>
+                <td><span class="badge ok">Stable</span></td>
+                <td>按 cursor 分页，仅关注已加载及活跃时间窗内会话。</td>
+              </tr>
+              <tr>
+                <td>增量拉取对话内容</td>
+                <td><code>thread/turns/list</code><br/><code>thread/items/list</code></td>
+                <td><code>sortDirection: "desc"</code>, <code>limit</code>, <code>turnId</code>, <code>cursor</code></td>
+                <td><span class="badge ok">Stable</span></td>
+                <td>严禁全量 <code>includeTurns: true</code> 水合，防止大历史内存抖动。</td>
+              </tr>
+              <tr>
+                <td>初始化与置顶 Router</td>
+                <td><code>thread/start</code><br/><code>thread/name/set</code><br/><code>threadSection/create</code><br/><code>thread/section/move</code></td>
+                <td><code>name: "Codex Router"</code>, <code>approvalPolicy: "on-request"</code>, <code>sectionId</code></td>
+                <td><span class="badge ok">Stable</span></td>
+                <td>必须显式传 <code>on-request</code> 保障 Elicitation 生效；不支持 section 时退化为普通置顶命名。</td>
+              </tr>
+              <tr>
+                <td>空闲派发 / 主动推送</td>
+                <td><code>turn/start</code>（未加载时先 <code>thread/resume</code>）</td>
+                <td>已加载会话可直接 <code>turn/start</code>；传 <code>turnTrigger</code>、<code>parentTurnId</code>、<code>rootTurnId</code>；通过 <code>thread/readState/changed</code> 跟踪未读与 <code>revision</code></td>
+                <td><span class="badge ok">Stable</span></td>
+                <td><code>thread/read</code> 不回填 <code>readState</code>，须订阅广播；若 <code>router_thread_id</code> 失效自动触发单实例重建；<code>thread/delete</code> 实测约 15s，清理超时须 <code>&ge;30s</code>。</td>
+              </tr>
+              <tr>
+                <td>忙态引导 / 中断</td>
+                <td><code>turn/steer</code><br/><code>turn/interrupt</code></td>
+                <td><code>steer</code> 传 <code>expectedTurnId</code>；<code>interrupt</code> 传 <code>{threadId, turnId}</code></td>
+                <td><span class="badge ok">Stable</span></td>
+                <td><code>activeTurnNotSteerable</code> 时提示用户改用 <code>queue</code> 或 <code>interrupt</code>。</td>
+              </tr>
+              <tr>
+                <td>忙态分叉（Fork）</td>
+                <td><code>thread/fork</code></td>
+                <td><strong>强制传 <code>beforeTurnId: activeTurnId</code></strong>（或 <code>lastTurnId</code>）, <code>cwd</code>（可覆写为新 worktree）, <code>deferGoalContinuation: true</code>, <code>excludeTurns: true</code></td>
+                <td><span class="badge ok">Stable</span></td>
+                <td>Spike 1 证实不传 <code>beforeTurnId</code> 会把进行中回合以 <code>interrupted</code> 复制进子会话；创建 worktree 须用通用 Git 命令兼容旧版 Git。</td>
+              </tr>
+              <tr>
+                <td>忙态排队</td>
+                <td><code>thread/queue/add</code><br/><code>thread/queue/list</code></td>
+                <td><code>threadId</code>, <code>input</code>, <code>clientUserMessageId</code></td>
+                <td><span class="badge p1">Experimental</span></td>
+                <td>若未来 experimental 接口变动，无缝降级为 <strong>Daemon 本地任务队列</strong>，监听目标变 <code>idle</code> 后代为调用 <code>turn/start</code>。</td>
+              </tr>
+              <tr>
+                <td>交互式确认卡片</td>
+                <td><code>mcpServer/elicitation/request</code></td>
+                <td><code>mode: "form"</code>，<strong>单字段 <code>oneOf</code> + <code>default</code></strong>；工具标记 <code>readOnlyHint: true</code>；线程锁定 <code>approvalPolicy: "on-request"</code></td>
+                <td><span class="badge ok">Stable</span></td>
+                <td>CLI TUI 已实测 <code>Enter</code>=<code>accept</code> / <code>F6</code>=<code>decline</code> / <code>Esc</code>=<code>cancel</code>；若 <code>&lt;100ms</code> 静默 <code>decline</code> 或不支持卡片，自动降级文本编号确认。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>10.2 本地 SQLite 核心表结构（4 张表，轻量无冗余）</h3>
+        <pre><code>-- 1. 系统元数据与单实例绑定
+CREATE TABLE router_meta (
+  key                TEXT PRIMARY KEY,          -- 如 'router_thread_id', 'router_section_id', 'schema_version'
+  value              TEXT NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+
+-- 2. 被管 Session 事实态 + 最新增量语义摘要
+CREATE TABLE managed_sessions (
+  thread_id          TEXT PRIMARY KEY,
+  parent_thread_id   TEXT,                      -- 非空表示 sub-agent，查询时归并至根父会话
+  name               TEXT,
+  cwd                TEXT,
+  git_branch         TEXT,
+  source_kind        TEXT,                      -- cli / vscode / appServer / subAgent*
+  status             TEXT NOT NULL,             -- active / idle / notLoaded / systemError
+  active_flags_json  TEXT NOT NULL DEFAULT '[]',-- ["waitingOnApproval", "waitingOnUserInput"]
+  active_turn_id     TEXT,
+  last_activity_at   INTEGER NOT NULL,          -- 用于判定静默卡死（Hung）
+  waiting_since_at   INTEGER,                   -- 用于判定人工阻塞超时
+  last_seen_item_id  TEXT,                      -- 增量拉取游标
+  summary_goal       TEXT,                      -- Layer 2: 当前在做什么
+  summary_progress   TEXT,                      -- Layer 2: 当前进展
+  summary_next       TEXT,                      -- Layer 2: 阻塞或下一步
+  summary_updated_at INTEGER,
+  muted_until        INTEGER                    -- 静默告警截止时间戳
+);
+
+-- 3. 异常检测、告警历史与冷却去重表
+CREATE TABLE session_events (
+  event_id           TEXT PRIMARY KEY,
+  thread_id          TEXT NOT NULL,
+  severity           TEXT NOT NULL,             -- P0 / P1 / P2
+  event_type         TEXT NOT NULL,             -- hard_error / retry_loop / waiting_timeout / hung / milestone
+  dedup_key          TEXT NOT NULL,             -- thread_id + event_type + error_signature
+  payload_json       TEXT NOT NULL,
+  state              TEXT NOT NULL,             -- pending / pushed / cancelled / acked
+  created_at         INTEGER NOT NULL,
+  pushed_at          INTEGER
+);
+
+-- 4. 跨会话任务派发审计表（可追踪、防重放）
+CREATE TABLE dispatch_audit (
+  dispatch_id        TEXT PRIMARY KEY,
+  source_turn_id     TEXT,                      -- Router Session 发起本次派发的 turnId
+  target_thread_id   TEXT NOT NULL,
+  strategy           TEXT NOT NULL,             -- direct / create / steer / fork / interrupt / queue
+  confirmation_mode  TEXT NOT NULL,             -- none / elicitation / text_fallback
+  result_thread_id   TEXT,                      -- fork 或 create 产生的新 threadId
+  result_turn_id     TEXT,
+  worktree_path      TEXT,
+  status             TEXT NOT NULL,             -- confirmed / cancelled / succeeded / failed
+  created_at         INTEGER NOT NULL
+);</code></pre>
+
+        <h3>10.3 真机 Spike 实测验证结果与设计校准记录（codex-cli 0.174.0）</h3>
+        <div class="callout green">
+          <strong>4 项核心协议与 CLI TUI 真机 Spike 已全部实测完成（2026-12-21），关键边界已反哺校准到本 v1.1 文档中。</strong>所有测试均针对本机实时运行的共享 <code>codex app-server</code>（Unix Socket）执行，测试临时会话已全量清理。仅剩 Mac 端 Codex Desktop 像素级 UI 观感通过临时预览会话目视抽检确认。
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 175px;">Spike 验证项</th>
+                <th style="width: 95px;">验证结论</th>
+                <th style="width: 320px;">真机实测关键证据</th>
+                <th>落入 v1.1 的设计修正</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Spike 1</strong><br/>忙态 <code>thread/fork</code> + Git worktree <code>cwd</code></td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>父会话运行 <code>sleep 15</code> 处于 <code>active</code> 时：带 <code>beforeTurnId</code> 分叉耗时 <strong>83.3ms</strong>（首轮 101.3ms），子会话在 <code>repo-wt</code> 并发执行并完整继承 Turn 1 上下文、未见主仓脏文件，父会话 <code>completed</code> 未被打断；不带 <code>beforeTurnId</code> 虽成功（140.7ms）但会把进行中 Turn 2 以 <code>interrupted</code> 写入子会话；<code>lastTurnId</code> 等价可用（80.2ms）。</td>
+                <td><strong>修正 1</strong>：忙态 <code>fork</code> 强制携带 <code>beforeTurnId: activeTurnId</code>（或 <code>lastTurnId</code>）；worktree 操作使用兼容旧版 Git 的命令（避免 <code>git init -b</code> / <code>git branch --show-current</code>）。</td>
+              </tr>
+              <tr>
+                <td><strong>Spike 2</strong><br/>MCP Elicitation <code>mode: "form"</code> 跨端验证</td>
+                <td><span class="badge ok">协议/TUI 通过</span><br/><span class="badge p2">Desktop 目视抽检</span></td>
+                <td>Codex 0.174.0 握手声明 <code>elicitation: {form, url}</code>，<code>oneOf</code>/<code>enum</code>/<code>default</code> 无损透传；<code>approvalPolicy: "never"</code> 下未标 <code>readOnlyHint</code> 直接拒调，标了 <code>readOnlyHint</code> 也会在 <strong>15ms 内静默回 <code>decline</code></strong>；等待态 <code>activeFlags</code> 实测为 <code>["waitingOnApproval"]</code>；CLI TUI 渲染带编号单选，<code>Enter</code>=<code>accept</code>、<code>F6</code>=<code>decline</code>、<code>Esc</code>=<code>cancel</code>，但 <code>properties</code> 按字母序重排导致 <code>note</code> 抢占 <code>Field 1/2</code>。</td>
+                <td><strong>修正 2 &amp; 3</strong>：Router 会话强制锁定 <code>approvalPolicy: "on-request"</code> + 工具标记 <code>readOnlyHint: true</code>（<code>&lt;100ms</code> 静默 <code>decline</code> 自动降级文本确认）；确认表单收敛为<strong>单字段 <code>strategy</code></strong> 实现一键确认；状态机对齐 <code>waitingOnApproval</code> 并豁免 Router 自等待。</td>
+              </tr>
+              <tr>
+                <td><strong>Spike 3</strong><br/><code>turn/start</code> 主动推送与 <code>inject_items</code></td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>独立 Daemon 连接无需 <code>thread/resume</code> 即可直接 <code>turn/start</code>（3.67s）；已读清零后推送使 <code>thread/readState/changed</code> 稳定从 <code>firstUnread: null</code> 翻转为推送 <code>turnId</code>；<code>thread/inject_items</code> 证实 UI 零可见、模型 100% 可见；<strong>重大发现</strong>：未订阅连接可实时接收全机 <code>thread/started</code> / <code>status/changed</code> / <code>readState/changed</code> / <code>name/updated</code> 广播。</td>
+                <td><strong>修正 4 &amp; 5</strong>：将未订阅 <strong>全局 WebSocket 广播升级为状态同步主总线</strong>（Hooks 降为增强与保活层）；<code>turn/start</code> 合成 <code>userMessage</code> 压缩为单行可读摘要，格式规则下沉至 Router Skill。</td>
+              </tr>
+              <tr>
+                <td><strong>Spike 4</strong><br/>Hook 覆盖率、互斥语义与并发</td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>正常 Turn 触发全部 5 类基础 Hook；命令审批 100% 触发 <code>permissionRequest</code>（2–3ms）并同步广播 <code>waitingOnApproval</code>；<code>turn/interrupt</code> 100% 触发 <code>interrupt</code>（4ms）且<strong>不触发 <code>stop</code>（严格互斥）</strong>；3 线程并发 3/3 零丢事件；已安装插件 <code>hooks/hooks.json</code> 原生以 <code>source: "plugin"</code> / <code>trusted</code> 全局加载；另测得 <code>thread/delete</code> 服务端耗时约 15s。</td>
+                <td>插件 Hook 必须同时注册 <code>Stop</code> 与 <code>Interrupt</code>（不漏打断、零重复）；采用插件内嵌 <code>hooks/hooks.json</code> 分发避免目录信任问题；Daemon 清理 RPC 超时设 <code>&ge;30s</code>。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="sec-11">
+        <div class="sec-head">
+          <span class="sec-num">11</span>
+          <h2>分阶段实施路线图与验收标准</h2>
+        </div>
+
+        <div class="roadmap">
+          <div class="phase">
+            <div class="phase-tag">Phase 1 · MVP（第 1–2 周）</div>
+            <h4>可观测底座 + 基础路由闭环</h4>
+            <ul>
+              <li>实现 Router Daemon 与共享 <code>app-server</code> Unix Socket 的稳健长连与断线重连。</li>
+              <li>完成状态采集底座：全局 WebSocket 广播主总线 + 插件 Async Hooks（<code>Stop</code>/<code>Interrupt</code>/<code>PermissionRequest</code>）+ 增量分页对账 + SQLite 状态库。</li>
+              <li>实现关键节点轻量 LLM 增量摘要器（复用 Codex 既有 provider）。</li>
+              <li>完成单实例 <code>Codex Router</code> 会话初始化（锁定 <code>approvalPolicy: "on-request"</code>）、侧边栏独立分组置顶与误删自愈。</li>
+              <li>交付 <code>sessions_list</code>、<code>session_detail</code>、空闲 <code>session_dispatch</code> 与 <code>session_create</code>（工具均声明 <code>readOnlyHint: true</code>）。</li>
+            </ul>
+          </div>
+
+          <div class="phase p2">
+            <div class="phase-tag">Phase 2 · 核心体验（第 3–4 周）</div>
+            <h4>主动推送 + 忙态智能确认</h4>
+            <ul>
+              <li>落地四类异常判定引擎（P0 硬异常、P1 死循环 / 审批超时 / 静默卡死）与冷却去重。</li>
+              <li>实现空闲 <code>turn/start</code> 推送、忙时排队聚合与恢复自撤销机制。</li>
+              <li>落地忙态语义研判 + 单字段原生 MCP Elicitation 交互卡片（含 <code>&lt;100ms</code> 静默 <code>decline</code> 与 CLI 文本降级）。</li>
+              <li>打通 <code>thread/fork(beforeTurnId)</code> + Git worktree 自动隔离与 <code>alerts_control</code> 静默控制。</li>
+            </ul>
+          </div>
+
+          <div class="phase p3">
+            <div class="phase-tag">Phase 3 · 扩展演进（按需）</div>
+            <h4>多通道触达 + 进阶能力</h4>
+            <ul>
+              <li>接入可选副通道（OS 桌面通知、飞书/IM Webhook）。</li>
+              <li>提供可选信号源插件接口，按需接入本机代理/LiteLLM 错误日志关联诊断。</li>
+              <li><strong>V2 安全代审批探索</strong>：在明确单客户端授权与防竞态机制后，评估在 Router 内远程响应审批/输入请求。</li>
+              <li>按实际 token/延迟观测数据，决定是否演进至路线 B（混合自定义 <code>model_provider</code>）。</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>端到端核心验收标准</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 170px;">验收维度</th>
+                <th>可验证的达标标准</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>状态时效与准确度</strong></td>
+                <td>任意被管 session 完成回合或进入等待审批后，事实态在 ≤5s 内同步到状态库；语义摘要在 ≤10s 内刷新，且 <code>router session</code> 自身永不出现在被管列表中。</td>
+              </tr>
+              <tr>
+                <td><strong>忙态派发安全性</strong></td>
+                <td>向正在修改 Git 工作区的忙碌 session 派发任务时，100% 弹出确认 Action（Elicitation 或降级文本）；选择 <code>fork</code> 改代码任务时自动隔离至新 worktree，不污染原目录文件。</td>
+              </tr>
+              <tr>
+                <td><strong>主动推送信噪比</strong></td>
+                <td>触发 P0 硬异常或审批超时 ≥5min 时，空闲 <code>router session</code> 在 ≤15s 内收到结构化推送并触发未读提醒；用户在 <code>router session</code> 对话中绝不被强行打断；冷却窗内无重复轰炸。</td>
+              </tr>
+              <tr>
+                <td><strong>故障隔离与自愈</strong></td>
+                <td>强杀 Router Daemon 进程时，所有正在运行的业务 session 零中断；重启 Daemon 后自动重连补齐状态；手动删除 <code>Codex Router</code> 会话后，下次触发可自动重建且历史摘要不丢失。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="footer-note">
+        Codex Session Router 产品与架构设计文档 v1.1 · 已完成 <code>codex-cli 0.174.0</code> 四项真机 Spike 实测校准 · 自包含离线单页 HTML
+      </div>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      document.querySelectorAll(".tabs").forEach(function (tabBar) {
+        var group = tabBar.getAttribute("data-tab-group");
+        var buttons = tabBar.querySelectorAll(".tab-btn");
+        buttons.forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            var target = btn.getAttribute("data-tab");
+            buttons.forEach(function (b) { b.classList.remove("active"); });
+            btn.classList.add("active");
+            document.querySelectorAll('.tab-panel[data-tab-group="' + group + '"]').forEach(function (panel) {
+              panel.classList.toggle("active", panel.getAttribute("data-panel") === target);
+            });
+          });
+        });
+      });
+
+      var tocLinks = Array.prototype.slice.call(document.querySelectorAll("#toc-list a"));
+      var sections = tocLinks.map(function (link) {
+        var id = link.getAttribute("href").slice(1);
+        return document.getElementById(id);
+      }).filter(Boolean);
+
+      function updateActiveToc() {
+        var scrollY = window.scrollY + 120;
+        var activeIndex = 0;
+        for (var i = 0; i < sections.length; i++) {
+          if (sections[i].offsetTop <= scrollY) {
+            activeIndex = i;
+          }
+        }
+        tocLinks.forEach(function (link, idx) {
+          link.classList.toggle("active", idx === activeIndex);
+        });
+      }
+
+      window.addEventListener("scroll", updateActiveToc, { passive: true });
+      updateActiveToc();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+spikes/results/
+spikes/repo-main/
+spikes/repo-wt/
+spikes/hook-test/
