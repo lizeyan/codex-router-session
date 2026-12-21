@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Codex Session Router — 产品与架构设计文档（v1.1 · 真机 Spike 校准版）</title>
+  <title>Codex Session Router — 产品与架构设计文档（v1.2 · 真机 Spike 与真实会话追踪校准版）</title>
   <style>
     :root {
       --bg: #f6f7fb;
@@ -888,7 +888,7 @@
       </nav>
 
       <div class="sidebar-meta">
-        <div><strong>文档版本：</strong>v1.1（4 项真机 Spike 实测校准）</div>
+        <div><strong>文档版本：</strong>v1.2（Spike + 真实会话追踪校准）</div>
         <div><strong>协议基线：</strong><code>codex-cli 0.174.0</code></div>
         <div><strong>主用客户端：</strong>Codex Desktop（兼容 CLI / VSCode）</div>
         <div><strong>交付形态：</strong>本地常驻 Daemon + Codex 插件壳</div>
@@ -1391,13 +1391,13 @@
             <tbody>
               <tr>
                 <td><strong>核心被管 session</strong></td>
-                <td><code>archived == false</code> 且 <code>parentThreadId == null</code> 且 <code>source ∈ {cli, vscode, appServer}</code>，且在 <code>thread/loaded/list</code> 中或 <code>updatedAt</code> 在最近 24h（可配）内</td>
-                <td><strong>持续跟踪</strong>：实时维护事实态 + 关键节点增量生成语义摘要 + 纳入四类异常检测与主动推送。</td>
+                <td><code>archived == false</code>、非 sub-agent（顶层 <code>parentThreadId == null</code> 且 <code>source</code> 不含 <code>subAgent</code>）、非 <code>ephemeral</code>，且位于 <code>thread/loaded/list</code> 或 <code>updatedAt</code> 在最近 24h（可配）内。<br/><small>注：桌面端 <code>attachedToThreadId != null</code> 且 <code>source == "vscode"</code> 的会话属于用户主动开启的关联交互会话，<strong>仍归为核心被管顶层 session</strong>，不可误折为子代理。</small></td>
+                <td><strong>持续跟踪</strong>：实时维护事实态 + 全会话双尺度自包含摘要 + 纳入四类异常检测与主动推送。</td>
               </tr>
               <tr>
                 <td><strong>Sub-agent 子会话</strong></td>
-                <td><code>parentThreadId != null</code>（或 <code>source</code> 为 <code>subAgent*</code>）</td>
-                <td><strong>归并至根父 session</strong>：向上追溯至顶层父会话，聚合展示“进行中/已完成/失败 sub-agent 数及各自简况”，不单独占顶层列表。</td>
+                <td><code>parentThreadId != null</code> 或 <code>source.subAgent.thread_spawn.parent_thread_id != null</code>（配合 <code>thread/list(ancestorThreadId)</code> 校验；真机证实 StateDB 顶层 <code>parentThreadId</code> 常为 <code>null</code>）</td>
+                <td><strong>归并至根父 session + 异常上浮</strong>：向上追溯至顶层父会话，聚合展示活跃/历史 sub-agent 简况；子代理触发的 P0/P1 异常（如静默挂起、连续超时失败）<strong>直接上浮至父会话告警</strong>。</td>
               </tr>
               <tr>
                 <td><strong>Router Session 自身</strong></td>
@@ -1426,56 +1426,91 @@
         <ol>
           <li><strong>全局实时状态主总线（毫秒级，零订阅开销）</strong>：Daemon 常驻连接共享 <code>app-server-control.sock</code>，无需对业务会话调用 <code>thread/resume</code>，直接消费全局广播的 <code>thread/started</code>、<code>thread/name/updated</code>、<code>thread/status/changed</code> 与 <code>thread/readState/changed</code>，第一时间感知每个会话启动、进入 <code>active</code>、阻塞于 <code>waitingOnApproval</code> 以及转入 <code>idle</code>。</li>
           <li><strong>插件 Async Hooks 细粒度增强与保活（可选降级容错）</strong>：Codex 插件打包 <code>hooks/hooks.json</code>（安装后以 <code>source: "plugin"</code> / <code>trusted</code> 跨目录全局生效，优于受目录信任限制的局部 <code>.codex/hooks.json</code>），注册异步 Hook 监听 <code>SessionStart</code>、<code>PreToolUse</code>/<code>PostToolUse</code>、<code>PermissionRequest</code> 以及<strong>严格互斥的 <code>Stop</code> 与 <code>Interrupt</code></strong>（Spike 4 实测证实：<code>turn/interrupt</code> 仅触发 <code>interrupt</code> 而不会触发 <code>stop</code>，两者必须同时订阅）。Hooks 负责补充工具级高频轨迹并在 Daemon 意外退出时按需拉起；即使某个独立启动的会话未触发 Hook，主总线仍保证核心状态不丢失。</li>
-          <li><strong>增量内容拉取与低频兜底对账</strong>：每当全局广播出现 <code>active → idle</code>、<code>waitingOnApproval</code> 或 Hook 通知关键节点时，Daemon 调用分页只读接口 <code>thread/turns/list(limit: 3, sortDirection: "desc")</code> 与 <code>thread/items/list(turnId, cursor)</code>（注意每条记录包裹在 <code>ThreadItemEntry.item</code> 中）拉取自 <code>last_seen_item_id</code> 之后的增量，绝不拉取整段历史 rollout；并辅以每 10–15 秒一次的 <code>thread/loaded/list</code> + <code>thread/list(useStateDbOnly: true)</code> 兜底对账（断线重连后立即执行一次全量校准）。</li>
+          <li><strong>零 <code>thread/resume</code> 增量只读穿透与低频兜底对账</strong>：真机证实 <code>thread/turns/list</code> 与 <code>thread/items/list</code> 可对正在 <code>active</code> 的会话直接只读穿透（无需调用 <code>thread/resume</code>，零干扰）。首次接管存量长会话时执行一次<strong>冷启动时间轴骨架采样</strong>（<code>sortDirection: "asc"</code> 首 2 轮 + 中段均匀里程碑 + 最近 4 轮）；进入稳态后仅在 <code>active → idle</code>、<code>waitingOnApproval</code> 或心跳节点按 <code>last_seen_item_id</code> 拉取增量（注意每条记录包裹在 <code>ThreadItemEntry.item</code> 中），并辅以每 10–15 秒一次的 <code>thread/loaded/list</code> + <code>thread/list(useStateDbOnly: true)</code> 兜底对账。</li>
         </ol>
 
-        <h3>6.3 双层状态模型与增量摘要管线</h3>
+        <h3>6.3 双层状态模型、全会话双尺度摘要与零前提自包含规范</h3>
         <div class="grid-2">
           <div class="card">
             <div class="card-title"><span class="badge teal">Layer 1</span> 实时事实态（零 LLM 成本）</div>
             <ul>
-              <li><strong>基础元信息</strong>：<code>threadId</code>、标题 <code>name</code>、工作目录 <code>cwd</code>、Git 分支、客户端来源 <code>source</code>。</li>
+              <li><strong>基础元信息</strong>：<code>threadId</code>、原生标题 <code>name</code> 与展示标题 <code>display_title</code>、工作目录 <code>cwd</code>、Git 分支、客户端来源 <code>source</code>、未读态 <code>has_unread</code>。</li>
               <li><strong>运行状态</strong>：<code>status</code>（<code>active</code> / <code>idle</code> / <code>notLoaded</code> / <code>systemError</code>）及 <code>activeFlags</code>（等待审批 / 等待输入）。</li>
-              <li><strong>活动遥测</strong>：当前/最近执行工具或命令、最近变更文件列表、当前 turn 已运行耗时、距上次输出静默时长、待执行队列长度、最近一次 <code>TurnError</code> 错误码。</li>
-              <li><strong>子会话汇总</strong>：关联 sub-agent 数量与状态分布。</li>
+              <li><strong>活动遥测</strong>：当前进行中 item（区分“长命令执行中”与“彻底静默”）、按<strong>时间正序 + 相对年龄（如 <code>-10s</code>/<code>-5m</code>）</strong>整理的近期命令与变更文件、已运行耗时、静默时长、连续工具失败次数与最近 <code>TurnError</code>。</li>
+              <li><strong>用户意图清洗</strong>：自动剥离 Codex Desktop <code>Response annotations</code> 系统模板外壳，仅保留真实批注评论与 <code>My request</code> 正文。</li>
+              <li><strong>子会话聚合</strong>：通过 <code>source.subAgent.thread_spawn.parent_thread_id</code> 聚合活跃与历史 sub-agent，并上浮子代理 P0/P1 异常。</li>
             </ul>
           </div>
           <div class="card">
-            <div class="card-title"><span class="badge p2">Layer 2</span> 增量语义摘要（轻量 LLM，事件驱动）</div>
+            <div class="card-title"><span class="badge p2">Layer 2</span> 全会话双尺度自包含摘要（轻量 LLM，事件驱动）</div>
             <ul>
-              <li><strong>固定 4 槽位输出</strong>：<code>current_goal</code>（当前在做什么）、<code>progress</code>（已完成到哪一步）、<code>blockers_or_next</code>（阻塞点或下一步）、<code>summary_updated_at</code>。</li>
-              <li><strong>仅在 4 类关键节点触发</strong>：
-                (1) 回合结束（<code>Stop</code> / <code>turn/completed</code>）；
-                (2) 计划变更（<code>turn/plan/updated</code>）；
-                (3) 长任务定时心跳（默认每 <strong>180 秒</strong> 且有新增 item）；
-                (4) 进入阻塞或异常状态时。</li>
-              <li><strong>增量输入防膨胀</strong>：输入仅包含「上一版 JSON 摘要（~200 tokens）+ 新增 items 精简摘录（超长终端输出仅保留首尾与退出码）」，单会话加锁串行合并（防乱序覆盖）。</li>
-              <li><strong>模型复用</strong>：默认复用本机 Codex 既有 <code>model_provider</code> 与鉴权凭证，允许在配置中指定独立轻量快模型。</li>
+              <li><strong>全会话大方向 + 双档进展输出</strong>：持久化 <code>mission</code>（整个会话的大方向/总目标，跨回合保持稳定，不因末轮收尾动作跑偏）、<code>progress_short</code>（总览看板 ≤50 字精简版）、<code>progress_detail</code>（单会话详版）、<code>blocker_or_risk</code>（仅记当前未解阻塞/异常）、<code>next_step</code> 及 <code>session_glossary</code>（会话级术语释义表）。</li>
+              <li><strong>零前提自包含 + 初心锚点边界</strong>：假设读者从未打开原会话——<strong>必须保留</strong>用户首轮点名的核心业务 Case / 规则锚点（如 <code>ACC CPU</code>、<code>BurnRatePOT</code>、<code>黑屏规则</code>）；<strong>必须白话化或附释义</strong>中途冒出的内部代号/集群名/样本编号（如 <code>R0</code>、<code>loamppe-gl</code>、<code>035/037</code>），并屏蔽裸 commit SHA、零散文件名等底层噪音。</li>
+              <li><strong>冷启动建档 + 增量滚动</strong>：存量会话首次建档走时间轴骨架采样；运行期仅在 <code>Stop</code>/<code>Interrupt</code>、<code>turn/plan/updated</code>、180s 长任务心跳、异常进入时，以「上一版摘要 + 术语表 + 时间正序增量」串行滚动刷新。</li>
+              <li><strong>模型复用与零污染</strong>：在 <code>ephemeral: true</code> 临时线程内复用本机 Codex 鉴权调用轻量模型（如 <code>auto/deepseek-v4.1-flash</code>，<code>effort: "low"</code> + <code>outputSchema</code>），不落盘不进侧边栏。</li>
             </ul>
           </div>
         </div>
 
-        <h3>6.4 摘要成本与性能估算（显式假设）</h3>
+        <h3>6.4 自动创建会话的标题规范与“人工优先”原则</h3>
+        <div class="callout teal">
+          <strong>产品口径（v1.2 校准）：</strong>用户手动维护的会话标题天然满足个人记忆习惯，Router <strong>永久尊重、绝不覆写</strong>；但由 Router 自动新建（<code>thread/start</code>）或忙态派生（<code>thread/fork</code>）的会话，以及尚未人工命名的会话展示别名，必须遵循统一的可读命名规范。
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 175px;">规范维度</th>
+                <th>明确约束与判断准则</th>
+                <th style="width: 280px;">正反示例</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>标题公式与长度</strong></td>
+                <td><code>[可选状态前缀] &lt;具体动作&gt; + &lt;明确业务对象&gt; + &lt;具体改动或目标&gt;</code>；中文 <strong>8–18 字</strong>（中英混合 ≤ 28 字符）；同仓多任务并行时必须一眼可区分；<code>fork</code> 会话写明新支线目标，禁用 <code>fork of xxx</code>。</td>
+                <td>✅ <code>扩充时序周期分解困难场景测试集</code><br/>❌ <code>Kind</code> / <code>devbox 查看这个会话中的case…</code></td>
+              </tr>
+              <tr>
+                <td><strong>忠实于明确改动（禁止泛化脑补）</strong></td>
+                <td>当用户首轮已提出明确修改要求时，标题<strong>直接写明具体改动点</strong>，禁止泛化为“修复误报 / 优化逻辑 / 排查问题”；仅当任务确实从调研或排障起步时，才使用“排查 / 评估 / 调研”。</td>
+                <td>✅ <code>方舟语音黑屏规则排除流式音频接口</code><br/>❌ <code>修复方舟语音告警流式接口误报</code>（擅自脑补了“误报排查”）</td>
+              </tr>
+              <tr>
+                <td><strong>保留初心 Case 锚点</strong></td>
+                <td>多轮会话从排查某具体 Case 演进到底层机制修复时，标题保留用户开篇点名的核心 Case 锚点并补充收敛方向，让用户在侧边栏一眼对号入座（不与中途过程黑话混为一谈）。</td>
+                <td>✅ <code>ACC CPU 根因定位与切窗推理修复</code><br/>❌ <code>修复故障诊断智能体切窗推理丢失</code>（丢了 <code>ACC CPU</code> 初心锚点）</td>
+              </tr>
+              <tr>
+                <td><strong>写入边界与人工优先</strong></td>
+                <td>Router 自动创建的会话立即调用 <code>thread/name/set</code> 并标记 <code>title_source = "router_auto"</code>（仅在显著收敛时允许保留锚点微调）；一旦检测到用户手工改名（<code>title_source = "user_manual"</code>），永久锁定不再改写；非 Router 建的无名会话仅在看板内展示 <code>display_title</code>。</td>
+                <td>禁用项：路径片段、URL、裸 commit SHA、会话 ID、未经解释的生僻内部代号。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>6.5 摘要成本与性能实测基准（v1.2 真机校准）</h3>
         <div class="grid-4">
           <div class="stat">
-            <div class="stat-label">假设并发活跃会话</div>
-            <div class="stat-val">8 个</div>
-            <div class="stat-sub">同时在内存中运行的顶层 session</div>
+            <div class="stat-label">Layer 1 实测扫描耗时</div>
+            <div class="stat-val">641 ms</div>
+            <div class="stat-sub">87 次只读 RPC 覆盖 25 加载线程 / 12 受管会话</div>
           </div>
           <div class="stat">
-            <div class="stat-label">单日摘要触发次数</div>
-            <div class="stat-val">~250 次</div>
-            <div class="stat-sub">每会话约 25 turns + 6 次长任务心跳</div>
+            <div class="stat-label">Layer 2 单会话增量成本</div>
+            <div class="stat-val">~2.3k in</div>
+            <div class="stat-sub"><code>deepseek-v4.1-flash</code> 约 150 out，耗时 ~1.5s</div>
           </div>
           <div class="stat">
-            <div class="stat-label">单次增量上下文</div>
-            <div class="stat-val">~1.5k in</div>
-            <div class="stat-sub">输出约 200 tokens 结构化 JSON</div>
+            <div class="stat-label">存量长会话冷启动建档</div>
+            <div class="stat-val">~1.1 s</div>
+            <div class="stat-sub">4 个 3~37 轮长会话骨架采样（仅首次执行一次）</div>
           </div>
           <div class="stat">
             <div class="stat-label">事实态刷新延迟</div>
-            <div class="stat-val">&lt; 1s / 5s</div>
-            <div class="stat-sub">Hook 触发 &lt;1s，轮询兜底 ≤5s</div>
+            <div class="stat-val">&lt; 1s / 10s</div>
+            <div class="stat-sub">全局 WS 广播毫秒级，RPC 兜底对账 10–15s</div>
           </div>
         </div>
       </section>
@@ -1929,7 +1964,7 @@
         <div class="grid-3">
           <div class="card">
             <div class="card-title">① 单实例绑定与侧边栏置顶</div>
-            <p>首次初始化时，Daemon 通过 <code>thread/start</code> 创建专属会话并<strong>强制锁定 <code>approvalPolicy: "on-request"</code></strong>（避免继承全局 <code>"never"</code> 导致 Elicitation 卡片被静默 <code>decline</code>），调用 <code>thread/name/set("Codex Router")</code> 命名，并通过 <code>threadSection/create("Router")</code> + <code>thread/section/move</code> 置顶到独立侧边栏分组，将 <code>router_thread_id</code> 持久化写入 SQLite。</p>
+            <p>首次初始化时，Daemon 通过 <code>thread/start</code> 创建专属会话并<strong>强制锁定 <code>approvalPolicy: "on-request"</code></strong>，调用 <code>thread/name/set("Codex Router")</code> 命名，并通过 <code>threadSection/create("Router")</code> + <code>thread/section/move</code> 置顶到独立侧边栏分组，将 <code>router_thread_id</code> 持久化写入 SQLite。<br/><small>注（v1.2 Mac 实机发现）：Desktop 输入框可能带入全局默认“完全访问”从而在用户回合覆盖 <code>approvalPolicy</code>，故工具层必须保留 <code>&lt;100ms</code> 秒拒自动降级文本确认，并在首次触发时提醒用户关闭该会话的“完全访问”。</small></p>
           </div>
           <div class="card">
             <div class="card-title">② 误删/归档自动自愈</div>
@@ -1960,13 +1995,13 @@
                 <td><code>sessions_list</code></td>
                 <td><span class="badge ok">只读</span></td>
                 <td><code>scope?: "active" | "recent" | "search"</code><br/><code>query?: string</code>, <code>cwd?: string</code></td>
-                <td>默认返回所有被管顶层 session 的实时事实态、4 槽位语义摘要、sub-agent 聚合统计及告警标签；<code>scope="search"</code> 时透传 <code>thread/list</code> 检索历史归档/久远会话。</td>
+                <td>默认返回所有被管顶层 session 的实时事实态、展示标题 <code>display_title</code>、总览档全会话摘要（<code>mission</code> + ≤50 字 <code>progress_short</code> + <code>blocker</code> + <code>next_step</code>）、sub-agent 聚合及上浮告警；<code>scope="search"</code> 透传 <code>thread/list</code> 检索历史归档会话。</td>
               </tr>
               <tr>
                 <td><code>session_detail</code></td>
                 <td><span class="badge ok">只读</span></td>
                 <td><code>thread_id: string</code><br/><code>recent_turns?: number</code></td>
-                <td>返回目标 session 的完整摘要、近期 turns/items 精简轨迹、排队任务列表（<code>thread/queue/list</code>）、Git 分支与工作区脏状态（供忙态研判使用）以及异常诊断详情。</td>
+                <td>返回目标 session 的完整详版摘要（<code>progress_detail</code> + <code>session_glossary</code>）、近期时间正序 turns/items 轨迹、排队任务列表（<code>thread/queue/list</code>）、Git 分支与工作区脏状态（供忙态研判）以及子代理/异常诊断详情。</td>
               </tr>
               <tr>
                 <td><code>session_dispatch</code></td>
@@ -2090,19 +2125,27 @@ CREATE TABLE router_meta (
 CREATE TABLE managed_sessions (
   thread_id          TEXT PRIMARY KEY,
   parent_thread_id   TEXT,                      -- 非空表示 sub-agent，查询时归并至根父会话
-  name               TEXT,
+  name               TEXT,                      -- app-server 原始 thread.name
+  display_title      TEXT,                      -- 规范化展示标题（自动标题或未命名会话别名）
+  title_source       TEXT NOT NULL DEFAULT 'unknown', -- router_auto / user_manual / unknown
   cwd                TEXT,
   git_branch         TEXT,
   source_kind        TEXT,                      -- cli / vscode / appServer / subAgent*
   status             TEXT NOT NULL,             -- active / idle / notLoaded / systemError
   active_flags_json  TEXT NOT NULL DEFAULT '[]',-- ["waitingOnApproval", "waitingOnUserInput"]
   active_turn_id     TEXT,
+  has_unread         INTEGER NOT NULL DEFAULT 0,
   last_activity_at   INTEGER NOT NULL,          -- 用于判定静默卡死（Hung）
   waiting_since_at   INTEGER,                   -- 用于判定人工阻塞超时
+  consecutive_fails  INTEGER NOT NULL DEFAULT 0,-- 尾部连续工具/命令失败计数（重试死循环判定）
   last_seen_item_id  TEXT,                      -- 增量拉取游标
-  summary_goal       TEXT,                      -- Layer 2: 当前在做什么
-  summary_progress   TEXT,                      -- Layer 2: 当前进展
-  summary_next       TEXT,                      -- Layer 2: 阻塞或下一步
+  bootstrap_done     INTEGER NOT NULL DEFAULT 0,-- 是否已完成冷启动全会话骨架建档
+  summary_mission    TEXT,                      -- Layer 2: 整个会话大方向（跨回合稳定）
+  summary_progress   TEXT,                      -- Layer 2: 总览档精简进展（<=50字）
+  summary_detail     TEXT,                      -- Layer 2: 单会话详版进展
+  summary_blocker    TEXT,                      -- Layer 2: 当前未解决阻塞或异常
+  summary_next       TEXT,                      -- Layer 2: 建议下一步
+  summary_glossary   TEXT NOT NULL DEFAULT '{}',-- 会话级术语白话释义表 JSON
   summary_updated_at INTEGER,
   muted_until        INTEGER                    -- 静默告警截止时间戳
 );
@@ -2136,7 +2179,7 @@ CREATE TABLE dispatch_audit (
 
         <h3>10.3 真机 Spike 实测验证结果与设计校准记录（codex-cli 0.174.0）</h3>
         <div class="callout green">
-          <strong>4 项核心协议与 CLI TUI 真机 Spike 已全部实测完成（2026-12-21），关键边界已反哺校准到本 v1.1 文档中。</strong>所有测试均针对本机实时运行的共享 <code>codex app-server</code>（Unix Socket）执行，测试临时会话已全量清理。仅剩 Mac 端 Codex Desktop 像素级 UI 观感通过临时预览会话目视抽检确认。
+          <strong>全部 5 项真机验证（4 项协议/TUI Spike + 真实活跃会话双层追踪与 Mac Desktop 实机验收）均已完成（2026-12-21），所有发现与校准规则均已固化进本 v1.2 文档，临时预览会话已彻底清理。</strong>
         </div>
         <div class="table-wrap">
           <table>
@@ -2145,7 +2188,7 @@ CREATE TABLE dispatch_audit (
                 <th style="width: 175px;">Spike 验证项</th>
                 <th style="width: 95px;">验证结论</th>
                 <th style="width: 320px;">真机实测关键证据</th>
-                <th>落入 v1.1 的设计修正</th>
+                <th>落入 v1.1 / v1.2 的设计修正</th>
               </tr>
             </thead>
             <tbody>
@@ -2172,6 +2215,12 @@ CREATE TABLE dispatch_audit (
                 <td><span class="badge ok">已通过</span></td>
                 <td>正常 Turn 触发全部 5 类基础 Hook；命令审批 100% 触发 <code>permissionRequest</code>（2–3ms）并同步广播 <code>waitingOnApproval</code>；<code>turn/interrupt</code> 100% 触发 <code>interrupt</code>（4ms）且<strong>不触发 <code>stop</code>（严格互斥）</strong>；3 线程并发 3/3 零丢事件；已安装插件 <code>hooks/hooks.json</code> 原生以 <code>source: "plugin"</code> / <code>trusted</code> 全局加载；另测得 <code>thread/delete</code> 服务端耗时约 15s。</td>
                 <td>插件 Hook 必须同时注册 <code>Stop</code> 与 <code>Interrupt</code>（不漏打断、零重复）；采用插件内嵌 <code>hooks/hooks.json</code> 分发避免目录信任问题；Daemon 清理 RPC 超时设 <code>&ge;30s</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>Spike 5（v1.2 新增）</strong><br/>真实活跃会话双层追踪、V2 全会话摘要与 Mac Desktop 验收</td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>在 25 个真实内存会话上只读跑通全链路：Layer 1 耗时 <strong>640.7ms</strong>（87 RPC），零 <code>thread/resume</code> 穿透活跃会话并现场抓出 <strong>3 条真实 P1 异常</strong>（含 2 条藏在子代理的 27m 静默与连续 5 次 <code>exit_code=124</code> 超时）；发现 StateDB 顶层 <code>parentThreadId</code> 为 <code>null</code>（真实父 ID 在 <code>source.subAgent.thread_spawn.parent_thread_id</code>），而 <code>attachedToThreadId</code> 是桌面关联用户会话；验证 Mac Desktop 未读红点与推送渲染符合预期，同时发现 Desktop 输入框可能带入全局“完全访问”。</td>
+                <td><strong>修正 6–9（v1.2）</strong>：校正 sub-agent 与 <code>attachedToThreadId</code> 区分及子代理异常上浮；升级全会话时间轴冷启动 + 滚雪球摘要（剥离 <code>Response annotations</code> 模板 + 时间正序相对年龄）；确立「零前提自包含 + 保留初心 Case 锚点」规则与自动标题忠实命名规范；将 <code>&lt;100ms</code> 秒拒文本降级与策略漂移提示列为生产必备。</td>
               </tr>
             </tbody>
           </table>
@@ -2252,7 +2301,7 @@ CREATE TABLE dispatch_audit (
       </section>
 
       <div class="footer-note">
-        Codex Session Router 产品与架构设计文档 v1.1 · 已完成 <code>codex-cli 0.174.0</code> 四项真机 Spike 实测校准 · 自包含离线单页 HTML
+        Codex Session Router 产品与架构设计文档 v1.2 · 已完成 <code>codex-cli 0.174.0</code> 全量 Spike 与真实活跃会话追踪校准 · 自包含离线单页 HTML
       </div>
     </main>
   </div>
