@@ -17,8 +17,14 @@ from codex_router.store import RouterStore
 class FakeRouterLifecycleClient:
     """模拟 thread/start、thread/read 与 threadSection/* RPC，验证单实例与自愈逻辑。"""
 
-    def __init__(self, *, section_supported: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        section_supported: bool = True,
+        inject_supported: bool = True,
+    ) -> None:
         self.section_supported = section_supported
+        self.inject_supported = inject_supported
         self.threads: dict[str, dict[str, Any]] = {}
         self.sections: list[dict[str, Any]] = []
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -87,6 +93,10 @@ class FakeRouterLifecycleClient:
             if tid not in self.threads:
                 raise RpcError(method, {"code": -32004, "message": "thread not found"})
             return {"thread": self.threads[tid]}
+        if method == "thread/inject_items":
+            if not self.inject_supported:
+                raise RpcError(method, {"code": -32601, "message": "Method not found"})
+            return {}
         raise AssertionError(f"Unexpected RPC: {method} {params}")
 
 
@@ -273,6 +283,67 @@ class RouterSessionManagerTest(unittest.TestCase):
             ["--thread-host-id", "", "init-router"]
         )
         self.assertEqual(args_root.thread_host_id, "")
+
+    def test_ensure_router_loaded_hot_syncs_stale_instructions_via_inject_items_when_idle(self) -> None:
+        """旧 Router 会话在指令版本升级后，忙时跳过、空闲时经 thread/inject_items 一次性热注入最新规范。"""
+        from codex_router.router_session import router_instructions_fingerprint
+
+        fake_client = FakeRouterLifecycleClient(section_supported=True)
+        manager = RouterSessionManager(fake_client, self.store, self.config)
+
+        # 场景 1：全新创建的 Router 会话自带最新 baseInstructions，不应重复 inject_items
+        created = manager.ensure_router_session()
+        new_tid = created["thread_id"]
+        expected_fp = f"{new_tid}:{router_instructions_fingerprint()}"
+        self.assertEqual(self.store.get_meta("router_instructions_sync"), expected_fp)
+        self.assertFalse(manager.needs_instruction_sync(new_tid))
+        self.assertEqual(
+            [p for m, p in fake_client.calls if m == "thread/inject_items"],
+            [],
+        )
+
+        # 场景 2：模拟升级前创建的旧会话（router_instructions_sync 过旧）
+        self.store.set_meta("router_instructions_sync", f"{new_tid}:oldhash00000000")
+        self.assertTrue(manager.needs_instruction_sync(new_tid))
+
+        # 会话正忙（active）时不注入，等待转为空闲
+        fake_client.threads[new_tid]["status"] = {"type": "active", "activeFlags": []}
+        ok_busy = manager.ensure_router_loaded(new_tid, attach_mcp=False)
+        self.assertTrue(ok_busy)
+        self.assertTrue(manager.needs_instruction_sync(new_tid))
+        self.assertEqual(
+            [p for m, p in fake_client.calls if m == "thread/inject_items"],
+            [],
+        )
+
+        # 转回 idle 后执行热同步，应一次性注入 role=developer 指令并写入新指纹
+        fake_client.threads[new_tid]["status"] = {"type": "idle", "activeFlags": []}
+        synced = manager.sync_router_instructions_if_needed(new_tid)
+        self.assertTrue(synced)
+        self.assertFalse(manager.needs_instruction_sync(new_tid))
+        self.assertEqual(self.store.get_meta("router_instructions_sync"), expected_fp)
+
+        inject_calls = [
+            params
+            for method, params in fake_client.calls
+            if method == "thread/inject_items"
+        ]
+        self.assertEqual(len(inject_calls), 1)
+        self.assertEqual(inject_calls[0]["threadId"], new_tid)
+        injected_item = inject_calls[0]["items"][0]
+        self.assertEqual(injected_item["type"], "message")
+        self.assertEqual(injected_item["role"], "developer")
+        injected_text = injected_item["content"][0]["text"]
+        self.assertIn("codex://threads/", injected_text)
+        self.assertIn("thread_url", injected_text)
+
+        # 再次调用应幂等跳过，不再重复注入
+        synced_again = manager.sync_router_instructions_if_needed(new_tid)
+        self.assertFalse(synced_again)
+        self.assertEqual(
+            len([p for m, p in fake_client.calls if m == "thread/inject_items"]),
+            1,
+        )
 
 
 if __name__ == "__main__":

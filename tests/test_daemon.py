@@ -164,6 +164,8 @@ class FakeDaemonClient:
             return {"marketplaces": []}
         if method == "thread/settings/update":
             return {}
+        if method == "thread/inject_items":
+            return {}
         if method == "turn/start":
             return {"turn": {"id": "daemon-push-turn-1"}}
         raise AssertionError(f"Unexpected RPC: {method} {params}")

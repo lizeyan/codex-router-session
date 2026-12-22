@@ -19,11 +19,19 @@ from codex_router.store import RouterStore
 class FakePushClient:
     """模拟 app-server 对 Router 会话的只读探活、resume、重建与 turn/start 推送。"""
 
-    def __init__(self, *, router_status: str = "idle", router_exists: bool = True, router_archived: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        router_status: str = "idle",
+        router_exists: bool = True,
+        router_archived: bool = False,
+        inject_supported: bool = True,
+    ) -> None:
         self.is_connected = True
         self.router_status = router_status
         self.router_exists = router_exists
         self.router_archived = router_archived
+        self.inject_supported = inject_supported
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._seq = 0
 
@@ -76,6 +84,10 @@ class FakePushClient:
                 ]
             }
         if method == "thread/settings/update":
+            return {}
+        if method == "thread/inject_items":
+            if not self.inject_supported:
+                raise RpcError(method, {"code": -32601, "message": "Method not found"})
             return {}
         if method == "turn/start":
             return {"turn": {"id": "push-turn-777"}}
@@ -151,14 +163,33 @@ class ProactivePusherTest(unittest.TestCase):
         self.assertEqual(res["action"], "pushed")
         self.assertEqual(res["pushed_count"], 2)
         self.assertEqual(res["push_turn_id"], "push-turn-777")
+        self.assertEqual(res["link_injection_mode"], "developer_inject")
+        # 用户气泡保持极简纯文本（不把长 URL 暴露在灰气泡中），完整深链通过隐形 developer 项注入
         self.assertTrue(
             res["push_line"].startswith(
-                "🔔 [Router 推送 · 2 条] P0 [重构告警网关](codex://threads/sess-alpha-0001) (sess-alp)"
+                "🔔 [Router 推送 · 2 条] P0 重构告警网关(sess-alp)"
             )
         )
+        self.assertIn("P2 ACC CPU 切窗修复(sess-bet)", res["push_line"])
+        self.assertNotIn("codex://threads/", res["push_line"])
+
+        methods = [method for method, _ in fake_client.calls]
+        self.assertIn("thread/inject_items", methods)
+        self.assertLess(methods.index("thread/inject_items"), methods.index("turn/start"))
+        inject_calls = [
+            params for method, params in fake_client.calls if method == "thread/inject_items"
+        ]
+        self.assertEqual(len(inject_calls), 1)
+        dev_item = inject_calls[0]["items"][0]
+        self.assertEqual(dev_item["role"], "developer")
+        dev_text = dev_item["content"][0]["text"]
         self.assertIn(
-            "P2 [ACC CPU 切窗修复](codex://threads/sess-beta-0002) (sess-bet)",
-            res["push_line"],
+            "[重构告警网关](codex://threads/sess-alpha-0001)",
+            dev_text,
+        )
+        self.assertIn(
+            "[ACC CPU 切窗修复](codex://threads/sess-beta-0002)",
+            dev_text,
         )
 
         turn_calls = [params for method, params in fake_client.calls if method == "turn/start"]
@@ -381,7 +412,7 @@ class ProactivePusherTest(unittest.TestCase):
         self.assertEqual(line.count("codex://threads/"), line.count("?hostId=remote-ssh-discovered%3Adevbox)"))
 
     def test_idle_push_inherits_remote_host_id_from_router_meta(self) -> None:
-        """Daemon/init-router 写入 router_meta.thread_link_host_id 后，主动推送自动携带 ?hostId=。"""
+        """Daemon/init-router 写入 router_meta.thread_link_host_id 后，隐形 developer 注入自动携带 ?hostId=；不支持 inject 时降级写入用户气泡。"""
         self.store.set_meta("router_thread_id", "router-live-0001")
         self.store.set_meta("thread_link_host_id", "remote-ssh-discovered:devbox")
         self.store.record_event_if_not_cooled_down(
@@ -396,9 +427,33 @@ class ProactivePusherTest(unittest.TestCase):
         res = pusher.flush_pending_events(now_ts=time.time() + 5)
 
         self.assertEqual(res["action"], "pushed")
+        self.assertEqual(res["link_injection_mode"], "developer_inject")
+        self.assertNotIn("codex://threads/", res["push_line"])
+        inject_calls = [
+            params for method, params in fake_client.calls if method == "thread/inject_items"
+        ]
+        self.assertEqual(len(inject_calls), 1)
         self.assertIn(
             "[重构告警网关](codex://threads/sess-alpha-0001?hostId=remote-ssh-discovered%3Adevbox)",
-            res["push_line"],
+            inject_calls[0]["items"][0]["content"][0]["text"],
+        )
+
+        # 服务端不支持 thread/inject_items 时，自动降级把完整 Markdown 链接嵌入用户触发语
+        self.store.record_event_if_not_cooled_down(
+            thread_id="sess-alpha-0001",
+            severity="P0",
+            event_type="hard_error",
+            dedup_key="e-remote-host-fallback",
+            payload={"detail": "upstream 503"},
+        )
+        fallback_client = FakePushClient(router_status="idle", inject_supported=False)
+        fallback_pusher = ProactivePusher(fallback_client, self.store, self.config)
+        fallback_res = fallback_pusher.flush_pending_events(now_ts=time.time() + 10)
+        self.assertEqual(fallback_res["action"], "pushed")
+        self.assertEqual(fallback_res["link_injection_mode"], "user_line_fallback")
+        self.assertIn(
+            "[重构告警网关](codex://threads/sess-alpha-0001?hostId=remote-ssh-discovered%3Adevbox)",
+            fallback_res["push_line"],
         )
 
 

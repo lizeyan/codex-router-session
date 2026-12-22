@@ -205,6 +205,11 @@ class RouterDaemon:
                 if self.router_manager.ensure_router_loaded(bound_router_tid):
                     self._router_subscribed_tid = bound_router_tid
                     loaded_set.add(bound_router_tid)
+            elif bound_router_tid and self.router_manager.needs_instruction_sync(
+                bound_router_tid
+            ):
+                # 若首次订阅时 Router 恰在忙态未能注入新版指令，待其回落空闲后在此补齐一次性热同步
+                self.router_manager.sync_router_instructions_if_needed(bound_router_tid)
         recent_list = (
             self.client.request(
                 "thread/list",

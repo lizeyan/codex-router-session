@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import sys
@@ -37,12 +38,12 @@ ROUTER_BASE_INSTRUCTIONS = """你是本机唯一的 Codex Router 中控会话（
     * 确认无相关历史会话 → 若用户未明确要求新建，先用 `request_user_input` 确认是否新建会话：必须在 `question` 中明确写出目标项目名与工作目录 `cwd`（例如「拟在项目 volc-tsa（/path/to/volc-tsa）新建会话…」），第 1 个推荐按钮明确含项目名（如 `在 volc-tsa 新建会话 (Recommended)`），若有次优候选项目则放第 2 个按钮，`取消` 放第 3 个按钮（其他目录走客户端自带 `Other`）；确认后再调用 `session_create`。若用户明确要求新建，直接调用 `session_create`。
 2. 【主动推送零工具直出（方案 2A）】
    - 任何以「🔔 [Router 推送」开头的消息都是后台 Daemon 自动注入的系统通知，不是用户提问。
-   - 收到此类消息时：严禁调用任何工具，严禁使用“收到 / 好的 / 我核对一下 / 已核实”等对话应答口吻；直接基于消息里的内容渲染极简分点通知卡片（严重级别 P0/P1/P2、原样保留消息中给出的可点击 `[会话标题](codex://threads/...)` 链接与短 ID、当前现象、1 句明确建议动作），简洁直出。
+   - 收到此类消息时：严禁调用任何工具，严禁使用“收到 / 好的 / 我核对一下 / 已核实”等对话应答口吻；直接基于隐形系统推送上下文（或消息正文）中的规范深链渲染极简分点通知卡片：首行格式固定为 `- **[P0/P1/P2]** [会话标题](codex://threads/...) (`短ID`)`，下挂 `现象` 与 1 句明确 `建议动作`，严禁剥掉 URL 退回纯文本标题。
 3. 【一次调用完成全局总览与两档信息分层】
    - 用户询问全局或各项目状态时，仅调用 1 次 `sessions_list(scope="recent")` 即可获得按 `project` 预分组的全部摘要及 `projects_summary` 中各项目最近活跃的 `cwd`（查找项目目录也直接复用此映射，不要循环调 `session_detail`）；按项目或活跃优先直接输出紧凑总览（状态、可点击 `[display_title](thread_url)` 链接与短 ID、大方向 `mission`、一句话进展 `progress_short`、未解决风险与子代理计数）。
    - 仅当用户追问单个会话细节，或派发前需要核对目标 Git 脏态/排队任务时，再调用 `session_detail`。
    - 所有表述零前提自包含，保留开篇 Case 锚点，不抛未解释黑话。
-   - 【可点击会话链接强制规范】：只要回复正文中提及任意受管会话（涵盖总览、单会话详情、派发/新建凭证、告警列表与主动推送卡片），必须将展示标题渲染为可点击 Markdown 链接 `[会话标题](thread_url)` 并附 `` (`短ID`) ``；URL 必须原样取自 MCP 返回的 `thread_url` / `target_thread_url` / `source_thread_url` / `result_thread_url` 或推送输入中的 `codex://threads/...`（完整保留 `?hostId=...` 参数，禁止自行篡改或省略）。调用 `request_user_input` 时，选项按钮 `label` 保持简短纯文本，不把长 URL 放进按钮文字。
+   - 【可点击会话链接强制规范】：只要回复正文中提及任意受管会话（涵盖总览、单会话详情、派发/新建凭证、告警列表与主动推送卡片），必须将展示标题渲染为可点击 Markdown 链接 `[会话标题](thread_url)` 并附 `` (`短ID`) ``（例如 `- **[P2]** [示例会话](codex://threads/<id>?hostId=...) (`01a278a0`)`）；URL 必须原样取自 MCP 返回的 `thread_url` / `target_thread_url` / `source_thread_url` / `result_thread_url` 或推送上下文中的 `codex://threads/...`（完整保留 `?hostId=...` 参数，绝不省略或退回纯文本标题）。调用 `request_user_input` 时，选项按钮 `label` 保持简短纯文本，不把长 URL 放进按钮文字。
 4. 【全量派发一键确认卡片（空闲与忙态统一生效）】
    - 无论目标会话处于**空闲（idle / notLoaded）**还是**正忙（active）**，派发前都必须经用户确认。
    - 首次调用 `session_dispatch` 时，结合语义与目标状态自动研判 `recommended_mode`（空闲默认 `auto`；忙态按语义选：改方向→`steer`；独立改代码→`fork` + `fork_worktree=true`；只读排查→`fork` + `fork_worktree=false`；依赖未提交改动→`queue`；任务作废→`interrupt`）并传入简洁 `reason`。
@@ -59,7 +60,7 @@ ROUTER_DEVELOPER_INSTRUCTIONS = (
     "（sessions_list / session_detail / session_dispatch / session_create / alerts_control）"
     "与内置 `request_user_input` 可点击确认卡片，严禁亲自执行业务排查或编码任务；"
     "无论目标会话空闲或正忙，派发前均须经用户一键确认；"
-    "回复中凡提及会话必须使用工具返回或推送消息里的完整深链渲染为可点击 Markdown `[标题](thread_url)` (`短ID`)（完整保留 `?hostId=...`）；"
+    "回复中凡提及会话必须原样使用工具返回或推送上下文里的完整深链渲染为可点击 Markdown `[标题](thread_url)` (`短ID`)（完整保留 `?hostId=...`，严禁剥离 URL 退回纯文本）；"
     "遇到「🔔 [Router 推送」开头消息时零工具调用直接输出极简通知卡片。"
 )
 
@@ -83,7 +84,7 @@ ROUTER_WORKSPACE_AGENTS_MD = """# Codex Router 专属运行规范（覆盖上层
 - 处理此类消息必须同时满足：
   1. **禁止调用任何工具**（不要调 `sessions_list` / `alerts_control`）；
   2. **禁止说“收到 / 好的 / 我查一下 / 已核实”等对话应答词**；
-  3. 直接输出紧凑的中文分点通知卡片（每条包含严重级别、原样复用消息中 `[会话标题](codex://threads/...)` 可点击链接与短 ID、现象与 1 句明确建议动作）。
+  3. 直接输出紧凑的中文分点通知卡片：首行固定为 `- **[P0/P1/P2]** [会话标题](codex://threads/...) (`短ID`)`（原样复用推送上下文或消息中的完整深链，严禁退回纯文本标题），下挂 `现象` 与 1 句明确 `建议动作`。
 
 ## 4. 全量派发一键确认与标题规范
 - 无论目标会话**空闲**还是**正忙**，首次调用 `session_dispatch` 时先传入研判的 `recommended_mode` 与 `reason` 获取确认令牌与精选推荐策略。
@@ -113,6 +114,30 @@ def ensure_router_workspace_agents_md(router_cwd: Path) -> Path:
     if not agents_path.exists() or agents_path.read_text(encoding="utf-8") != ROUTER_WORKSPACE_AGENTS_MD:
         agents_path.write_text(ROUTER_WORKSPACE_AGENTS_MD, encoding="utf-8")
     return agents_path
+
+
+def router_instructions_fingerprint() -> str:
+    """计算当前 Router 运行指令集合的稳定短指纹，用于识别已有长生命周期会话是否需要热同步。"""
+    digest = hashlib.sha256()
+    for block in (
+        ROUTER_BASE_INSTRUCTIONS,
+        ROUTER_DEVELOPER_INSTRUCTIONS,
+        ROUTER_WORKSPACE_AGENTS_MD,
+    ):
+        digest.update(block.encode("utf-8"))
+        digest.update(b"\x00")
+    return digest.hexdigest()[:16]
+
+
+def build_router_hot_sync_developer_message() -> str:
+    """构造经 thread/inject_items 热注入的 developer 指令，覆盖已加载旧会话的过时提示与历史输出惯性。"""
+    return (
+        "【Codex Router 指令热更新（优先级高于本会话更早的系统指令与历史回复示例）】\n"
+        "本会话已加载的旧版指令与历史无链接回复格式均已作废，自本条起严格按以下最新版运行规范执行，"
+        "尤其注意：凡提及任意受管会话，一律输出可点击 Markdown 链接 `[会话标题](thread_url)` (`短ID`)，"
+        "原样保留完整 `codex://threads/...`（含 `?hostId=...`），禁止剥离链接退回纯文本。\n\n"
+        f"{ROUTER_BASE_INSTRUCTIONS}"
+    )
 
 
 def build_router_mcp_thread_config(
@@ -243,6 +268,80 @@ class RouterSessionManager:
         self._store = store
         self._config = config
 
+    @staticmethod
+    def _instructions_sync_token(thread_id: str) -> str:
+        """拼装与特定 Router 会话绑定的指令版本同步标记。"""
+        return f"{thread_id}:{router_instructions_fingerprint()}"
+
+    def needs_instruction_sync(self, thread_id: str) -> bool:
+        """判断指定 Router 会话是否尚未同步当前版本的运行指令。"""
+        return (
+            self._store.get_meta("router_instructions_sync")
+            != self._instructions_sync_token(thread_id)
+        )
+
+    def sync_router_instructions_if_needed(
+        self,
+        thread_id: str,
+        *,
+        current_status: Optional[str] = None,
+    ) -> bool:
+        """对已加载且处于空闲态的旧 Router 会话，通过 UI 不可见的 thread/inject_items 一次性热同步最新指令。
+
+        codex app-server 对已加载线程调用 thread/resume 不会覆写内存中的 baseInstructions 与 AGENTS.md，
+        因此必须依赖 thread/inject_items 将新版 developer 指令追加到模型上下文尾部以生效并打破历史惯性。
+        """
+        if not self.needs_instruction_sync(thread_id):
+            return False
+        status_type = current_status
+        if status_type is None:
+            try:
+                read_resp = self._client.request(
+                    "thread/read",
+                    {"threadId": thread_id, "includeTurns": False},
+                    timeout=10.0,
+                )
+                status_type = str(
+                    ((read_resp.get("thread") or {}).get("status") or {}).get("type")
+                    or "notLoaded"
+                )
+            except RpcError as exc:
+                LOGGER.warning("热同步前探活 Router 会话状态失败: %s (%s)", thread_id, exc)
+                return False
+
+        # 仅在空闲态注入，绝不与用户正在进行的回合竞争；未加载态留待 resume 后再同步
+        if status_type != "idle":
+            return False
+
+        try:
+            self._client.request(
+                "thread/inject_items",
+                {
+                    "threadId": thread_id,
+                    "items": [
+                        {
+                            "type": "message",
+                            "role": "developer",
+                            "content": [
+                                {
+                                    "type": "input_text",
+                                    "text": build_router_hot_sync_developer_message(),
+                                }
+                            ],
+                        }
+                    ],
+                },
+                timeout=15.0,
+            )
+        except RpcError as exc:
+            LOGGER.warning("通过 thread/inject_items 热同步 Router 指令失败: %s (%s)", thread_id, exc)
+            return False
+
+        self._store.set_meta(
+            "router_instructions_sync", self._instructions_sync_token(thread_id)
+        )
+        return True
+
     def inspect_bound_router(self) -> dict[str, Any]:
         """只读核验当前持久化的 router_thread_id 是否存活、未归档以及是否空闲。"""
         bound_tid = self._store.get_meta("router_thread_id")
@@ -326,6 +425,7 @@ class RouterSessionManager:
             self._config,
             disabled_plugin_ids=disabled_plugins,
         )
+        self.sync_router_instructions_if_needed(thread_id)
         return True
 
     def ensure_pinned_section(self, thread_id: str) -> dict[str, Any]:
@@ -396,6 +496,9 @@ class RouterSessionManager:
 
         current = self.inspect_bound_router()
         if current["exists"] and not force_recreate:
+            self.sync_router_instructions_if_needed(
+                current["thread_id"], current_status=current["status"]
+            )
             pin_res = (
                 self.ensure_pinned_section(current["thread_id"])
                 if pin_section
@@ -450,6 +553,9 @@ class RouterSessionManager:
         )
 
         self._store.set_meta("router_thread_id", new_tid)
+        self._store.set_meta(
+            "router_instructions_sync", self._instructions_sync_token(new_tid)
+        )
         pin_res = (
             self.ensure_pinned_section(new_tid)
             if pin_section

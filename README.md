@@ -18,8 +18,8 @@
   - `extractor.py`：Layer 1 零侵入只读采集器（零 `thread/resume` 穿透 `active` 会话）、`subAgent` 与 `attachedToThreadId` 边界区分、`Response annotations` 清洗、幽灵 `systemError` 过滤与 `contextCompaction` 回合识别、全会话时间轴骨架采样、4 类异常判定与 `codex://threads/...` 深链/安全 Markdown 链接构造（防 `hostId` 二次编码及标题方括号转义）。
   - `summarizer.py`：Layer 2 全会话双尺度自包含摘要器（冷启动时间轴骨架 + 增量滚动更新 + 初心 Case 锚点保留 + `ephemeral: true` 轻量模型调用）。
   - `recovery.py`：v1.4 四级可恢复报错自动修复与两阶段自动继续状态机（`tier1_direct` 退避续跑 / `tier2_sensitive` 阶梯续跑→压缩 / `tier3_compact` 异步 `thread/compact/start`→二阶段续跑 / `tier4_non_recoverable` 立刻升级 P0；同类上限 2 次 + 链式上限 4 次、冷启动基线保护、执行前实时 `thread/read` 核查与合成 P0 兜底）。
-  - `router_session.py`：单一 Router Session 生命周期与 Harness 瘦身管理（`sandbox="read-only"` + `approvalPolicy="on-request"`、持久化 `baseInstructions` 与 `~/.codex/router/AGENTS.md`、关闭 7 项无关内置特性、`features.default_mode_request_user_input=True`、`effort="low"`、`disabledPluginIds`、侧边栏分组置顶与误删自愈）。
-  - `pusher.py`：空闲 `turn/start` 主动推送引擎（非 P0 稳定观察窗 + 推送前二次状态复核自动过期已自愈抖动、方案 2A 零工具直出携带完整可点击 `[标题](codex://threads/...)` 链接的卡片且智能截断不腰斩 URL、`turnTrigger="router_proactive_push"` 驱动未读红点、忙态自动推迟合并、`notLoaded` 自动以瘦身配置 `resume`、P0 硬异常触发误删自愈）。
+  - `router_session.py`：单一 Router Session 生命周期与 Harness 瘦身管理（`sandbox="read-only"` + `approvalPolicy="on-request"`、持久化 `baseInstructions` 与 `~/.codex/router/AGENTS.md`、基于指令指纹的 `thread/inject_items` 空闲热同步机制以解决已加载长会话不重读指令的问题、关闭 7 项无关内置特性、`features.default_mode_request_user_input=True`、`effort="low"`、`disabledPluginIds`、侧边栏分组置顶与误删自愈）。
+  - `pusher.py`：空闲 `turn/start` 主动推送引擎（非 P0 稳定观察窗 + 推送前二次状态复核自动过期已自愈抖动、推送前通过 UI 不可见的 `thread/inject_items(role="developer")` 注入精确深链与格式约束以打破轻量模型历史无链接惯性并保持灰色用户气泡极简纯文本、服务端不支持 `inject_items` 时自动降级至触发语直传且截断不腰斩 URL、`turnTrigger="router_proactive_push"` 驱动未读红点、忙态自动推迟合并、`notLoaded` 自动以瘦身配置 `resume`、P0 硬异常触发误删自愈）。
   - `daemon.py`：本地常驻状态维护守护进程（全局广播驱动 + 低频只读对账 + `_known_ephemeral_ids` 临时线程缓存消除 120s 扫描卡顿 + 实时复读防幽灵 `systemError` + 四级自动修复调度 + 仅监控顶层主会话告警、子代理仅状态折叠 + Router 线程常驻保活订阅 + 4 节点增量摘要调度 + Router 回落空闲时立即唤醒主动推送）。
   - `mcp_server.py`：stdio MCP `2025-11-25` 服务端，暴露 5 个稳定工具（`sessions_list` 预聚合 `projects_summary` 含各项目最近活跃 `cwd` / `session_detail` 附 `auto_recovery` 轨迹 / `session_dispatch` / `session_create` 回执附 `project` 与 `cwd` / `alerts_control`），全部 5 个工具统一透出规范 `thread_url` / `target_thread_url` / `source_thread_url` / `result_thread_url` 深链；`session_dispatch` 对空闲（`direct_turn_start`）与忙态统一先确认再派发，支持单字段 `oneOf+default` Elicitation 与同回合 `request_user_input` 3 按钮可点击卡片、双向 TOCTOU 实时校验及兼容旧版 Git 的隔离 worktree 分叉。
   - `cli.py`：统一 CLI 入口（`init-router` / `daemon`（含 `--no-auto-recovery`） / `push-once` / `print-config` / `sync-once`（严格只读不触发自动修复） / `status` / `mcp` / `hook-event`），公共参数支持 `--thread-host-id` / `CODEX_ROUTER_THREAD_HOST_ID`。
@@ -28,7 +28,7 @@
   - `plugin/.mcp.json`：插件内置 `codex_router` stdio MCP 服务声明。
   - `plugin/skills/codex-router/SKILL.md`：Router Session 专属行为规范（两档展示、空闲/忙态全量 `request_user_input` 一键确认卡片、新建会话明确确认目标项目与 `cwd`、规范自动标题、方案 2A 零工具主动推送渲染）。
   - `plugin/hooks/hooks.json`：Async Hooks 配置，同时订阅严格互斥的 `Stop` 与 `Interrupt`（及 `SessionStart` / `PermissionRequest`）。
-  - `tests/`：基于标准库 `unittest` 的 52 项自动化单元测试，覆盖存储（含 `session_recovery`）、只读采集与幽灵异常过滤、可点击 `codex://threads/...` 深链与防腰斩截断、四级自动修复状态机、摘要器、Router 单实例与 Harness 瘦身、主动推送引擎、Daemon 与 MCP Server 全量确认/项目目录透出/TOCTOU 校验全链路。
+  - `tests/`：基于标准库 `unittest` 的 53 项自动化单元测试，覆盖存储（含 `session_recovery`）、只读采集与幽灵异常过滤、可点击 `codex://threads/...` 深链与防腰斩截断、指令指纹热同步与隐形 `developer` 推送注入、四级自动修复状态机、摘要器、Router 单实例与 Harness 瘦身、主动推送引擎、Daemon 与 MCP Server 全量确认/项目目录透出/TOCTOU 校验全链路。
 - `spikes/`：针对 `codex-cli 0.174.0` 真机 `app-server` 与 CLI TUI 的最小验证脚本集（零第三方 Python 依赖，不修改 `~/.codex/config.toml` 或 `~/.codex/hooks.json`）：
   - `spikes/app_server_client.py`：标准库实现的 Unix Socket WebSocket JSON-RPC 2.0 客户端。
   - `spikes/spike1_busy_fork.py`：忙态 `thread/fork(beforeTurnId)` 与 Git worktree `cwd` 覆写并发验证。
@@ -58,7 +58,7 @@
 - **根治线上隔夜三大痛点**：实时复读过滤过期快照产生的幽灵 `systemError` P0（`turnStatus=inProgress` 且无错误）；将 `hard_error` 去重绑定至 `latest_turn_id` 并永久只推 1 次（消除整夜 15 分钟刷屏）；缓存 `_known_ephemeral_ids` 并为异常态重摘要加增量门禁，彻底消除 500+ 临时摘要线程导致的 `120–153s` 对账阻塞（降至 `<1s`）。
 - **四级可恢复报错自动修复（同类最多 2 次）**：`AutoRecoveryManager` + `session_recovery` 持久化表自动区分 Tier 1（瞬时流断/5xx/429 → 退避 8s 直接续跑）、Tier 2（Ark/Magpie 敏感词误拦截 → 第 1 次直接续跑、第 2 次异步压缩后再续跑）、Tier 3（上下文超限/加密校验失败/远程压缩报错 → 异步 `thread/compact/start` 后二阶段续跑）与 Tier 4（配额/鉴权/模型/沙箱/未知错误 → 绝不重试立刻推 P0）；具备冷启动基线保护、执行前实时 `thread/read` 核查（防抢人工控制权）、链式上限 4 次、压缩超时合成 P0 与 `--no-auto-recovery` 开关。
 - **新建会话明确展示目标项目与工作目录**：`sessions_list` 的 `projects_summary[project]` 透出最近活跃 `cwd`，Router 在确认新建会话的 `request_user_input` 问题与推荐按钮中明确写清项目名与目录（如 `在 volc-tsa 新建会话 (Recommended)`），`session_create` 回执同步包含 `project` 与 `cwd`。
-- **回复与主动推送内置可点击会话直达深链**：全部 5 个 MCP 工具统一透出 `thread_url`（及派发场景的 `target_thread_url` / `source_thread_url` / `result_thread_url`），方案 2A 主动推送在触发语中直传完整 `[会话标题](codex://threads/...)` Markdown 链接且截断时绝不腰斩 URL；本机默认生成 `codex://threads/<thread_id>`，Remote SSH 场景只需给 `daemon` 或 `init-router` 传入 `--thread-host-id remote-ssh-discovered:<host>`（或设置 `CODEX_ROUTER_THREAD_HOST_ID`），即自动持久化至 SQLite `router_meta["thread_link_host_id"]` 供独立拉起的 MCP 子进程共享，无需手改 `~/.codex/config.toml`。
+- **回复与主动推送内置可点击会话直达深链（含长会话热更新）**：全部 5 个 MCP 工具统一透出 `thread_url`（及派发场景的 `target_thread_url` / `source_thread_url` / `result_thread_url`）；针对已加载长生命周期 Router 会话不随 `thread/resume` 重载新指令以及历史无链接 few-shot 惯性，Router 升级后会在空闲态通过 UI 不可见的 `thread/inject_items(role="developer")` 按指令指纹一次性热同步最新规范，且每次主动推送前经同一通道注入精确深链与格式约束（保持用户气泡极简纯文本，同时在不支持 `inject_items` 时自动降级回触发语直传且绝不腰斩 URL）；本机默认生成 `codex://threads/<thread_id>`，Remote SSH 场景只需给 `daemon` 或 `init-router` 传入 `--thread-host-id remote-ssh-discovered:<host>`（或设置 `CODEX_ROUTER_THREAD_HOST_ID`），即自动持久化至 SQLite `router_meta["thread_link_host_id"]` 供独立拉起的 MCP 子进程共享，无需手改 `~/.codex/config.toml`。
 
 ## 快速上手（MVP 1 + MVP 2，零第三方依赖）
 

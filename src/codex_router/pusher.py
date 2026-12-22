@@ -32,12 +32,33 @@ LOGGER = logging.getLogger(__name__)
 
 def format_push_user_line(
     events: list[dict[str, Any]],
-    max_line_chars: int = 1400,
+    max_line_chars: Optional[int] = None,
     *,
     host_id: Optional[str] = None,
+    include_links: bool = True,
 ) -> str:
-    """把一批待推事件压缩为携带完整可点击会话深链的单行触发语，且截断时绝不腰斩 URL。"""
-    # 方案 2A 禁止推送回合调用工具，因此必须在推送输入里直接提供完整 Markdown 深链供助手原样复用
+    """把一批待推事件压缩为适合桌面端单行灰色气泡的触发语；仅降级模式内嵌 URL 且截断绝不腰斩链接。"""
+    limit = max_line_chars if max_line_chars is not None else (1400 if include_links else 420)
+    if not include_links:
+        clauses: list[str] = []
+        for event_item in events:
+            severity = str(event_item.get("severity") or "P2")
+            short_id = str(event_item["thread_id"])[:8]
+            title = truncate_text(
+                str(event_item.get("display_title") or short_id), 24
+            )
+            payload = event_item.get("payload") or {}
+            detail = truncate_text(
+                str(payload.get("detail") or event_item.get("event_type") or "状态更新"),
+                100,
+            )
+            clauses.append(f"{severity} {title}({short_id}) {detail}")
+        full_plain = f"🔔 [Router 推送 · {len(events)} 条] " + "；".join(clauses)
+        if len(full_plain) <= limit:
+            return full_plain
+        return full_plain[: limit - 1] + "…"
+
+    # 降级路径（服务端不支持 thread/inject_items 时）：在触发语内直接携带完整 Markdown 深链
     entries: list[tuple[str, str]] = []
     for event_item in events:
         severity = str(event_item.get("severity") or "P2")
@@ -59,13 +80,13 @@ def format_push_user_line(
     clauses = [f"{prefix} {detail}" for prefix, detail in entries]
     joined = "；".join(clauses)
     full_text = header + joined
-    if len(full_text) <= max_line_chars:
+    if len(full_text) <= limit:
         return full_text
 
     # 优先压缩每条 detail 长度以保住全部事件的完整 codex://threads/... 链接不被腰斩
     sep_len = max(0, len(entries) - 1)
     prefixes_len = sum(len(prefix) for prefix, _ in entries) + len(entries)
-    detail_budget = max_line_chars - len(header) - sep_len - prefixes_len
+    detail_budget = limit - len(header) - sep_len - prefixes_len
     if entries and detail_budget >= len(entries) * 6:
         per_detail = detail_budget // len(entries)
         shrunk = [
@@ -73,7 +94,7 @@ def format_push_user_line(
             for prefix, detail in entries
         ]
         candidate = header + "；".join(shrunk)
-        if len(candidate) <= max_line_chars:
+        if len(candidate) <= limit:
             return candidate
 
     # 预算极紧时保留尽量多的完整链接条目并附省略号，避免输出半截失效深链
@@ -82,17 +103,50 @@ def format_push_user_line(
     for prefix, detail in entries:
         extra_sep = 1 if kept else 0
         min_clause = f"{prefix} {truncate_text(detail, 12)}"
-        if used_len + extra_sep + len(min_clause) + 1 <= max_line_chars:
+        if used_len + extra_sep + len(min_clause) + 1 <= limit:
             kept.append(min_clause)
             used_len += extra_sep + len(min_clause)
-        elif used_len + extra_sep + len(prefix) + 1 <= max_line_chars:
+        elif used_len + extra_sep + len(prefix) + 1 <= limit:
             kept.append(prefix)
             used_len += extra_sep + len(prefix)
         else:
             break
     if kept:
         return header + "；".join(kept) + "…"
-    return full_text[: max_line_chars - 1] + "…"
+    return full_text[: limit - 1] + "…"
+
+
+def format_push_developer_context(
+    events: list[dict[str, Any]],
+    *,
+    host_id: Optional[str] = None,
+) -> str:
+    """构造 UI 不可见的 developer 推送上下文，为下一条推送回合提供精确可点击深链并打破历史无链接惯性。"""
+    lines = [
+        "【本回合主动推送数据与强制输出格式（禁止调用工具、禁止寒暄、严禁退回纯文本标题）】",
+        "即将收到一条 `🔔 [Router 推送` 触发消息。请严格按以下格式逐条输出极简通知卡片，"
+        "并**原样复制**每条对应的 Markdown 可点击链接（绝不剥离 `codex://threads/...` URL）：",
+        "- **[P0/P1/P2]** [会话标题](完整URL) (`8位短ID`)",
+        "  - **现象**：一句话描述当前状态或异常",
+        "  - **建议动作**：1 句明确可执行建议",
+        "",
+        "待渲染事件清单：",
+    ]
+    for event_item in events:
+        severity = str(event_item.get("severity") or "P2")
+        thread_id = str(event_item["thread_id"])
+        short_id = thread_id[:8]
+        title = truncate_text(
+            str(event_item.get("display_title") or short_id), 32
+        )
+        link_md = format_thread_markdown_link(title, thread_id, host_id=host_id)
+        payload = event_item.get("payload") or {}
+        detail = truncate_text(
+            str(payload.get("detail") or event_item.get("event_type") or "状态更新"),
+            180,
+        )
+        lines.append(f"- **[{severity}]** {link_md} (`{short_id}`) | 现象：{detail}")
+    return "\n".join(lines)
 
 
 def is_event_still_valid(
@@ -264,7 +318,37 @@ class ProactivePusher:
                 }
 
         effective_host_id = resolve_thread_link_host_id(self._config, self._store)
-        push_line = format_push_user_line(pending, host_id=effective_host_id)
+        # 优先经 UI 不可见的 thread/inject_items 下发精确深链与格式约束，既保持灰色气泡整洁又压制轻量模型历史惯性
+        link_injection_mode = "developer_inject"
+        try:
+            self._client.request(
+                "thread/inject_items",
+                {
+                    "threadId": router_tid,
+                    "items": [
+                        {
+                            "type": "message",
+                            "role": "developer",
+                            "content": [
+                                {
+                                    "type": "input_text",
+                                    "text": format_push_developer_context(
+                                        pending, host_id=effective_host_id
+                                    ),
+                                }
+                            ],
+                        }
+                    ],
+                },
+                timeout=15.0,
+            )
+            push_line = format_push_user_line(pending, include_links=False)
+        except RpcError as exc:
+            LOGGER.warning("推送前注入 developer 深链上下文失败，降级写入触发语: %s", exc)
+            link_injection_mode = "user_line_fallback"
+            push_line = format_push_user_line(
+                pending, host_id=effective_host_id, include_links=True
+            )
         turn_params: dict[str, Any] = {
             "threadId": router_tid,
             "turnTrigger": "router_proactive_push",
@@ -302,6 +386,7 @@ class ProactivePusher:
             "expired_count": len(expired_ids),
             "event_ids": event_ids,
             "push_line": push_line,
+            "link_injection_mode": link_injection_mode,
         }
         if healed_info is not None:
             result["healed_router"] = healed_info
