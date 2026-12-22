@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Codex Session Router — 产品与架构设计文档（v1.3 · 全量一键确认卡片与 Router Harness 瘦身校准版）</title>
+  <title>Codex Session Router — 产品与架构设计文档（v1.4 · 四级可恢复报错自动修复、稳定性根治与项目目录确认版）</title>
   <style>
     :root {
       --bg: #f6f7fb;
@@ -888,7 +888,7 @@
       </nav>
 
       <div class="sidebar-meta">
-        <div><strong>文档版本：</strong>v1.3（一键确认卡片 + Harness 瘦身与降噪校准）</div>
+        <div><strong>文档版本：</strong>v1.4（四级自动修复 + 稳定性根治 + 项目目录确认）</div>
         <div><strong>协议基线：</strong><code>codex-cli 0.174.0</code></div>
         <div><strong>主用客户端：</strong>Codex Desktop（兼容 CLI / VSCode）</div>
         <div><strong>交付形态：</strong>本地常驻 Daemon + Codex 插件壳</div>
@@ -915,7 +915,7 @@
           <div class="pillar">
             <div class="pillar-label">Pillar 02 · 统一双向交互</div>
             <div class="pillar-title">单一 Router 派发 + 主动推送</div>
-            <p class="pillar-desc">一句话向已有/新建会话派发任务；无论目标空闲或正忙均自动研判策略并弹原生 2~3 按钮可点击确认卡片；P0/P1 异常与里程碑经降噪后主动触达。</p>
+            <p class="pillar-desc">一句话向已有/新建会话派发任务（含明确项目名与 <code>cwd</code> 的一键确认卡片）；常见上游/上下文报错自动分级续跑最多 2 次，失败或不可恢复异常再精准触达。</p>
           </div>
           <div class="pillar">
             <div class="pillar-label">Pillar 03 · 零新客户端形态</div>
@@ -965,7 +965,7 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D7 · 写操作确认与 V1 审批边界</span><span class="badge ok">已确认</span></div>
-            <div class="d-val"><strong>空闲与忙态派发全量确认（v1.3 升级）</strong>：向任何已有会话执行 <code>session_dispatch</code> 前（无论 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>），以及目标存在歧义或高风险 <code>session_create</code>（如 <code>danger-full-access</code>），均先弹一键确认卡片并做双向 TOCTOU 实时状态校验。V1 对原会话等待审批/输入仅做告警与指引，不做远程代审批（留 V2）。</div>
+            <div class="d-val"><strong>全量派发与项目目录确认（v1.3–v1.4 升级）</strong>：向任何已有会话执行 <code>session_dispatch</code> 前（无论 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>），均先弹一键确认卡片并做双向 TOCTOU 实时校验；无关联会话拟新建时，<code>request_user_input</code> 卡片与按钮必须写明目标项目名与 <code>cwd</code>，创建回执同样包含 <code>project</code> 与 <code>cwd</code>。V1 对原会话等待审批/输入仅做告警与指引，不做远程代审批（留 V2）。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D8 · 双层自动总结与成本</span><span class="badge ok">已确认</span></div>
@@ -973,7 +973,7 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D9 · 四类异常判定矩阵</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">覆盖顶层主会话的 P0 不可恢复硬异常、P1 重试死循环（连续失败 <code>&ge;6</code> 次且无进展）、P1 人工阻塞超时、P1 静默卡死四类，叠加非 P0 <code>30s</code> 稳定观察窗与推送前二次复核；<code>sub-agent</code> 异常由父会话自消化、不再直推用户；外部代理/网关日志监控作为可选扩展插件。</div>
+            <div class="d-val">覆盖顶层主会话 P0 硬异常、P1 重试死循环（连续失败 <code>&ge;6</code> 次）、P1 人工阻塞超时、P1 静默卡死四类，叠加<strong>四级可恢复报错自动修复（同类最多 2 次，失败升级 P0，v1.4）</strong>、单失败回合永久去重与幽灵 <code>systemError</code> 过滤；<code>sub-agent</code> 异常不直推用户；外部网关日志作为可选插件。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D10 · 单一 Router 生命周期</span><span class="badge ok">已确认</span></div>
@@ -1024,7 +1024,7 @@
               <li><strong>不做远程代审批/代回答（留 V2）</strong>：多客户端同时响应 <code>app-server</code> 的审批请求存在竞态与越权风险，V1 仅推送阻塞告警、摘要上下文并引导回原会话处理。</li>
               <li><strong>不另建独立 Web 控制台 UI</strong>：交互全部留在普通 Codex session 内，避免用户多维护一个浏览器窗口。</li>
               <li><strong>不重写 Codex 模型网关（留作路线 B）</strong>：V1 不拦截 Responses API，优先享受 Codex 原生流式渲染、工具展示与版本升级红利。</li>
-              <li><strong>不自建上下文自动压缩</strong>：完全信任 Codex 原生压缩机制，不由外部服务额外调用 <code>thread/compact/start</code>。</li>
+              <li><strong>不对 Router 会话自建主动压缩</strong>：Router 会话自身完全信任 Codex 原生压缩机制，不由外部服务主动压缩对话历史（<code>thread/compact/start</code> 仅用于 v1.4 被管业务会话发生 Tier 2/3 上下文/敏感词报错后的定点故障恢复）。</li>
               <li><strong>不强绑定特定代理/网关日志</strong>：对 LiteLLM / 本地网关日志的监控作为可选扩展插件存在，不侵入核心依赖。</li>
             </ul>
           </div>
@@ -1240,14 +1240,14 @@
 
             <rect x="368" y="470" width="314" height="70" rx="8" fill="#1e293b" stroke="#f59e0b" />
             <text x="525" y="491" text-anchor="middle" font-size="12" font-weight="700" fill="#fde68a">Anomaly &amp; Push Engine（异常与推送引擎）</text>
-            <text x="525" y="509" text-anchor="middle" font-size="10.5" fill="#cbd5e1">P0/P1 四类异常检测 · 冷却去重 · 忙时缓冲聚合</text>
+            <text x="525" y="509" text-anchor="middle" font-size="10.5" fill="#cbd5e1">四级自动修复(≤2次) · P0/P1 异常检测 · 冷却去重</text>
             <text x="525" y="526" text-anchor="middle" font-size="10.5" fill="#fcd34d">Router 空闲时 turn/start 推送 + 可选副通道</text>
 
             <rect x="724" y="330" width="236" height="106" rx="12" fill="#ffffff" stroke="#64748b" stroke-width="1.4" filter="url(#shadow)" />
             <text x="842" y="354" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">⑤ 本地持久存储（SQLite）</text>
             <text x="842" y="374" text-anchor="middle" font-size="11" fill="#475569">~/.codex/router/state.sqlite</text>
             <text x="842" y="394" text-anchor="middle" font-size="10.5" fill="#64748b">router_meta · managed_sessions</text>
-            <text x="842" y="410" text-anchor="middle" font-size="10.5" fill="#64748b">session_events · dispatch_audit</text>
+            <text x="842" y="410" text-anchor="middle" font-size="10.5" fill="#64748b">events · dispatch · recovery（5 表）</text>
             <text x="842" y="426" text-anchor="middle" font-size="10.5" fill="#0f766e">与聊天历史解耦，重建零丢失</text>
 
             <rect x="724" y="452" width="236" height="102" rx="12" fill="#fffbeb" stroke="#d97706" stroke-dasharray="5 3" />
@@ -1610,9 +1610,9 @@
               <tr>
                 <td><span class="badge p0">P0</span></td>
                 <td><strong>不可恢复硬异常</strong></td>
-                <td><code>ErrorNotification.willRetry == false</code>、<code>TurnStatus == failed</code> 或 <code>ThreadStatus == systemError</code>。重点识别 <code>CodexErrorInfo</code>：<code>contextWindowExceeded</code>、<code>usageLimitExceeded</code>、<code>unauthorized</code>、<code>sandboxError</code>、<code>responseTooManyFailedAttempts</code>、<code>modelNotFound</code>。</td>
-                <td>立即触发；同类错误冷却 10 分钟</td>
-                <td>附带错误码、人话原因解释、受影响任务摘要及针对性修复建议（如重新登录、fork 精简上下文、切换工作区权限）。</td>
+                <td><code>ErrorNotification.willRetry == false</code>、<code>TurnStatus == failed</code> 或真实 <code>ThreadStatus == systemError</code>（排除 <code>turnStatus=inProgress</code> 且无错误的过期快照）。<strong>v1.4 起先经四级自动修复判定</strong>：属于 Tier 1–3 可恢复错误时自动尝试续跑/压缩（最多 2 次）且暂不打扰用户；属于 Tier 4 不可恢复错误（配额/鉴权/模型/沙箱/未知错误）或自动修复耗尽 2 次后仍失败时立即升级 P0。</td>
+                <td>按 <code>latest_turn_id</code> 永久去重（同一失败回合只推 1 次）；无 turnId 时冷却 15 分钟</td>
+                <td>附带剥离嵌套 JSON 后的人话错误摘要、自动尝试轨迹（如「已自动尝试 2 次：直接继续 → 压缩上下文后继续」）、受影响任务与下一步修复建议。</td>
               </tr>
               <tr>
                 <td><span class="badge p1">P1</span></td>
@@ -1646,12 +1646,22 @@
           </table>
         </div>
 
+        <div class="callout amber" style="margin-top: 14px;">
+          <strong>7.2.1 稳定性根治（v1.4 修复线上隔夜刷屏与 120s 对账卡顿）：</strong>
+          线上长跑排查定位并彻底修复了三项根因 Bug：
+          <ul style="margin: 8px 0 0 18px;">
+            <li><strong>消除幽灵 <code>systemError</code> P0</strong>：当某已加载会话在快照窗口中残留 <code>status=systemError</code>，但最新回合实际已无错进入 <code>inProgress</code> 时，Daemon 在穿透前先实时复读一次 <code>thread/read</code>；若最新回合仍为 <code>inProgress</code> 且 <code>latest_turn_error</code> 为空，则直接跳过硬异常判定并将事实态纠正为 <code>active</code>，不再误报 <code>status=systemError, turnStatus=inProgress</code>。</li>
+            <li><strong>单失败回合永久去重</strong>：将 <code>hard_error</code> 的 <code>dedup_key</code> 归一化绑定至 <code>&lt;error_tag&gt;:&lt;latest_turn_id&gt;</code>，并设置 <code>cooldown_seconds=None</code>（同一失败回合在事件表内终生仅推送 1 次），彻底杜绝未处理失败会话在冷却期满后整夜反复推送。</li>
+            <li><strong>阻断 500+ 临时线程泄漏与 120s 对账阻塞</strong>：轻量摘要器使用 <code>ephemeral: true</code> 临时线程，长期运行后 <code>thread/loaded/list</code> 中可能积压 500+ 个已结束的临时线程。v1.4 在 Daemon 内存维护 <code>_known_ephemeral_ids</code>（随 <code>loaded_set</code> 自动回收），对已识别临时线程直接跳过 <code>thread/read</code>；同时给异常态重跑摘要增加 <code>(has_new_items or thread_events_created &gt; 0)</code> 门禁，避免对老失败会话空转生成新临时线程，对账耗时从 <code>120–153s</code> 降至 <code>&lt;1s</code>。</li>
+          </ul>
+        </div>
+
         <h3>7.3 主动推送进 Router Session 的调度与防打扰设计</h3>
         <div class="grid-2">
           <div class="card white">
             <div class="card-title">事件分级推送策略</div>
             <ul>
-              <li><span class="badge p0">P0 紧急</span> 不可恢复硬异常 → <strong>立即调度推送</strong>，同时支持触发可选桌面通知 / IM 副通道。</li>
+              <li><span class="badge p0">P0 紧急</span> Tier 4 不可恢复硬异常，或 Tier 1–3 自动修复耗尽 2 次后仍失败（及压缩超时/续跑失败合成 P0）→ <strong>立即调度推送</strong>（按 <code>latest_turn_id</code> 永久去重），同时支持触发可选桌面通知 / IM 副通道。</li>
               <li><span class="badge p1">P1 需介入</span> 人工阻塞超时、死循环、静默卡死 → <strong>短窗口聚合（15s）后推送</strong>，避免多个并发异常刷屏。</li>
               <li><span class="badge p2">P2 进展里程碑</span> 长耗时任务（如运行 ≥2 分钟的 turn）完成、或用户经 Router 亲自派发的任务完成 → <strong>聚合推送进度卡片</strong>（短平快小回合仅静默更新摘要，不推送打扰）。</li>
               <li><span class="badge p3">P3 过程态</span> 普通工具调用、文件改动、中间推理 → <strong>仅更新 SQLite 事实态，永不主动推送</strong>。</li>
@@ -1666,6 +1676,59 @@
               <li><strong>稳态观察窗 + 推送前二次状态复核（Self-Heal Cancel）</strong>：非 P0 事件入队后须等待 <code>push_settle_seconds = 30s</code> 稳定观察窗；真正调用 <code>turn/start</code> 前再次按 SQLite 最新状态复核——已自愈的 <code>retry_loop</code>、已人工解除的审批阻塞、或已重启新回合的过时里程碑自动标为 <code>expired</code> 并跳过推送。</li>
             </ul>
           </div>
+        </div>
+
+        <h3>7.4 可恢复报错的四级自动修复与 2 次上限状态机（v1.4 新增）</h3>
+        <p>
+          当被管业务会话遇到上游瞬时断流、敏感词误拦截或上下文超限等常见“可自动恢复”报错时，反复向用户发 P0 推送要求手动输入“继续”既打扰注意力又拉低吞吐。v1.4 引入独立的 <strong><code>AutoRecoveryManager</code>（持久化于 SQLite <code>session_recovery</code> 表）</strong>，遵循<strong>「明确分级 → 同类最多试 2 次 → 严防重复破坏 → 失败附带轨迹升级 P0」</strong>原则：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 150px;">错误层级（Tier）</th>
+                <th style="width: 245px;">匹配信号与典型报错</th>
+                <th style="width: 265px;">自动修复动作与上限</th>
+                <th>失败升级与防重边界</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="badge ok">Tier 1</span><br/><code>tier1_direct</code></td>
+                <td>瞬时流中断 / SSE 空闲超时 / 上游 5xx / 429 限流（如 <code>responseStreamDisconnected</code>、<code>serverOverloaded</code>、<code>rateLimitExceeded</code>、<code>httpConnectionFailed(408/429/5xx)</code>）。</td>
+                <td>进入 <code>backoff</code>（默认退避 <strong>8 秒</strong>）后执行 <code>direct_continue</code>：发送防重复续跑 <code>turn/start</code>（提示先核对现场状态，严禁重复执行已完成的 <code>git push</code>/发布等不可逆操作）。<strong>同类最多 2 次</strong>。</td>
+                <td>第 3 次同类失败立即停止自动重试，升级推送 P0 并附「已自动尝试 2 次（直接继续 ×2）仍失败」。</td>
+              </tr>
+              <tr>
+                <td><span class="badge p2">Tier 2</span><br/><code>tier2_sensitive</code></td>
+                <td>上游网关安全审核敏感词误拦截（如 Ark/Magpie 返回 <code>InputTextSensitiveContentDetected</code> / <code>input text may contain sensitive information</code>）。</td>
+                <td><strong>阶梯策略（上限 2 次）</strong>：第 1 次先执行 <code>direct_continue</code> 保留完整上下文；若再次撞敏感词，第 2 次切换两阶段 <code>compact_then_continue</code>（先压缩清洗触发词片段，再续跑）。</td>
+                <td>压缩后若仍拦截（第 3 次失败）立即停手并推 P0，轨迹清晰显示「直接继续 → 压缩上下文后继续」。</td>
+              </tr>
+              <tr>
+                <td><span class="badge p1">Tier 3</span><br/><code>tier3_compact</code></td>
+                <td><code>contextWindowExceeded</code>、<code>encrypted content ... could not be verified</code> 或 <code>Error running remote compact task</code>。</td>
+                <td>两阶段 <code>compact_then_continue</code>（<strong>上限 2 次</strong>）：① 调用异步 <code>thread/compact/start</code> 进入 <code>compacting</code> 阶段（超时 <code>180s</code>）；② 观测到 <code>contextCompaction</code> 压缩回合完成后（抑制误发 P2 完成里程碑且不重置尝试计数），再发第二阶段 <code>turn/start</code> 续跑。</td>
+                <td>若压缩超时（<code>compact_timeout</code>）或第二阶段 <code>turn/start</code> RPC 失败（<code>compact_continue_rpc_failed</code>），原回合已无 <code>hard_error</code>，Daemon 自动补发<strong>合成 P0 告警</strong>确保不静默吞错。</td>
+              </tr>
+              <tr>
+                <td><span class="badge p0">Tier 4</span><br/><code>tier4_non_recoverable</code></td>
+                <td>配额耗尽（<code>usageLimitExceeded</code> / <code>spendLimit</code>）、鉴权失败（<code>unauthorized</code> / <code>invalid_api_key</code>）、模型不存在、沙箱/策略拒绝（<code>sandboxError</code> / 403）及一切未识别报错。</td>
+                <td><strong>绝不自动重试</strong>（保守兜底，宁可及时通知也不盲目空转）。</td>
+                <td>立刻放行原生 P0 推送，供人工决策或修改配置。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout teal" style="margin-top: 12px;">
+          <strong>五道安全护栏（杜绝“死循环重试 / 误触历史会话 / 与人工抢控制权”）：</strong>
+          <ul style="margin: 8px 0 0 18px;">
+            <li><strong>持久化计数 + 链式总上限</strong>：按 <code>(thread_id, error_class)</code> 在 SQLite <code>session_recovery</code> 持久化 <code>attempts</code>（默认 <code>auto_recovery_max_attempts = 2</code>），Daemon 重启不丢失；同时维护单次连续故障链总上限 <code>chain_attempts &le; 2 * max_attempts</code>（默认 4 次），防止两类不同错误交替 ping-pong 无限重试。</li>
+            <li><strong>冷启动基线保护</strong>：Daemon 进程首次对账（<code>_baseline_initialized = False</code>）仅记录当前已失败回合到基线（或已有历史 <code>hard_error</code> 事件记录的旧回合直接跳过），<strong>绝不在启动瞬间对用户早已搁置的历史失败会话误发自动继续</strong>；同时 <code>sync-once</code> 严格保持只读（<code>run_recovery=False</code>），<code>daemon</code> 支持 <code>--no-auto-recovery</code> 一键关闭。</li>
+            <li><strong>执行前实时二次核查（Live Precheck）</strong>：每次退避结束或压缩完成后准备发 <code>turn/start</code> / <code>thread/compact/start</code> 前，强制实时调用 <code>thread/read</code> + <code>thread/turns/list</code>；一旦发现目标已被用户手动切回 <code>active</code> 或最新回合已变化，立刻中止动作并清零状态，绝不覆盖用户操作。</li>
+            <li><strong>回合落盘宽限与自动重置</strong>：发送第二阶段续跑进入 <code>awaiting_continue</code> 后保留 15 秒列表同步宽限窗口，避免因 <code>thread/turns/list</code> 短暂滞后误判失败；一旦会话正常跑通一整轮非压缩回合，或用户亲自发起了新一轮对话，<code>attempts</code> 与 <code>chain_attempts</code> 立即自动清零。</li>
+            <li><strong>严格作用范围排除</strong>：绝不触碰 <code>router session</code> 自身、<code>sub-agent</code>、<code>exec</code> 一次性会话以及 <code>ephemeral</code> 临时线程。</li>
+          </ul>
         </div>
       </section>
 
@@ -1940,9 +2003,10 @@
         <h3>8.3 写操作确认安全边界与双向 TOCTOU 保护（v1.3 升级）</h3>
         <ul>
           <li><strong>向已有会话派发任务（空闲与忙态全量一键确认）</strong>：无论目标处于 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>，<code>session_dispatch</code> 首次调用均先返回精选 2 项策略与单次 <code>confirmation_token</code>（若 Elicitation 被跳过）并由 Router 在<strong>同一回合</strong>调用 <code>request_user_input</code> 弹出 3 按钮可点击卡片（空闲默认首推 <code>直接派发至该会话 (Recommended)</code> + 备选分叉 + <code>取消派发</code>；忙态首推语义研判策略 + 最优备选 + <code>取消派发</code>）。用户点选后同回合立即执行并回传 <code>threadId</code>、<code>turnId</code> 与派发单号。</li>
-          <li><strong>歧义消解与新建会话边界</strong>：
+          <li><strong>歧义消解与新建会话项目目录确认（v1.4 强化）</strong>：
             (1) 目标存在多个候选或归属不明确时，优先通过 <code>request_user_input</code> 给出 2–3 个可点击候选会话供点选；
-            (2) 仅当用户明确要求新建普通权限会话（标准 <code>workspace-write</code> + <code>on-request</code>）时直接 <code>session_create</code>；涉及高风险权限（<code>danger-full-access</code> / <code>approvalPolicy: "never"</code>）仍须经确认卡片审批。</li>
+            (2) 确认无关联历史会话、需向用户确认是否新建时，直接复用 <code>sessions_list</code> 返回的 <code>projects_summary[project].cwd</code> 定位目录，并在 <code>request_user_input</code> 的 <code>question</code> 中<strong>明确写出目标项目名与工作目录 <code>cwd</code></strong>（例如「拟在项目 <code>volc-tsa</code>（<code>/path/to/volc-tsa</code>）新建会话…」），第 1 个推荐按钮包含项目名（如 <code>在 volc-tsa 新建会话 (Recommended)</code>），次优候选项目放第 2 个按钮，<code>取消</code> 放第 3 个按钮（其他目录交由自带 <code>Other</code> 承接）；
+            (3) <code>session_create</code> 返回凭证必须同时包含 <code>project</code> 与 <code>cwd</code>；涉及高风险权限（<code>danger-full-access</code> / <code>approvalPolicy: "never"</code>）仍须经确认卡片审批。</li>
           <li><strong>绝不要求关闭 Desktop「完全访问」</strong>：依靠 <code>features.default_mode_request_user_input=True</code> 提供的内置 <code>request_user_input</code> 卡片，即使 Desktop 底部勾选了「完全访问」（<code>approvalPolicy: "never"</code>），用户依然获得 100% 原生可点击确认体验，无需反复切换权限模式。</li>
           <li><strong>双向并发防重（TOCTOU 实时校验）</strong>：
             (1) <strong>忙 → 闲</strong>：用户确认期间目标若已从 <code>active</code> 回到 <code>idle</code>，<code>queue</code> / <code>steer</code> 自动平滑转为 <code>direct_turn_start</code>，避免因旧 <code>expectedTurnId</code> 失效报错；
@@ -1968,7 +2032,7 @@
           </div>
           <div class="card">
             <div class="card-title">③ 依赖 Codex 原生上下文压缩</div>
-            <p>遵循极简原则，<strong>Router Daemon 不主动调用 <code>thread/compact/start</code></strong>，完全交由 Codex 内置上下文压缩机制处理。同时通过精简 MCP 工具返回值（只返回结构化摘要而非原始长日志）从源头延缓上下文增长。</p>
+            <p>遵循极简原则，<strong>Router Daemon 绝不对 Router 会话自身主动调用 <code>thread/compact/start</code></strong>，Router 对话历史完全交由 Codex 内置压缩机制处理（<code>thread/compact/start</code> 仅用于 7.4 节被管业务会话发生 Tier 2/3 报错后的定点故障修复）。同时通过精简 MCP 工具返回值从源头延缓 Router 上下文增长。</p>
           </div>
         </div>
 
@@ -2002,13 +2066,13 @@
                 <td><code>sessions_list</code></td>
                 <td><span class="badge ok">只读</span></td>
                 <td><code>scope?: "active" | "recent" | "search"</code><br/><code>query?: string</code>, <code>cwd?: string</code></td>
-                <td>默认返回经压缩瘦身（<code>~4KB</code>）的被管顶层 session 总览：含预聚合的 <code>projects_summary</code> 与单条 <code>project</code> 归属、实时事实态、<code>display_title</code>、总览档摘要（<code>mission</code> + ≤50 字 <code>progress_short</code> + <code>blocker</code> + <code>next_step</code>）与 <code>subagents_summary</code> 折叠计数；<code>scope="search"</code> 透传 <code>thread/list</code> 检索历史归档会话。</td>
+                <td>默认返回经压缩瘦身（<code>~4KB</code>）的被管顶层 session 总览：含预聚合的 <code>projects_summary</code>（每项均附 <code>total</code> / <code>active</code> 及最近活跃会话工作目录 <code>cwd</code>，供新建会话直接复用，免二次调 <code>session_detail</code>）与单条 <code>project</code> 归属、实时事实态、<code>display_title</code>、总览档摘要（<code>mission</code> + ≤50 字 <code>progress_short</code> + <code>blocker</code> + <code>next_step</code>）与 <code>subagents_summary</code> 折叠计数；<code>scope="search"</code> 透传 <code>thread/list</code> 检索历史归档会话。</td>
               </tr>
               <tr>
                 <td><code>session_detail</code></td>
                 <td><span class="badge ok">只读</span></td>
                 <td><code>thread_id: string</code><br/><code>recent_turns?: number</code></td>
-                <td>返回目标 session 的完整详版摘要（<code>progress_detail</code> + <code>session_glossary</code>）、近期时间正序 turns/items 轨迹、排队任务列表（<code>thread/queue/list</code>）、Git 分支与工作区脏状态（供忙态研判）以及子代理/异常诊断详情。</td>
+                <td>返回目标 session 的完整详版摘要（<code>progress_detail</code> + <code>session_glossary</code>）、近期时间正序 turns/items 轨迹、排队任务列表（<code>thread/queue/list</code>）、Git 分支与工作区脏状态（供忙态研判）、<code>auto_recovery</code> 自动修复状态与尝试轨迹以及子代理/异常诊断详情。</td>
               </tr>
               <tr>
                 <td><code>session_dispatch</code></td>
@@ -2020,7 +2084,7 @@
                 <td><code>session_create</code></td>
                 <td><span class="badge p1">写操作</span></td>
                 <td><code>cwd: string</code>, <code>prompt: string</code><br/><code>name?: string</code>, <code>use_worktree?: boolean</code><br/><code>sandbox?: string</code>, <code>approval_policy?: string</code></td>
-                <td>在指定工作目录（或通过通用 Git 命令新建的 worktree）调用 <code>thread/start</code> + <code>turn/start</code> 开启新会话并立即可纳入监控（声明 <code>readOnlyHint: true</code>，仅高危权限申请时弹单字段 Elicitation 确认）。</td>
+                <td>在指定工作目录（或通过通用 Git 命令新建的 worktree）调用 <code>thread/start</code> + <code>turn/start</code> 开启新会话并立即可纳入监控，回执明确包含 <code>project</code>（经 <code>infer_project_name</code> 推导）与 <code>cwd</code>（声明 <code>readOnlyHint: true</code>，仅高危权限申请时弹单字段 Elicitation 确认）。</td>
               </tr>
               <tr>
                 <td><code>alerts_control</code></td>
@@ -2116,11 +2180,18 @@
                 <td><span class="badge ok">Stable</span></td>
                 <td>Elicitation 在 CLI TUI 与 <code>on-request</code> 下生效；当 Desktop 开启「完全访问」（<code>approvalPolicy="never"</code>）导致 Elicitation <code>&lt;100ms</code> 跳过时，内置 <code>request_user_input</code> 同回合无缝弹出原生可点击按钮卡片；仅当两者皆不可用时退化为简洁文本编号确认。</td>
               </tr>
+              <tr>
+                <td>业务会话故障压缩修复（v1.4）</td>
+                <td><code>thread/compact/start</code></td>
+                <td>仅对 Tier 2（第 2 次）或 Tier 3 失败的<strong>被管业务会话</strong>调用；实测异步立返 <code>{}</code>，随后产生含 <code>contextCompaction</code> item 的独立压缩回合</td>
+                <td><span class="badge ok">Stable</span></td>
+                <td>通过 <code>session_recovery.phase="compacting"</code> 持续观察至压缩回合 <code>completed</code> 后再发第二阶段 <code>turn/start</code>；压缩超时（<code>180s</code>）或续跑 RPC 失败则补发合成 P0 告警，绝不用于压缩 Router 会话自身。</td>
+              </tr>
             </tbody>
           </table>
         </div>
 
-        <h3>10.2 本地 SQLite 核心表结构（4 张表，轻量无冗余）</h3>
+        <h3>10.2 本地 SQLite 核心表结构（5 张表，<code>SCHEMA_VERSION = "1.4"</code>）</h3>
         <pre><code>-- 1. 系统元数据与单实例绑定
 CREATE TABLE router_meta (
   key                TEXT PRIMARY KEY,          -- 如 'router_thread_id', 'router_section_id', 'schema_version'
@@ -2182,11 +2253,28 @@ CREATE TABLE dispatch_audit (
   worktree_path      TEXT,
   status             TEXT NOT NULL,             -- confirmed / cancelled / succeeded / failed
   created_at         INTEGER NOT NULL
+);
+
+-- 5. 可恢复报错自动修复状态机与审计表（v1.4 新增，重启不丢计数）
+CREATE TABLE session_recovery (
+  thread_id              TEXT PRIMARY KEY,
+  error_class            TEXT NOT NULL,         -- 归一化错误类（如 rate_limit / sensitive_content / context_window_exceeded）
+  attempts               INTEGER NOT NULL DEFAULT 0, -- 当前同类连续尝试次数（上限 2）
+  chain_attempts         INTEGER NOT NULL DEFAULT 0, -- 当前故障链总尝试次数（上限 4，防不同错误交替循环）
+  phase                  TEXT NOT NULL DEFAULT 'idle', -- idle / backoff / compacting / awaiting_continue / exhausted
+  last_failed_turn_id    TEXT,                  -- 触发修复的失败回合 ID（冷启动与防重基准）
+  last_recovery_turn_id  TEXT,                  -- 已发出的自动续跑回合 ID
+  last_action            TEXT,                  -- direct_continue / compact_then_continue
+  phase_started_at       INTEGER NOT NULL,
+  next_retry_at          REAL,                  -- backoff 退避到期时间戳，用于动态缩短 Daemon 等待间隔
+  last_error_summary     TEXT,
+  history_json           TEXT NOT NULL DEFAULT '[]', -- 最近 12 条尝试/重置审计轨迹 JSON
+  updated_at             INTEGER NOT NULL
 );</code></pre>
 
         <h3>10.3 真机 Spike 实测验证结果与设计校准记录（codex-cli 0.174.0）</h3>
         <div class="callout green">
-          <strong>全部 6 项真机验证（4 项协议/TUI Spike + 真实活跃会话追踪验收 + 生产级 Router 联调与全量 <code>request_user_input</code> 一键确认卡片验证）均已完成，所有发现与校准规则均已固化进本 v1.3 文档与仓库代码（35/35 单元测试通过）。</strong>
+          <strong>全部 7 项真机验证（4 项协议/TUI Spike + 真实活跃会话追踪验收 + 生产级 Router Harness 瘦身与一键确认卡片验证 + v1.4 异步压缩探针与线上稳定性根治/四级自动修复验证）均已完成，所有发现与校准规则均已固化进本 v1.4 文档与仓库代码（48/48 单元测试通过）。</strong>
         </div>
         <div class="table-wrap">
           <table>
@@ -2195,7 +2283,7 @@ CREATE TABLE dispatch_audit (
                 <th style="width: 175px;">Spike 验证项</th>
                 <th style="width: 95px;">验证结论</th>
                 <th style="width: 320px;">真机实测关键证据</th>
-                <th>落入 v1.1 – v1.3 的设计修正</th>
+                <th>落入 v1.1 – v1.4 的设计修正</th>
               </tr>
             </thead>
             <tbody>
@@ -2235,6 +2323,12 @@ CREATE TABLE dispatch_audit (
                 <td>在真实 <code>Codex Router</code> + 常驻 Daemon 联调中定位 5 项实战问题：① 默认编程提示 + <code>max</code> 档位 + <code>10.7KB</code> 列表导致汇总耗时 3 分钟+；② 推送回合触发模型应答式回复与调工具；③ 子代理重试及普通会话偶发 1~5 次工具报错形成噪音；④ 持有 shell/编程能力的 Router 越界亲自排查业务任务；⑤ Desktop「完全访问」下 <code>elicitation/create</code> 被 <code>&lt;100ms</code> 跳过，但开启 <code>features.default_mode_request_user_input=True</code> 后在 <code>approvalPolicy="never"</code> 下实测 <code>item/tool/requestUserInput</code> 成功弹出 3 按钮原生可点击卡片（且热 <code>thread/resume</code> 无法为旧线程补开）。</td>
                 <td><strong>修正 10–13（v1.3）</strong>：落地 Router Harness 物理瘦身（持久化 <code>baseInstructions</code> + <code>~/.codex/router/AGENTS.md</code>、关闭 7 项无关内置特性、<code>effort="low"</code>、常驻保活订阅与 <code>~4KB</code> 精简 <code>sessions_list</code>）；确立方案 2A 零工具直出推送卡片；移除子代理异常上浮并将 <code>retry_loop_threshold</code> 调至 <code>6</code> + <code>30s</code> 稳定观察窗与推送前复核；将<strong>空闲与忙态派发统一纳入一键确认</strong>，采用 Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮卡片及双向 TOCTOU 保护，彻底兼容 Desktop「完全访问」。</td>
               </tr>
+              <tr>
+                <td><strong>Spike 7（v1.4 新增）</strong><br/>异步 <code>thread/compact/start</code> 探针、线上隔夜日志根因修复与四级自动修复验证</td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>① 线上隔夜排查抓出三大根因：旧快照 <code>status=systemError</code> 叠加无错 <code>turnStatus=inProgress</code> 触发幽灵 P0、冷却到期后同一失败回合整夜重复推送、以及 500+ 个已结束 <code>ephemeral</code> 摘要线程留在 <code>thread/loaded/list</code> 导致每轮对账卡顿 <code>120–153s</code>；② 真机探测证实 <code>thread/compact/start</code> 异步立返 <code>{}</code>，随后落地独立 <code>contextCompaction</code> 回合；③ 全链路 48 项单元测试（含四级分类、2 次上限/链式上限、冷启动保护、实时 precheck、压缩超时合成 P0、<code>projects_summary[project].cwd</code> 与项目目录确认卡片）全部通过。</td>
+                <td><strong>修正 14–17（v1.4）</strong>：根治幽灵 <code>systemError</code>（实时复读校验 + 状态纠偏）、实现绑定 <code>latest_turn_id</code> 的单失败回合永久去重、增加 <code>_known_ephemeral_ids</code> 缓存与异常重摘要门禁（对账降至 <code>&lt;1s</code>）；上线 <code>AutoRecoveryManager</code> 四级自动修复与 <code>session_recovery</code> 持久化状态机（同类最多 2 次、冷启动保护、<code>--no-auto-recovery</code>）；在 <code>sessions_list.projects_summary</code> 透出 <code>cwd</code> 并在新建会话确认卡片与 <code>session_create</code> 回执中强制明确目标 <code>project</code> 与 <code>cwd</code>。</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -2261,11 +2355,12 @@ CREATE TABLE dispatch_audit (
 
           <div class="phase p2">
             <div class="phase-tag">Phase 2 · 核心体验（第 3–4 周）</div>
-            <h4>主动推送 + 忙态智能确认</h4>
+            <h4>主动推送 + 智能确认 + 自动修复</h4>
             <ul>
-              <li>落地顶层会话四类异常判定与降噪引擎（<code>retry_loop_threshold=6</code>、子代理仅折叠不直推、<code>30s</code> 观察窗与推送前复核）。</li>
+              <li>落地顶层会话四类异常判定与降噪引擎（<code>retry_loop_threshold=6</code>、单失败回合永久去重、幽灵 <code>systemError</code> 过滤、子代理仅折叠不直推、<code>30s</code> 观察窗与推送前复核）。</li>
+              <li>上线 <strong>v1.4 四级可恢复报错自动修复</strong>（<code>session_recovery</code> 持久化、同类上限 2 次、Tier 2/3 异步 <code>thread/compact/start</code> 两阶段续跑、冷启动保护与实时 precheck）。</li>
               <li>实现方案 2A 零工具直出空闲 <code>turn/start</code> 推送、忙时排队聚合与恢复自撤销机制。</li>
-              <li>落地空闲与忙态全量派发确认：单字段 MCP Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮可点击卡片（兼容 Desktop「完全访问」）、双向 TOCTOU 校验与文本兜底。</li>
+              <li>落地空闲与忙态全量派发确认及新建会话明确项目名与 <code>cwd</code> 确认：单字段 MCP Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮可点击卡片（兼容 Desktop「完全访问」）、双向 TOCTOU 校验与文本兜底。</li>
               <li>打通 <code>thread/fork(beforeTurnId)</code> + Git worktree 自动隔离与 <code>alerts_control</code> 静默控制。</li>
             </ul>
           </div>
@@ -2298,11 +2393,11 @@ CREATE TABLE dispatch_audit (
               </tr>
               <tr>
                 <td><strong>全量派发安全性与一键确认</strong></td>
-                <td>无论目标会话空闲还是正忙，<code>session_dispatch</code> 100% 弹出原生一键确认卡片（<code>request_user_input</code> 3 按钮卡片或 MCP Elicitation，兼容 Desktop「完全访问」，无卡片端降级文本）；确认期间状态翻转触发双向 TOCTOU 保护；选择 <code>fork</code> 改代码任务时自动隔离至新 worktree，不污染原目录文件。</td>
+                <td>无论目标会话空闲还是正忙，<code>session_dispatch</code> 100% 弹出原生一键确认卡片（兼容 Desktop「完全访问」）；无关联会话拟新建时卡片与按钮明确展示目标项目名与 <code>cwd</code>，创建回执同步返回 <code>project</code> 与 <code>cwd</code>；确认期间状态翻转触发双向 TOCTOU 保护；选择 <code>fork</code> 改代码任务时自动隔离至新 worktree，不污染原目录文件。</td>
               </tr>
               <tr>
                 <td><strong>主动推送信噪比</strong></td>
-                <td>触发 P0 硬异常或审批超时 ≥5min 时，空闲 <code>router session</code> 在 ≤15s 内收到结构化推送并触发未读提醒；用户在 <code>router session</code> 对话中绝不被强行打断；冷却窗内无重复轰炸。</td>
+                <td>可恢复报错（Tier 1–3）自动静默续跑/压缩，同类最多尝试 2 次，成功恢复零打扰、失败升级附轨迹 P0；同一失败回合永久只推 1 次且无幽灵 <code>systemError</code> 误报；审批超时 ≥5min 在 ≤15s 内触发推送与未读提醒；Daemon 对账耗时稳定在 <code>&lt;1s</code>。</td>
               </tr>
               <tr>
                 <td><strong>故障隔离与自愈</strong></td>
@@ -2314,7 +2409,7 @@ CREATE TABLE dispatch_audit (
       </section>
 
       <div class="footer-note">
-        Codex Session Router 产品与架构设计文档 v1.3 · 已完成 <code>codex-cli 0.174.0</code> 全量 6 项真机验证、Router Harness 瘦身与全量一键确认卡片校准 · 自包含离线单页 HTML
+        Codex Session Router 产品与架构设计文档 v1.4 · 已完成 <code>codex-cli 0.174.0</code> 全量 7 项真机验证、四级自动修复状态机、隔夜稳定性根治与项目目录确认校准 · 自包含离线单页 HTML
       </div>
     </main>
   </div>
