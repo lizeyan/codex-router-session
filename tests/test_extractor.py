@@ -140,6 +140,52 @@ class ExtractorTest(unittest.TestCase):
         )
         self.assertEqual([item["kind"] for item in hang_list], ["silent_hang"])
 
+    def test_stale_system_error_ignored_when_new_turn_in_progress(self) -> None:
+        """旧快照残留 status=systemError 但最新回合已无错 inProgress 时，严禁误报幽灵 P0。"""
+        cfg = RouterConfig()
+        anomalies = detect_anomalies(
+            status="systemError",
+            active_flags=[],
+            latest_turn_status="inProgress",
+            latest_turn_error=None,
+            consecutive_fails=0,
+            silent_duration_s=5,
+            in_progress_item=None,
+            config=cfg,
+            latest_turn_id="turn-fresh-001",
+        )
+        self.assertEqual(anomalies, [])
+
+    def test_hard_error_signature_binds_to_turn_id_not_transient_status(self) -> None:
+        """hard_error 去重签名应按失败回合 ID 归一化，避免状态抖动导致重复 P0。"""
+        cfg = RouterConfig()
+        err_payload = {"codexErrorInfo": "other", "message": "upstream failed"}
+        first = detect_anomalies(
+            status="systemError",
+            active_flags=[],
+            latest_turn_status="failed",
+            latest_turn_error=err_payload,
+            consecutive_fails=0,
+            silent_duration_s=5,
+            in_progress_item=None,
+            config=cfg,
+            latest_turn_id="turn-fail-xyz",
+        )
+        second = detect_anomalies(
+            status="idle",
+            active_flags=[],
+            latest_turn_status="failed",
+            latest_turn_error=err_payload,
+            consecutive_fails=0,
+            silent_duration_s=120,
+            in_progress_item=None,
+            config=cfg,
+            latest_turn_id="turn-fail-xyz",
+        )
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]["signature"], second[0]["signature"])
+        self.assertIn("turn-fail-xyz", first[0]["signature"])
+
     def test_inspect_thread_facts_chronological_order_and_read_only(self) -> None:
         """验证近期消息按从旧到新排列、零 thread/resume 调用，且尾部成功会重置连续失败计数。"""
         now_ts = 1_700_000_000.0

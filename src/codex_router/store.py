@@ -565,7 +565,7 @@ class RouterStore:
         event_type: str,
         dedup_key: str,
         payload: dict[str, Any],
-        cooldown_seconds: int = 15 * 60,
+        cooldown_seconds: Optional[int] = 15 * 60,
     ) -> Optional[dict[str, Any]]:
         """写入异常/里程碑事件；若会话处于静默期或同类 dedup_key 在冷却窗口内则跳过。"""
         now_ts = int(time.time())
@@ -583,14 +583,25 @@ class RouterStore:
                 # P1/P2 受静默窗口抑制，P0 不可恢复硬异常仍记录以防漏报
                 return None
 
-            recent = conn.execute(
-                """
-                SELECT event_id, created_at FROM session_events
-                WHERE dedup_key = ? AND created_at >= ? AND state != 'cancelled'
-                ORDER BY created_at DESC LIMIT 1
-                """,
-                (dedup_key, now_ts - cooldown_seconds),
-            ).fetchone()
+            if cooldown_seconds is None:
+                # cooldown_seconds=None 表示按 dedup_key 永久去重（例如绑定到具体失败 turn_id 的 P0）
+                recent = conn.execute(
+                    """
+                    SELECT event_id, created_at FROM session_events
+                    WHERE dedup_key = ? AND state != 'cancelled'
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (dedup_key,),
+                ).fetchone()
+            else:
+                recent = conn.execute(
+                    """
+                    SELECT event_id, created_at FROM session_events
+                    WHERE dedup_key = ? AND created_at >= ? AND state != 'cancelled'
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (dedup_key, now_ts - cooldown_seconds),
+                ).fetchone()
             if recent is not None:
                 return None
 

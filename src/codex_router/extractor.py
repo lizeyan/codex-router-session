@@ -169,21 +169,43 @@ def detect_anomalies(
     silent_duration_s: Optional[float],
     in_progress_item: Optional[dict[str, Any]],
     config: RouterConfig,
+    latest_turn_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """执行 v1.2 四类异常判定（P0 硬异常 / P1 重试死循环 / P1 人工阻塞超时 / P1 静默卡死）。"""
     anomalies: list[dict[str, Any]] = []
 
-    if status == "systemError" or latest_turn_status == "failed" or latest_turn_error:
+    # 防幽灵 P0：若最新回合已无错重新进入 inProgress，说明此前快照里的 systemError 已过期
+    stale_system_error = (
+        status == "systemError"
+        and latest_turn_status == "inProgress"
+        and not latest_turn_error
+    )
+    if not stale_system_error and (
+        status == "systemError" or latest_turn_status == "failed" or latest_turn_error
+    ):
         detail = (
             truncate_text(json.dumps(latest_turn_error, ensure_ascii=False), 160)
             if latest_turn_error
             else f"status={status}, turnStatus={latest_turn_status}"
         )
+        # 按失败回合 ID 归一化签名，避免状态在 systemError/idle 间变化或冷却过期后重复推送同一失败回合
+        err_tag = "system_error"
+        if isinstance(latest_turn_error, dict):
+            raw_info = latest_turn_error.get("codexErrorInfo") or latest_turn_error.get("code")
+            if isinstance(raw_info, dict) and raw_info:
+                err_tag = str(next(iter(raw_info.keys())))
+            elif raw_info:
+                err_tag = str(raw_info)
+        signature = (
+            f"{err_tag}:{latest_turn_id}"
+            if latest_turn_id
+            else str(latest_turn_status or status)
+        )
         anomalies.append(
             {
                 "level": "P0",
                 "kind": "hard_error",
-                "signature": str(latest_turn_status or status),
+                "signature": signature,
                 "detail": detail,
             }
         )
@@ -320,6 +342,7 @@ def inspect_thread_facts(
     last_activity_ts = float(thread_obj.get("updatedAt") or 0)
     consecutive_fails = 0
     counting_fails = True
+    has_compaction_item = False
 
     for entry in recent_entries:
         item_obj = entry.get("item") or {}
@@ -403,10 +426,19 @@ def inspect_thread_facts(
                     consecutive_fails += 1
                 else:
                     counting_fails = False
+        elif item_type == "contextCompaction":
+            has_compaction_item = True
 
     silent_duration_s = (
         max(0.0, now_ts - last_activity_ts) if last_activity_ts > 0 else None
     )
+    # 若快照 status 残留 systemError 但最新回合已无错运行中，同时纠正事实态中的 status 避免污染 SQLite
+    if (
+        status_type == "systemError"
+        and latest_turn_status == "inProgress"
+        and not latest_turn_error
+    ):
+        status_type = "active"
     anomalies = detect_anomalies(
         status=status_type,
         active_flags=active_flags,
@@ -416,6 +448,7 @@ def inspect_thread_facts(
         silent_duration_s=silent_duration_s,
         in_progress_item=in_progress_item,
         config=config,
+        latest_turn_id=latest_turn_id,
     )
 
     return {
@@ -435,6 +468,8 @@ def inspect_thread_facts(
         "active_turn_id": latest_turn_id if latest_turn_status == "inProgress" else None,
         "latest_turn_id": latest_turn_id,
         "latest_turn_status": latest_turn_status,
+        "latest_turn_error": latest_turn_error,
+        "is_compaction_turn": bool(has_compaction_item and not opening_user_prompt),
         "latest_turn_duration_s": (
             round(turn_duration_s, 1) if turn_duration_s is not None else None
         ),

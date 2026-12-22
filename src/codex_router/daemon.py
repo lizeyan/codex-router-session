@@ -67,6 +67,8 @@ class RouterDaemon:
         self._dirty_lock = threading.Lock()
         self._dirty_threads: set[str] = set()
         self._router_subscribed_tid: Optional[str] = None
+        # 缓存已识别的 ephemeral 临时线程（如轻量摘要线程），避免每轮对账重复全量 thread/read 拖慢主循环
+        self._known_ephemeral_ids: set[str] = set()
 
     def _is_excluded(self, thread_obj: dict[str, Any]) -> bool:
         """判定是否应硬排除（ephemeral 临时线程、Router 会话自身、配置排除前缀）。"""
@@ -203,8 +205,11 @@ class RouterDaemon:
         )
 
         # 内存已加载会话优先用 thread/read 拿实时状态与 readState，未加载会话仅收最近活跃窗口内记录
+        self._known_ephemeral_ids.intersection_update(loaded_set)
         candidates: dict[str, dict[str, Any]] = {}
         for thread_id in loaded_ids:
+            if thread_id in self._known_ephemeral_ids:
+                continue
             try:
                 read_resp = self.client.request(
                     "thread/read", {"threadId": thread_id, "includeTurns": False}
@@ -212,6 +217,9 @@ class RouterDaemon:
             except Exception:
                 continue
             thread_obj = dict(read_resp["thread"])
+            if thread_obj.get("ephemeral"):
+                self._known_ephemeral_ids.add(thread_id)
+                continue
             thread_obj["_read_state"] = read_resp.get("readState") or {}
             candidates[thread_id] = thread_obj
 
@@ -247,6 +255,18 @@ class RouterDaemon:
             updated_ago = max(0.0, now_ts - float(thread_obj.get("updatedAt") or 0))
             if status_type != "active" and updated_ago > self.config.recent_window_seconds:
                 continue
+            # 对疑似 systemError 的已加载会话在穿透回合前实时复读一次 thread/read，消除快照时间差
+            if status_type == "systemError" and thread_id in loaded_set:
+                try:
+                    fresh_read = self.client.request(
+                        "thread/read", {"threadId": thread_id, "includeTurns": False}
+                    )
+                    fresh_thread = dict(fresh_read["thread"])
+                    fresh_thread["_read_state"] = fresh_read.get("readState") or {}
+                    thread_obj = fresh_thread
+                    status_type = str((thread_obj.get("status") or {}).get("type") or "unknown")
+                except Exception:
+                    pass
 
             facts = inspect_thread_facts(
                 self.client,
@@ -330,8 +350,15 @@ class RouterDaemon:
             managed_count += 1
 
             # 写入冷却去重后的异常告警与阶段完成里程碑事件
+            thread_events_created = 0
             for anom in facts["anomalies"]:
                 dedup_key = f"{thread_id}:{anom['kind']}:{anom.get('signature', '')}"
+                # 绑定具体失败 turn_id 的 P0 硬异常仅告警一次，避免未处理会话每 15 分钟整夜重复刷屏
+                cooldown = (
+                    None
+                    if anom["kind"] == "hard_error" and facts.get("latest_turn_id")
+                    else self.config.alert_cooldown_seconds
+                )
                 created = self.store.record_event_if_not_cooled_down(
                     thread_id=thread_id,
                     severity=anom["level"],
@@ -342,10 +369,11 @@ class RouterDaemon:
                         "name": facts.get("name"),
                         "detail": anom["detail"],
                     },
-                    cooldown_seconds=self.config.alert_cooldown_seconds,
+                    cooldown_seconds=cooldown,
                 )
                 if created is not None:
                     events_created += 1
+                    thread_events_created += 1
 
             completed_transition = (
                 diff["prev_status"] == "active" and diff["new_status"] == "idle"
@@ -377,7 +405,11 @@ class RouterDaemon:
                 need_summary = (
                     not diff["bootstrap_done"]
                     or completed_transition
-                    or bool(facts["anomalies"] and (now_ts - last_sum_at >= 60))
+                    or bool(
+                        facts["anomalies"]
+                        and (diff["has_new_items"] or thread_events_created > 0)
+                        and (now_ts - last_sum_at >= 60)
+                    )
                     or heartbeat_due
                     or (thread_id in dirty_ids and diff["has_new_items"])
                 )

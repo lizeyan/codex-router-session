@@ -25,6 +25,11 @@ class FakeDaemonClient:
         self.parent_status = "active"
         self.parent_turn_status = "inProgress"
         self.parent_turn_error: Any = None
+        self.parent_turn_id = "parent-turn-1"
+        # 可选模拟：首次 thread/read 返回旧状态（如 systemError），后续重读返回新状态（active）
+        self.parent_status_sequence: list[str] = []
+        self.thread_read_counts: dict[str, int] = {}
+        self.parent_items_desc: list[dict[str, Any]] = []
 
     def set_notification_handler(self, handler: Any) -> None:
         self._handler = handler
@@ -71,13 +76,18 @@ class FakeDaemonClient:
             }
         if method == "thread/read":
             tid = params["threadId"]
+            self.thread_read_counts[tid] = self.thread_read_counts.get(tid, 0) + 1
             if tid == "parent-top-0001":
+                if self.parent_status_sequence:
+                    current_status = self.parent_status_sequence.pop(0)
+                else:
+                    current_status = self.parent_status
                 return {
                     "thread": {
                         "id": tid,
                         "name": "主会话排查任务",
                         "cwd": "/repo/main",
-                        "status": {"type": self.parent_status, "activeFlags": []},
+                        "status": {"type": current_status, "activeFlags": []},
                         "updatedAt": self.now_ts - 10,
                         "source": "vscode",
                     },
@@ -133,16 +143,16 @@ class FakeDaemonClient:
             return {
                 "data": [
                     {
-                        "id": "parent-turn-1",
-                        "status": self.parent_turn_status
-                        if self.parent_status == "active"
-                        else "completed",
+                        "id": self.parent_turn_id,
+                        "status": self.parent_turn_status,
                         "error": self.parent_turn_error,
                         "startedAt": self.now_ts - 30,
                     }
                 ]
             }
         if method == "thread/items/list":
+            if params.get("threadId") == "parent-top-0001" and params.get("sortDirection") == "desc":
+                return {"data": list(self.parent_items_desc)}
             return {"data": []}
         if method == "thread/resume":
             tid = params["threadId"]
@@ -252,6 +262,60 @@ class RouterDaemonTest(unittest.TestCase):
         assert sess is not None
         self.assertEqual(sess["status"], "idle")
         self.assertFalse(sess["has_unread"])
+
+    def test_stale_system_error_snapshot_with_in_progress_turn_no_phantom_p0(self) -> None:
+        """首读命中旧 systemError 但最新回合已无错 inProgress 时，不生成幽灵 P0 并修正库内状态。"""
+        now_ts = time.time()
+        fake_client = FakeDaemonClient(now_ts)
+        fake_client.parent_status = "active"
+        fake_client.parent_status_sequence = ["systemError", "active"]
+        fake_client.parent_turn_status = "inProgress"
+        fake_client.parent_turn_error = None
+        daemon = RouterDaemon(self.config, store=self.store, client=fake_client)
+
+        stats = daemon.reconcile_once(run_summarizer=False, run_pusher=False)
+        self.assertEqual(stats["events_created"], 0)
+        self.assertEqual(self.store.list_events(thread_id="parent-top-0001"), [])
+        sess = self.store.get_session("parent-top-0001")
+        assert sess is not None
+        self.assertEqual(sess["status"], "active")
+
+    def test_same_failed_turn_alerts_once_and_ephemeral_read_is_cached(self) -> None:
+        """同一失败 turn_id 冷却过期后不得重复推送 P0，且已识别的 ephemeral 线程不重复 thread/read。"""
+        now_ts = time.time()
+        short_cooldown_cfg = RouterConfig(
+            db_path=self.db_path,
+            enable_summarizer=False,
+            alert_cooldown_seconds=0,
+            silent_hang_seconds=600,
+            router_cwd=Path(self._tmp_dir.name) / "router-home",
+        )
+        fake_client = FakeDaemonClient(now_ts)
+        fake_client.parent_status = "systemError"
+        fake_client.parent_turn_id = "turn-fail-once-001"
+        fake_client.parent_turn_status = "failed"
+        fake_client.parent_turn_error = {"codexErrorInfo": "unauthorized", "message": "401"}
+        daemon = RouterDaemon(short_cooldown_cfg, store=self.store, client=fake_client)
+
+        stats1 = daemon.reconcile_once(run_summarizer=False, run_pusher=False)
+        self.assertEqual(stats1["events_created"], 1)
+        self.assertEqual(fake_client.thread_read_counts.get("ephem-temp-0001"), 1)
+
+        # 把已告警事件时间拨回 1 小时前，验证即使超过冷却窗口，同一失败回合仍不重复告警
+        with self.store._connect() as conn:
+            conn.execute("UPDATE session_events SET created_at = created_at - 3600")
+
+        # 第二轮即使 alert_cooldown_seconds=0，同一失败回合绝不重复建 P0，且不再重读已知 ephemeral 线程
+        stats2 = daemon.reconcile_once(run_summarizer=False, run_pusher=False)
+        self.assertEqual(stats2["events_created"], 0)
+        self.assertEqual(len(self.store.list_events(thread_id="parent-top-0001")), 1)
+        self.assertEqual(fake_client.thread_read_counts.get("ephem-temp-0001"), 1)
+
+        # 若后续产生了新的失败回合，则应立即生成新 P0
+        fake_client.parent_turn_id = "turn-fail-once-002"
+        stats3 = daemon.reconcile_once(run_summarizer=False, run_pusher=False)
+        self.assertEqual(stats3["events_created"], 1)
+        self.assertEqual(len(self.store.list_events(thread_id="parent-top-0001")), 2)
 
 
 if __name__ == "__main__":
