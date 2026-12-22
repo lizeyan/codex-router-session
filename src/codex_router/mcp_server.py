@@ -29,8 +29,9 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TextIO
 
 from codex_router.app_server import AppServerClient, RpcError
-from codex_router.config import RouterConfig
+from codex_router.config import RouterConfig, resolve_thread_link_host_id
 from codex_router.extractor import (
+    build_thread_url,
     clean_user_prompt,
     extract_user_text_from_item,
     format_duration,
@@ -428,6 +429,11 @@ class RouterMcpServer:
                 pass
         self._app_client = None
 
+    def _thread_url(self, thread_id: str) -> str:
+        """按当前生效的 hostId 构造 Codex Desktop 可点击跳转的会话深链。"""
+        host_id = resolve_thread_link_host_id(self.config, self.store)
+        return build_thread_url(thread_id, host_id=host_id)
+
     # ---------- stdio JSON-RPC 帧收发 ----------
 
     def _send_msg(self, payload: dict[str, Any]) -> None:
@@ -654,6 +660,7 @@ class RouterMcpServer:
         query_text = str(args.get("query") or "").strip()
         cwd_filter = str(args.get("cwd") or "").strip()
         now_ts = time.time()
+        effective_host_id = resolve_thread_link_host_id(self.config, self.store)
 
         if scope == "search":
             client = self._get_app_client()
@@ -674,6 +681,9 @@ class RouterMcpServer:
                     {
                         "thread_id": thread_obj["id"],
                         "short_id": thread_obj["id"][:8],
+                        "thread_url": build_thread_url(
+                            thread_obj["id"], host_id=effective_host_id
+                        ),
                         "display_title": thread_obj.get("name")
                         or truncate_text(thread_obj.get("preview"), 32),
                         "project": infer_project_name(thread_obj.get("cwd")),
@@ -743,6 +753,9 @@ class RouterMcpServer:
             # 仅保留项目归属、实时状态与总览摘要，把 13~15 个会话的返回体稳定压在 ~4KB
             compact_entry: dict[str, Any] = {
                 "thread_id": sess["thread_id"],
+                "thread_url": build_thread_url(
+                    sess["thread_id"], host_id=effective_host_id
+                ),
                 "display_title": sess["display_title"] or sess["short_id"],
                 "project": project_name,
                 "status": sess["status"],
@@ -902,6 +915,7 @@ class RouterMcpServer:
         return {
             "thread_id": resolved_tid,
             "short_id": resolved_tid[:8],
+            "thread_url": self._thread_url(resolved_tid),
             "managed_record": session,
             "live_status": live_status,
             "git_workspace": git_workspace,
@@ -1057,6 +1071,7 @@ class RouterMcpServer:
             "fallback_reason": fallback_reason,
             "confirmation_token": token,
             "target_thread_id": target["thread_id"],
+            "target_thread_url": self._thread_url(target["thread_id"]),
             "target_title": target["title"],
             "target_status": target["status"],
             "is_busy": is_busy,
@@ -1089,6 +1104,7 @@ class RouterMcpServer:
         """真正向 app-server 执行已确认的派发策略，并写入 dispatch_audit 审计记录。"""
         client = self._get_app_client()
         target_tid = target["thread_id"]
+        target_url = self._thread_url(target_tid)
         active_turn_id = target.get("active_turn_id")
         target_cwd = target.get("cwd")
 
@@ -1134,7 +1150,9 @@ class RouterMcpServer:
                 "strategy": "direct_turn_start",
                 "confirmation_mode": confirmation_mode,
                 "target_thread_id": target_tid,
+                "target_thread_url": target_url,
                 "result_thread_id": target_tid,
+                "result_thread_url": target_url,
                 "result_turn_id": turn_id,
             }
 
@@ -1167,6 +1185,8 @@ class RouterMcpServer:
                 return {
                     "status": "failed",
                     "strategy": "steer",
+                    "target_thread_id": target_tid,
+                    "target_thread_url": target_url,
                     "error": str(exc),
                     "suggestion": "当前回合不可中途引导（activeTurnNotSteerable 或已切换），建议改用 queue、fork_worktree 或 interrupt。",
                 }
@@ -1185,6 +1205,7 @@ class RouterMcpServer:
                 "strategy": "steer",
                 "confirmation_mode": confirmation_mode,
                 "target_thread_id": target_tid,
+                "target_thread_url": target_url,
                 "expected_turn_id": active_turn_id,
                 "result_turn_id": turn_id,
             }
@@ -1260,8 +1281,10 @@ class RouterMcpServer:
                 "strategy": strategy,
                 "confirmation_mode": confirmation_mode,
                 "source_thread_id": target_tid,
+                "source_thread_url": target_url,
                 "result_thread_id": forked_tid,
                 "result_short_id": forked_tid[:8],
+                "result_thread_url": self._thread_url(forked_tid),
                 "result_title": fork_title,
                 "result_turn_id": turn_id,
                 "before_turn_id": active_turn_id,
@@ -1294,6 +1317,7 @@ class RouterMcpServer:
                 "strategy": "interrupt",
                 "confirmation_mode": confirmation_mode,
                 "target_thread_id": target_tid,
+                "target_thread_url": target_url,
                 "interrupted_turn_id": active_turn_id,
                 "result_turn_id": turn_id,
             }
@@ -1331,6 +1355,7 @@ class RouterMcpServer:
                     "strategy": "queue",
                     "confirmation_mode": confirmation_mode,
                     "target_thread_id": target_tid,
+                    "target_thread_url": target_url,
                     "client_user_message_id": msg_id,
                 }
             except RpcError as exc:
@@ -1345,6 +1370,8 @@ class RouterMcpServer:
                 return {
                     "status": "failed",
                     "strategy": "queue",
+                    "target_thread_id": target_tid,
+                    "target_thread_url": target_url,
                     "error": f"thread/queue/add 失败: {exc}",
                     "suggestion": "可改用 fork_worktree 立即并行执行，或稍等目标会话转为空闲后再派发。",
                 }
@@ -1472,6 +1499,7 @@ class RouterMcpServer:
             return {
                 "status": "declined_by_user",
                 "target_thread_id": target["thread_id"],
+                "target_thread_url": self._thread_url(target["thread_id"]),
                 "message": "用户已拒绝本次派发，未对目标会话做任何变更。",
             }
 
@@ -1659,6 +1687,7 @@ class RouterMcpServer:
             "dispatch_id": dispatch_id,
             "thread_id": new_tid,
             "short_id": new_tid[:8],
+            "thread_url": self._thread_url(new_tid),
             "title": title,
             "title_source": "router_auto",
             "project": infer_project_name(effective_cwd),
@@ -1682,6 +1711,7 @@ class RouterMcpServer:
             resolved_tid = sess["thread_id"] if sess is not None else raw_tid
 
         if action == "list":
+            effective_host_id = resolve_thread_link_host_id(self.config, self.store)
             events = self.store.list_events(thread_id=resolved_tid)
             enriched: list[dict[str, Any]] = []
             for event_item in events:
@@ -1689,6 +1719,9 @@ class RouterMcpServer:
                 enriched.append(
                     {
                         **event_item,
+                        "thread_url": build_thread_url(
+                            event_item["thread_id"], host_id=effective_host_id
+                        ),
                         "display_title": (
                             sess["display_title"]
                             if sess is not None
@@ -1705,6 +1738,7 @@ class RouterMcpServer:
                 "acked_count": acked,
                 "event_id": event_id,
                 "thread_id": resolved_tid,
+                "thread_url": self._thread_url(resolved_tid) if resolved_tid else None,
             }
 
         if action == "mute":
@@ -1715,6 +1749,7 @@ class RouterMcpServer:
                 "action": "mute",
                 "updated": updated,
                 "thread_id": resolved_tid,
+                "thread_url": self._thread_url(resolved_tid),
                 "duration_minutes": duration_minutes,
                 "note": "P1/P2 告警已静默，P0 不可恢复硬异常仍会保留告警以防漏报。",
             }
@@ -1727,6 +1762,7 @@ class RouterMcpServer:
                 "action": "unmute",
                 "updated": updated,
                 "thread_id": resolved_tid,
+                "thread_url": self._thread_url(resolved_tid),
             }
 
         raise ValueError(f"不支持的 alerts_control action: {action}")

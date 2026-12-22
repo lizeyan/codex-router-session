@@ -17,7 +17,7 @@ import time
 from typing import Any, Optional
 
 from codex_router.app_server import AppServerClient
-from codex_router.config import RouterConfig
+from codex_router.config import RouterConfig, sync_thread_link_host_id
 from codex_router.extractor import (
     extract_subagent_parent_id,
     inspect_thread_facts,
@@ -47,6 +47,8 @@ class RouterDaemon:
     ) -> None:
         self.config = config
         self.store = store or RouterStore(config.db_path)
+        # 启动时把显式配置的深链 hostId 同步进 SQLite router_meta，使独立拉起的 MCP 进程自动对齐
+        sync_thread_link_host_id(self.config, self.store)
         self.client = client or AppServerClient(
             sock_path=config.app_server_sock,
             client_name="codex-router-daemon",

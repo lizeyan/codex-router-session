@@ -151,8 +151,15 @@ class ProactivePusherTest(unittest.TestCase):
         self.assertEqual(res["action"], "pushed")
         self.assertEqual(res["pushed_count"], 2)
         self.assertEqual(res["push_turn_id"], "push-turn-777")
-        self.assertTrue(res["push_line"].startswith("🔔 [Router 推送 · 2 条] P0 重构告警网关"))
-        self.assertIn("P2 ACC CPU 切窗修复", res["push_line"])
+        self.assertTrue(
+            res["push_line"].startswith(
+                "🔔 [Router 推送 · 2 条] P0 [重构告警网关](codex://threads/sess-alpha-0001) (sess-alp)"
+            )
+        )
+        self.assertIn(
+            "P2 [ACC CPU 切窗修复](codex://threads/sess-beta-0002) (sess-bet)",
+            res["push_line"],
+        )
 
         turn_calls = [params for method, params in fake_client.calls if method == "turn/start"]
         self.assertEqual(len(turn_calls), 1)
@@ -349,19 +356,50 @@ class ProactivePusherTest(unittest.TestCase):
         self.assertIsNone(self.store.get_session("router-live-0001"))
 
     def test_format_push_user_line_truncates_safely(self) -> None:
-        """超长多条推送严格截断在单行气泡上限以内。"""
+        """超长多条推送严格截断在单行气泡上限以内，且绝不把 codex://threads 深链拦腰截断。"""
         long_events = [
             {
                 "thread_id": f"tid-long-{idx:04d}",
                 "severity": "P1",
-                "display_title": f"超长标题会话名称示例编号{idx}",
+                "display_title": f"[发布中] 超长标题会话名称示例编号{idx}",
                 "payload": {"detail": "非常详细的错误上下文描述信息" * 6},
             }
             for idx in range(5)
         ]
-        line = format_push_user_line(long_events, max_line_chars=180)
+        line = format_push_user_line(
+            long_events,
+            max_line_chars=180,
+            host_id="remote-ssh-discovered:devbox",
+        )
         self.assertLessEqual(len(line), 180)
         self.assertTrue(line.endswith("…"))
+        self.assertIn(
+            "[\\[发布中\\] 超长标题会话名称示例编号0](codex://threads/tid-long-0000?hostId=remote-ssh-discovered%3Adevbox)",
+            line,
+        )
+        # 出现的每个 codex://threads/ 链接都必须以完整的右括号收尾
+        self.assertEqual(line.count("codex://threads/"), line.count("?hostId=remote-ssh-discovered%3Adevbox)"))
+
+    def test_idle_push_inherits_remote_host_id_from_router_meta(self) -> None:
+        """Daemon/init-router 写入 router_meta.thread_link_host_id 后，主动推送自动携带 ?hostId=。"""
+        self.store.set_meta("router_thread_id", "router-live-0001")
+        self.store.set_meta("thread_link_host_id", "remote-ssh-discovered:devbox")
+        self.store.record_event_if_not_cooled_down(
+            thread_id="sess-alpha-0001",
+            severity="P0",
+            event_type="hard_error",
+            dedup_key="e-remote-host",
+            payload={"detail": "upstream 502"},
+        )
+        fake_client = FakePushClient(router_status="idle")
+        pusher = ProactivePusher(fake_client, self.store, self.config)
+        res = pusher.flush_pending_events(now_ts=time.time() + 5)
+
+        self.assertEqual(res["action"], "pushed")
+        self.assertIn(
+            "[重构告警网关](codex://threads/sess-alpha-0001?hostId=remote-ssh-discovered%3Adevbox)",
+            res["push_line"],
+        )
 
 
 if __name__ == "__main__":

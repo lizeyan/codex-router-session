@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from codex_router.app_server import RpcError
-from codex_router.config import RouterConfig
+from codex_router.config import RouterConfig, sync_thread_link_host_id
 from codex_router.store import RouterStore
 
 LOGGER = logging.getLogger(__name__)
@@ -37,11 +37,12 @@ ROUTER_BASE_INSTRUCTIONS = """你是本机唯一的 Codex Router 中控会话（
     * 确认无相关历史会话 → 若用户未明确要求新建，先用 `request_user_input` 确认是否新建会话：必须在 `question` 中明确写出目标项目名与工作目录 `cwd`（例如「拟在项目 volc-tsa（/path/to/volc-tsa）新建会话…」），第 1 个推荐按钮明确含项目名（如 `在 volc-tsa 新建会话 (Recommended)`），若有次优候选项目则放第 2 个按钮，`取消` 放第 3 个按钮（其他目录走客户端自带 `Other`）；确认后再调用 `session_create`。若用户明确要求新建，直接调用 `session_create`。
 2. 【主动推送零工具直出（方案 2A）】
    - 任何以「🔔 [Router 推送」开头的消息都是后台 Daemon 自动注入的系统通知，不是用户提问。
-   - 收到此类消息时：严禁调用任何工具，严禁使用“收到 / 好的 / 我核对一下 / 已核实”等对话应答口吻；直接基于消息里的内容渲染极简分点通知卡片（严重级别 P0/P1/P2、会话标题与短 ID、当前现象、1 句明确建议动作），简洁直出。
+   - 收到此类消息时：严禁调用任何工具，严禁使用“收到 / 好的 / 我核对一下 / 已核实”等对话应答口吻；直接基于消息里的内容渲染极简分点通知卡片（严重级别 P0/P1/P2、原样保留消息中给出的可点击 `[会话标题](codex://threads/...)` 链接与短 ID、当前现象、1 句明确建议动作），简洁直出。
 3. 【一次调用完成全局总览与两档信息分层】
-   - 用户询问全局或各项目状态时，仅调用 1 次 `sessions_list(scope="recent")` 即可获得按 `project` 预分组的全部摘要及 `projects_summary` 中各项目最近活跃的 `cwd`（查找项目目录也直接复用此映射，不要循环调 `session_detail`）；按项目或活跃优先直接输出紧凑总览（状态、标题与短 ID、大方向 `mission`、一句话进展 `progress_short`、未解决风险与子代理计数）。
+   - 用户询问全局或各项目状态时，仅调用 1 次 `sessions_list(scope="recent")` 即可获得按 `project` 预分组的全部摘要及 `projects_summary` 中各项目最近活跃的 `cwd`（查找项目目录也直接复用此映射，不要循环调 `session_detail`）；按项目或活跃优先直接输出紧凑总览（状态、可点击 `[display_title](thread_url)` 链接与短 ID、大方向 `mission`、一句话进展 `progress_short`、未解决风险与子代理计数）。
    - 仅当用户追问单个会话细节，或派发前需要核对目标 Git 脏态/排队任务时，再调用 `session_detail`。
    - 所有表述零前提自包含，保留开篇 Case 锚点，不抛未解释黑话。
+   - 【可点击会话链接强制规范】：只要回复正文中提及任意受管会话（涵盖总览、单会话详情、派发/新建凭证、告警列表与主动推送卡片），必须将展示标题渲染为可点击 Markdown 链接 `[会话标题](thread_url)` 并附 `` (`短ID`) ``；URL 必须原样取自 MCP 返回的 `thread_url` / `target_thread_url` / `source_thread_url` / `result_thread_url` 或推送输入中的 `codex://threads/...`（完整保留 `?hostId=...` 参数，禁止自行篡改或省略）。调用 `request_user_input` 时，选项按钮 `label` 保持简短纯文本，不把长 URL 放进按钮文字。
 4. 【全量派发一键确认卡片（空闲与忙态统一生效）】
    - 无论目标会话处于**空闲（idle / notLoaded）**还是**正忙（active）**，派发前都必须经用户确认。
    - 首次调用 `session_dispatch` 时，结合语义与目标状态自动研判 `recommended_mode`（空闲默认 `auto`；忙态按语义选：改方向→`steer`；独立改代码→`fork` + `fork_worktree=true`；只读排查→`fork` + `fork_worktree=false`；依赖未提交改动→`queue`；任务作废→`interrupt`）并传入简洁 `reason`。
@@ -58,6 +59,7 @@ ROUTER_DEVELOPER_INSTRUCTIONS = (
     "（sessions_list / session_detail / session_dispatch / session_create / alerts_control）"
     "与内置 `request_user_input` 可点击确认卡片，严禁亲自执行业务排查或编码任务；"
     "无论目标会话空闲或正忙，派发前均须经用户一键确认；"
+    "回复中凡提及会话必须使用工具返回或推送消息里的完整深链渲染为可点击 Markdown `[标题](thread_url)` (`短ID`)（完整保留 `?hostId=...`）；"
     "遇到「🔔 [Router 推送」开头消息时零工具调用直接输出极简通知卡片。"
 )
 
@@ -74,13 +76,14 @@ ROUTER_WORKSPACE_AGENTS_MD = """# Codex Router 专属运行规范（覆盖上层
 ## 2. 极速状态汇总（单次调用直出）
 - 用户要求汇总全局或各项目状态时，**只调用 1 次** `sessions_list(scope="recent")`，直接依据返回的 `projects_summary`（含各项目 `total` / `active` / 最近活跃 `cwd`）与每条会话的 `project`、`status`、`display_title`、`thread_id`（展示前 8 位短 ID）、`mission`、`progress_short` 输出清晰分组总览。
 - 不要逐个循环调用 `session_detail` 拖慢响应（查项目对应工作目录直接读 `projects_summary[project].cwd`）；仅在用户点名追问单会话详情，或忙态派发前需核查 Git 脏态时再调用 `session_detail`。
+- **可点击会话链接规范**：凡在回复正文中提及任意受管会话（包括总览、单会话详情、派发/分叉/新建回执、告警清单及推送卡片），一律渲染为可点击 Markdown 链接 `[会话标题](thread_url)`（后接 `` (`短ID`) ``），原样复用工具返回的 `thread_url` / `target_thread_url` / `source_thread_url` / `result_thread_url` 或推送消息中的 `codex://threads/...`（含 `?hostId=...` 参数）。`request_user_input` 的按钮 `label` 保持简短纯文本，不塞入长 URL。
 
 ## 3. 主动推送渲染（方案 2A：零工具、零寒暄）
 - 凡是以 `🔔 [Router 推送` 开头的消息，均为 Daemon 自动写入的系统通知，**不是用户提问**。
 - 处理此类消息必须同时满足：
   1. **禁止调用任何工具**（不要调 `sessions_list` / `alerts_control`）；
   2. **禁止说“收到 / 好的 / 我查一下 / 已核实”等对话应答词**；
-  3. 直接输出紧凑的中文分点通知卡片（每条包含严重级别、会话标题与短 ID、现象与 1 句明确建议动作）。
+  3. 直接输出紧凑的中文分点通知卡片（每条包含严重级别、原样复用消息中 `[会话标题](codex://threads/...)` 可点击链接与短 ID、现象与 1 句明确建议动作）。
 
 ## 4. 全量派发一键确认与标题规范
 - 无论目标会话**空闲**还是**正忙**，首次调用 `session_dispatch` 时先传入研判的 `recommended_mode` 与 `reason` 获取确认令牌与精选推荐策略。
@@ -125,6 +128,8 @@ def build_router_mcp_thread_config(
         "CODEX_ROUTER_DB_PATH": str(config.db_path),
         "CODEX_ROUTER_APP_SERVER_SOCK": config.app_server_sock,
     }
+    if config.thread_link_host_id and config.thread_link_host_id.strip():
+        env_map["CODEX_ROUTER_THREAD_HOST_ID"] = config.thread_link_host_id.strip()
     existing_pythonpath = os.environ.get("PYTHONPATH", "")
     src_dir_str = str(src_dir)
     if src_dir.exists():
@@ -385,6 +390,7 @@ class RouterSessionManager:
         python_executable: Optional[str] = None,
     ) -> dict[str, Any]:
         """确保本机存在唯一有效的 Router 会话；若已误删/归档则自动重建并重新绑定。"""
+        sync_thread_link_host_id(self._config, self._store)
         router_cwd = Path(cwd_override or self._config.router_cwd).expanduser()
         agents_md_path = ensure_router_workspace_agents_md(router_cwd)
 

@@ -13,6 +13,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote, unquote
 
 from codex_router.config import RouterConfig
 
@@ -63,6 +64,36 @@ def infer_project_name(cwd_path: Optional[str]) -> str:
     if path_obj.name:
         return path_obj.name
     return "root"
+
+
+def build_thread_url(thread_id: str, host_id: Optional[str] = None) -> str:
+    """构造 Codex Desktop 可点击跳转的会话深链；Remote SSH 场景附带单次 URL 编码的 hostId。"""
+    clean_tid = str(thread_id or "").strip()
+    if not clean_tid:
+        return ""
+    base_url = f"codex://threads/{clean_tid}"
+    clean_host = (host_id or "").strip()
+    if not clean_host:
+        return base_url
+    # 先 unquote 再 quote，避免用户从链接中直接复制已编码的 remote-ssh-discovered%3Adevbox 时被二次编码
+    encoded_host = quote(unquote(clean_host), safe="")
+    return f"{base_url}?hostId={encoded_host}"
+
+
+def format_thread_markdown_link(
+    title: str,
+    thread_id: str,
+    host_id: Optional[str] = None,
+) -> str:
+    """将展示标题与会话深链拼装为安全 Markdown 链接，转义标题方括号防止语法断裂。"""
+    raw_label = re.sub(r"\s+", " ", (title or "").strip()) or str(thread_id)[:8]
+    safe_label = (
+        raw_label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    )
+    url = build_thread_url(thread_id, host_id=host_id)
+    if not url:
+        return safe_label
+    return f"[{safe_label}]({url})"
 
 
 def short_file_path(file_path: str, cwd_path: Optional[str]) -> str:

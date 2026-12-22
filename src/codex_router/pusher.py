@@ -19,8 +19,8 @@ import time
 from typing import Any, Optional
 
 from codex_router.app_server import RpcError
-from codex_router.config import RouterConfig
-from codex_router.extractor import truncate_text
+from codex_router.config import RouterConfig, resolve_thread_link_host_id
+from codex_router.extractor import format_thread_markdown_link, truncate_text
 from codex_router.router_session import (
     RouterSessionManager,
     collect_disabled_plugin_ids,
@@ -30,25 +30,68 @@ from codex_router.store import RouterStore
 LOGGER = logging.getLogger(__name__)
 
 
-def format_push_user_line(events: list[dict[str, Any]], max_line_chars: int = 420) -> str:
-    """把一批待推事件压缩为适合桌面端单行灰色用户气泡的极简触发语。"""
-    clauses: list[str] = []
+def format_push_user_line(
+    events: list[dict[str, Any]],
+    max_line_chars: int = 1400,
+    *,
+    host_id: Optional[str] = None,
+) -> str:
+    """把一批待推事件压缩为携带完整可点击会话深链的单行触发语，且截断时绝不腰斩 URL。"""
+    # 方案 2A 禁止推送回合调用工具，因此必须在推送输入里直接提供完整 Markdown 深链供助手原样复用
+    entries: list[tuple[str, str]] = []
     for event_item in events:
         severity = str(event_item.get("severity") or "P2")
-        title = truncate_text(str(event_item.get("display_title") or event_item["thread_id"][:8]), 24)
-        short_id = str(event_item["thread_id"])[:8]
+        thread_id = str(event_item["thread_id"])
+        short_id = thread_id[:8]
+        title = truncate_text(
+            str(event_item.get("display_title") or short_id), 24
+        )
+        link_md = format_thread_markdown_link(title, thread_id, host_id=host_id)
         payload = event_item.get("payload") or {}
         detail = truncate_text(
             str(payload.get("detail") or event_item.get("event_type") or "状态更新"),
             100,
         )
-        clauses.append(f"{severity} {title}({short_id}) {detail}")
+        prefix = f"{severity} {link_md} ({short_id})"
+        entries.append((prefix, detail))
 
     header = f"🔔 [Router 推送 · {len(events)} 条] "
+    clauses = [f"{prefix} {detail}" for prefix, detail in entries]
     joined = "；".join(clauses)
     full_text = header + joined
     if len(full_text) <= max_line_chars:
         return full_text
+
+    # 优先压缩每条 detail 长度以保住全部事件的完整 codex://threads/... 链接不被腰斩
+    sep_len = max(0, len(entries) - 1)
+    prefixes_len = sum(len(prefix) for prefix, _ in entries) + len(entries)
+    detail_budget = max_line_chars - len(header) - sep_len - prefixes_len
+    if entries and detail_budget >= len(entries) * 6:
+        per_detail = detail_budget // len(entries)
+        shrunk = [
+            f"{prefix} {truncate_text(detail, per_detail)}"
+            for prefix, detail in entries
+        ]
+        candidate = header + "；".join(shrunk)
+        if len(candidate) <= max_line_chars:
+            return candidate
+
+    # 预算极紧时保留尽量多的完整链接条目并附省略号，避免输出半截失效深链
+    kept: list[str] = []
+    used_len = len(header)
+    for prefix, detail in entries:
+        extra_sep = 1 if kept else 0
+        min_clause = f"{prefix} {truncate_text(detail, 12)}"
+        if used_len + extra_sep + len(min_clause) + 1 <= max_line_chars:
+            kept.append(min_clause)
+            used_len += extra_sep + len(min_clause)
+        elif used_len + extra_sep + len(prefix) + 1 <= max_line_chars:
+            kept.append(prefix)
+            used_len += extra_sep + len(prefix)
+        else:
+            break
+    if kept:
+        return header + "；".join(kept) + "…"
     return full_text[: max_line_chars - 1] + "…"
 
 
@@ -220,7 +263,8 @@ class ProactivePusher:
                     "pushed_count": 0,
                 }
 
-        push_line = format_push_user_line(pending)
+        effective_host_id = resolve_thread_link_host_id(self._config, self._store)
+        push_line = format_push_user_line(pending, host_id=effective_host_id)
         turn_params: dict[str, Any] = {
             "threadId": router_tid,
             "turnTrigger": "router_proactive_push",

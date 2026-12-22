@@ -7,9 +7,11 @@ from typing import Any
 
 from codex_router.config import RouterConfig
 from codex_router.extractor import (
+    build_thread_url,
     clean_user_prompt,
     detect_anomalies,
     extract_subagent_parent_id,
+    format_thread_markdown_link,
     infer_project_name,
     inspect_thread_facts,
     select_spine_indices,
@@ -358,6 +360,35 @@ class ExtractorTest(unittest.TestCase):
         self.assertEqual(infer_project_name("/workspace/.codex/worktrees/65cb/FaultScout"), "FaultScout")
         self.assertEqual(infer_project_name("/home/user/api_server"), "api_server")
         self.assertEqual(infer_project_name(None), "other")
+
+    def test_build_thread_url_and_markdown_link_escaping(self) -> None:
+        """深链应区分本机与 Remote SSH、避免 hostId 二次编码，并安全转义标题方括号。"""
+        tid = "01a27cc6-1111-7777-8888-abcdef012345"
+        self.assertEqual(build_thread_url(tid), f"codex://threads/{tid}")
+        self.assertEqual(build_thread_url(""), "")
+        self.assertEqual(
+            build_thread_url(tid, host_id="remote-ssh-discovered:devbox"),
+            f"codex://threads/{tid}?hostId=remote-ssh-discovered%3Adevbox",
+        )
+        # 用户直接复制 URL 中的已编码 hostId 时，不得重复编码为 %253A
+        self.assertEqual(
+            build_thread_url(tid, host_id="remote-ssh-discovered%3Adevbox"),
+            f"codex://threads/{tid}?hostId=remote-ssh-discovered%3Adevbox",
+        )
+
+        link = format_thread_markdown_link(
+            "[SPIKE]  评估 ACC\\CPU\n能力",
+            tid,
+            host_id="remote-ssh-discovered:devbox",
+        )
+        self.assertEqual(
+            link,
+            f"[\\[SPIKE\\] 评估 ACC\\\\CPU 能力](codex://threads/{tid}?hostId=remote-ssh-discovered%3Adevbox)",
+        )
+        self.assertEqual(
+            format_thread_markdown_link("", tid),
+            f"[01a27cc6](codex://threads/{tid})",
+        )
 
 if __name__ == "__main__":
     unittest.main()

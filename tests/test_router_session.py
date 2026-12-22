@@ -228,6 +228,7 @@ class RouterSessionManagerTest(unittest.TestCase):
         """新建会话确认卡片与回执必须明确项目名与 cwd，且复用 projects_summary 目录映射。"""
         from codex_router.router_session import (
             ROUTER_BASE_INSTRUCTIONS,
+            ROUTER_DEVELOPER_INSTRUCTIONS,
             ROUTER_WORKSPACE_AGENTS_MD,
         )
 
@@ -236,6 +237,42 @@ class RouterSessionManagerTest(unittest.TestCase):
             self.assertIn("cwd", text)
             self.assertIn("在 volc-tsa 新建会话 (Recommended)", text)
             self.assertIn("project", text)
+            self.assertIn("thread_url", text)
+            self.assertIn("codex://threads/", text)
+            self.assertIn("?hostId=", text)
+        self.assertIn("thread_url", ROUTER_DEVELOPER_INSTRUCTIONS)
+        self.assertIn("?hostId=", ROUTER_DEVELOPER_INSTRUCTIONS)
+
+    def test_ensure_router_session_persists_thread_host_id_and_injects_mcp_env(self) -> None:
+        """显式配置 thread_link_host_id 时应持久化写入 router_meta 并透传给线程级 MCP env。"""
+        from codex_router.cli import build_parser
+        from codex_router.router_session import build_router_mcp_thread_config
+
+        self.config.thread_link_host_id = "remote-ssh-discovered:devbox"
+        mcp_cfg = build_router_mcp_thread_config(self.config)
+        self.assertEqual(
+            mcp_cfg["mcp_servers.codex_router.env"]["CODEX_ROUTER_THREAD_HOST_ID"],
+            "remote-ssh-discovered:devbox",
+        )
+
+        fake_client = FakeRouterLifecycleClient(section_supported=True)
+        manager = RouterSessionManager(fake_client, self.store, self.config)
+        manager.ensure_router_session()
+        self.assertEqual(
+            self.store.get_meta("thread_link_host_id"),
+            "remote-ssh-discovered:devbox",
+        )
+
+        # CLI 根参数与子命令参数两种顺序均能正确解析 --thread-host-id
+        parser = build_parser()
+        args_sub = parser.parse_args(
+            ["daemon", "--thread-host-id", "remote-ssh-discovered:devbox"]
+        )
+        self.assertEqual(args_sub.thread_host_id, "remote-ssh-discovered:devbox")
+        args_root = parser.parse_args(
+            ["--thread-host-id", "", "init-router"]
+        )
+        self.assertEqual(args_root.thread_host_id, "")
 
 
 if __name__ == "__main__":

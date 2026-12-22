@@ -22,9 +22,10 @@ from codex_router.store import RouterStore
 
 
 def _add_shared_args(target_parser: argparse.ArgumentParser, *, suppress_defaults: bool) -> None:
-    """为根命令和子命令同时注册 --db / --sock / --verbose，兼容两种常见参数顺序。"""
+    """为根命令和子命令同时注册 --db / --sock / --thread-host-id / --verbose，兼容两种常见参数顺序。"""
     default_db: Any = argparse.SUPPRESS if suppress_defaults else default_db_path()
     default_sock: Any = argparse.SUPPRESS if suppress_defaults else default_sock_path()
+    default_thread_host_id: Any = argparse.SUPPRESS if suppress_defaults else None
     default_verbose: Any = argparse.SUPPRESS if suppress_defaults else False
     target_parser.add_argument(
         "--db",
@@ -37,6 +38,12 @@ def _add_shared_args(target_parser: argparse.ArgumentParser, *, suppress_default
         type=str,
         default=default_sock,
         help="本地共享 codex app-server 控制 socket 路径",
+    )
+    target_parser.add_argument(
+        "--thread-host-id",
+        type=str,
+        default=default_thread_host_id,
+        help="拼接 codex://threads 深链的客户端 hostId（本机桌面端留空；Remote SSH 如 remote-ssh-discovered:devbox；传空串可清除持久化值）",
     )
     target_parser.add_argument(
         "--verbose",
@@ -270,20 +277,29 @@ def _render_setup_guide(config: RouterConfig, section: str) -> str:
     blocks: list[str] = []
 
     if section in ("all", "toml"):
+        host_id = (config.thread_link_host_id or "").strip()
+        host_cli_flag = (
+            f"--env CODEX_ROUTER_THREAD_HOST_ID={host_id} " if host_id else ""
+        )
+        host_toml_entry = (
+            f', CODEX_ROUTER_THREAD_HOST_ID = "{host_id}"' if host_id else ""
+        )
         blocks.append(
             "=== 1. 全局挂载 MCP（可选，二选一：codex mcp add 或追加 ~/.codex/config.toml）===\n"
             "# 方式 A：一行官方 CLI 写入全局 MCP 配置：\n"
             f"codex mcp add codex_router --env PYTHONPATH={src_dir} "
             f"--env CODEX_ROUTER_DB_PATH={config.db_path} "
             f"--env CODEX_ROUTER_APP_SERVER_SOCK={config.app_server_sock} "
+            f"{host_cli_flag}"
             f"-- {py_bin} -m codex_router mcp\n\n"
             "# 方式 B：手动追加到 ~/.codex/config.toml：\n"
             "[mcp_servers.codex_router]\n"
             f'command = "{py_bin}"\n'
             'args = ["-m", "codex_router", "mcp"]\n'
-            f'env = {{ PYTHONPATH = "{src_dir}", CODEX_ROUTER_DB_PATH = "{config.db_path}", CODEX_ROUTER_APP_SERVER_SOCK = "{config.app_server_sock}" }}\n'
+            f'env = {{ PYTHONPATH = "{src_dir}", CODEX_ROUTER_DB_PATH = "{config.db_path}", CODEX_ROUTER_APP_SERVER_SOCK = "{config.app_server_sock}"{host_toml_entry} }}\n'
             "# 提示：如果直接运行 `codex-router init-router`（默认开启 --attach-mcp），\n"
-            "# 会通过线程级 config 自动为 Codex Router 会话挂载上述 MCP，无需改动全局 config.toml。"
+            "# 会通过线程级 config 自动为 Codex Router 会话挂载上述 MCP，无需改动全局 config.toml。\n"
+            "# 若通过 Remote SSH 桌面端连接本机，只需给 daemon/init-router 传 --thread-host-id remote-ssh-discovered:<host> 即可自动持久同步深链。"
         )
 
     if section in ("all", "plugin"):
@@ -300,12 +316,14 @@ def _render_setup_guide(config: RouterConfig, section: str) -> str:
         )
 
     if section in ("all", "daemon"):
+        host_id = (config.thread_link_host_id or "").strip()
+        host_arg = f" --thread-host-id {host_id}" if host_id else ""
         blocks.append(
             "=== 3. 初始化单一 Router 会话并启动常驻状态维护 Daemon ===\n"
             f"# (a) 创建并置顶唯一的 Codex Router 会话（自动锁定 approvalPolicy=on-request + 附挂 MCP）：\n"
-            f"PYTHONPATH={src_dir} {py_bin} -m codex_router init-router\n\n"
+            f"PYTHONPATH={src_dir} {py_bin} -m codex_router init-router{host_arg}\n\n"
             f"# (b) 启动常驻 Daemon（全机广播驱动 + 15s 只读对账 + 轻量摘要 + 空闲主动推送）：\n"
-            f"PYTHONPATH={src_dir} {py_bin} -m codex_router daemon --interval 15"
+            f"PYTHONPATH={src_dir} {py_bin} -m codex_router daemon --interval 15{host_arg}"
         )
 
     return "\n\n".join(blocks)
@@ -327,6 +345,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         app_server_sock=args.sock,
         db_path=args.db,
     )
+    if args.thread_host_id is not None:
+        config.thread_link_host_id = args.thread_host_id
 
     if args.command == "daemon":
         config.reconcile_interval_seconds = args.interval

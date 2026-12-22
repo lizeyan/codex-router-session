@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Optional
 
 
 def default_sock_path() -> str:
@@ -22,6 +23,12 @@ def default_db_path() -> Path:
         os.path.expanduser("~/.codex/router/state.sqlite"),
     )
     return Path(raw_path).expanduser()
+
+
+def default_thread_link_host_id() -> Optional[str]:
+    """返回拼接 codex://threads 深链的客户端 hostId（本地留空，Remote SSH 如 remote-ssh-discovered:devbox）。"""
+    raw_host = os.environ.get("CODEX_ROUTER_THREAD_HOST_ID", "").strip()
+    return raw_host or None
 
 
 @dataclass
@@ -78,3 +85,30 @@ class RouterConfig:
     auto_recovery_max_attempts: int = 2
     auto_recovery_backoff_seconds: float = 8.0
     auto_recovery_compact_timeout_seconds: float = 180.0
+    # 可点击会话深链的可选客户端 hostId（None=读取 router_meta 持久值；""=显式禁用 hostId 输出裸深链）
+    thread_link_host_id: Optional[str] = field(
+        default_factory=default_thread_link_host_id
+    )
+
+
+def resolve_thread_link_host_id(
+    config: RouterConfig, store: Optional[Any] = None
+) -> Optional[str]:
+    """解析当前生效的会话深链 hostId：显式配置/环境变量优先，其次复用 SQLite router_meta。"""
+    if config.thread_link_host_id is not None:
+        cleaned = config.thread_link_host_id.strip()
+        return cleaned or None
+    if store is not None:
+        saved = (store.get_meta("thread_link_host_id") or "").strip()
+        if saved:
+            return saved
+    return None
+
+
+def sync_thread_link_host_id(config: RouterConfig, store: Any) -> Optional[str]:
+    """当通过 CLI 或环境变量显式指定 thread_link_host_id 时，持久同步进 router_meta 供 MCP 子进程共享。"""
+    if config.thread_link_host_id is not None:
+        cleaned = config.thread_link_host_id.strip()
+        store.set_meta("thread_link_host_id", cleaned)
+        return cleaned or None
+    return resolve_thread_link_host_id(config, store)

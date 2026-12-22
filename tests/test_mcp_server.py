@@ -719,6 +719,126 @@ class RouterMcpServerTest(unittest.TestCase):
             fs_item["subagents"],
             {"active": 1, "total": 1, "active_names": ["Darwin"]},
         )
+        self.assertEqual(fs_item["thread_url"], "codex://threads/fs-session-0001")
+
+    def test_all_tools_emit_thread_urls_and_inherit_router_meta_host_id(self) -> None:
+        """全部 5 个 MCP 工具均输出规范深链，自动继承 router_meta.thread_link_host_id 且支持显式空串覆盖。"""
+        self.store.set_meta("thread_link_host_id", "remote-ssh-discovered:devbox")
+        self.store.record_event_if_not_cooled_down(
+            thread_id="target-busy-0001",
+            severity="P1",
+            event_type="silent_hang",
+            dedup_key="hang-url-1",
+            payload={"detail": "active 静默 11m"},
+        )
+        suffix = "?hostId=remote-ssh-discovered%3Adevbox"
+        fake_app = FakeAppClient(target_status="idle", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        # 1. sessions_list (recent & search)
+        list_recent = server.dispatch_tool("sessions_list", {"scope": "recent"})
+        recent_item = next(
+            item for item in list_recent["sessions"] if item["thread_id"] == "target-busy-0001"
+        )
+        self.assertEqual(recent_item["thread_url"], f"codex://threads/target-busy-0001{suffix}")
+
+        list_search = server.dispatch_tool("sessions_list", {"scope": "search", "query": "历史"})
+        self.assertEqual(
+            list_search["sessions"][0]["thread_url"],
+            f"codex://threads/hist-0001{suffix}",
+        )
+
+        # 2. session_detail
+        detail = server.dispatch_tool("session_detail", {"thread_id": "target-busy-0001"})
+        self.assertEqual(detail["thread_url"], f"codex://threads/target-busy-0001{suffix}")
+
+        # 3. session_dispatch（confirmation_required -> direct_turn_start & fork_shared）
+        cfm = server.dispatch_tool(
+            "session_dispatch",
+            {"thread_id": "target-busy-0001", "prompt": "核查配置"},
+        )
+        self.assertEqual(cfm["status"], "confirmation_required")
+        self.assertEqual(cfm["target_thread_url"], f"codex://threads/target-busy-0001{suffix}")
+
+        dispatched = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "核查配置",
+                "confirmation_token": cfm["confirmation_token"],
+                "chosen_strategy": "direct_turn_start",
+            },
+        )
+        self.assertEqual(dispatched["target_thread_url"], f"codex://threads/target-busy-0001{suffix}")
+        self.assertEqual(dispatched["result_thread_url"], f"codex://threads/target-busy-0001{suffix}")
+
+        cfm_fork = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "只读分叉排查",
+                "recommended_mode": "fork",
+                "fork_worktree": False,
+            },
+        )
+        forked = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "只读分叉排查",
+                "confirmation_token": cfm_fork["confirmation_token"],
+                "chosen_strategy": "fork_shared",
+            },
+        )
+        self.assertEqual(forked["source_thread_url"], f"codex://threads/target-busy-0001{suffix}")
+        self.assertEqual(forked["result_thread_url"], f"codex://threads/forked-thread-0001{suffix}")
+
+        # 4. session_create
+        created = server.dispatch_tool(
+            "session_create",
+            {"cwd": str(self.repo_dir), "prompt": "初始化校验", "name": "初始化校验会话"},
+        )
+        self.assertEqual(created["thread_url"], f"codex://threads/created-thread-0001{suffix}")
+
+        # 5. alerts_control（list / mute / unmute / ack）
+        alerts_list = server.dispatch_tool("alerts_control", {"action": "list"})
+        self.assertEqual(
+            alerts_list["alerts"][0]["thread_url"],
+            f"codex://threads/target-busy-0001{suffix}",
+        )
+        muted = server.dispatch_tool(
+            "alerts_control",
+            {"action": "mute", "thread_id": "target-busy-0001", "duration_minutes": 30},
+        )
+        self.assertEqual(muted["thread_url"], f"codex://threads/target-busy-0001{suffix}")
+        unmuted = server.dispatch_tool(
+            "alerts_control",
+            {"action": "unmute", "thread_id": "target-busy-0001"},
+        )
+        self.assertEqual(unmuted["thread_url"], f"codex://threads/target-busy-0001{suffix}")
+        acked = server.dispatch_tool(
+            "alerts_control",
+            {"action": "ack", "thread_id": "target-busy-0001"},
+        )
+        self.assertEqual(acked["thread_url"], f"codex://threads/target-busy-0001{suffix}")
+
+        # 显式设为空串时强制退回本机裸深链（不读 router_meta）
+        bare_cfg = RouterConfig(db_path=self.db_path, thread_link_host_id="")
+        bare_server = RouterMcpServer(
+            bare_cfg,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        bare_list = bare_server.dispatch_tool("sessions_list", {"scope": "recent"})
+        bare_item = next(
+            item for item in bare_list["sessions"] if item["thread_id"] == "target-busy-0001"
+        )
+        self.assertEqual(bare_item["thread_url"], "codex://threads/target-busy-0001")
 
 
 if __name__ == "__main__":
