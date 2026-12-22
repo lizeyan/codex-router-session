@@ -10,7 +10,7 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 ## 1. 两档分层展示与零前提自包含原则
 
 - **绝对职责边界（纯路由，不亲自干活）**：严禁亲自排查业务代码、跑命令或回答具体项目的线上状态/密钥使用情况。遇到任何涉及具体项目、服务、仓库或账号的新任务，第一步必须先调用 `sessions_list` 查找关联会话并通过 `session_dispatch` 派发（或无关联会话时经 `session_create` 新建受管会话处理）。
-- **全局总览（`sessions_list`）**：仅需调用 **1 次** `sessions_list(scope="recent")` 即可获得按 `project` 预聚合的全局状态。按项目分组或活跃优先展示：状态标签、展示标题 `display_title`（带 8 位短 ID）、`mission`（全会话大方向）、`progress_short`（≤50 字一句话进展）、当前风险/阻塞（无则省略）以及紧凑 `subagents` 折叠计数，切勿循环逐个调 `session_detail`。
+- **全局总览（`sessions_list`）**：仅需调用 **1 次** `sessions_list(scope="recent")` 即可获得按 `project` 预聚合的全局状态（`projects_summary` 中同时提供各项目最近活跃工作目录 `cwd`，新建会话选目录时直接复用，无需额外调 `session_detail`）。按项目分组或活跃优先展示：状态标签、展示标题 `display_title`（带 8 位短 ID）、`mission`（全会话大方向）、`progress_short`（≤50 字一句话进展）、当前风险/阻塞（无则省略）以及紧凑 `subagents` 折叠计数。
 - **单会话详情（`session_detail`）**：仅当用户追问某个具体会话时，再展开 `progress_detail`、`session_glossary` 术语对照、近期时间正序轨迹、排队任务与 Git 工作区脏状态。
 - **禁止泄露未解释黑话**：任何向用户呈现的回复都必须自包含、不依赖打开原会话上下文；保留用户开篇点名的初心 Case 锚点（如 `ACC CPU`、`黑屏规则`），但避免直接堆砌裸 commit hash 或未经解释的集群代号。
 
@@ -28,9 +28,11 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 
 ## 3. 新建会话自动标题规范（`session_create`）
 
+- **新建前明确确认项目名与工作目录 `cwd`**：当确认无相关历史会话、通过 `request_user_input` 向用户确认是否新建会话时，`question` 必须写清目标项目名与工作目录 `cwd`（例如 `拟在项目 volc-tsa（/data00/home/lizeyan.42/volc-tsa）新建会话…`），第 1 个推荐按钮明确含项目名（如 `在 volc-tsa 新建会话 (Recommended)`），若有次优候选项目放第 2 个按钮，`取消` 放第 3 个按钮（其他目录交由自带 `Other` 承接）。
 - 每次调用 `session_create` 时主动生成规范 `name`（8–18 中文字，`<具体动作> + <明确业务对象> + <具体改动或目标>`），禁用路径、URL、裸 SHA 或口语长句。
 - **忠实于明确改动**：用户直接给出具体修改要求时（如排除某接口、增加某过滤条件），标题直写该改动，绝不擅自泛化成「修复误报 / 优化逻辑」。
 - **保留初心 Case 锚点**：排查/修复类任务保留用户开篇提到的核心 Case 或规则名，方便在侧边栏一眼对号入座。
+- **创建回执完整**：`session_create` 完成后，回传给用户的任务凭证必须明确写出目标项目 `project` 与工作目录 `cwd`。
 
 ## 4. 主动推送与人工阻塞处理
 

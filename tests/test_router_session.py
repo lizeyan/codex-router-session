@@ -224,6 +224,19 @@ class RouterSessionManagerTest(unittest.TestCase):
         self.assertTrue(resume_calls[0]["config"]["features.default_mode_request_user_input"])
         self.assertNotIn("mcp_servers.codex_router.command", resume_calls[0]["config"])
 
+    def test_router_instructions_require_project_and_cwd_for_new_session_confirmation(self) -> None:
+        """新建会话确认卡片与回执必须明确项目名与 cwd，且复用 projects_summary 目录映射。"""
+        from codex_router.router_session import (
+            ROUTER_BASE_INSTRUCTIONS,
+            ROUTER_WORKSPACE_AGENTS_MD,
+        )
+
+        for text in (ROUTER_BASE_INSTRUCTIONS, ROUTER_WORKSPACE_AGENTS_MD):
+            self.assertIn("projects_summary", text)
+            self.assertIn("cwd", text)
+            self.assertIn("在 volc-tsa 新建会话 (Recommended)", text)
+            self.assertIn("project", text)
+
 
 if __name__ == "__main__":
     unittest.main()

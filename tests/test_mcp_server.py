@@ -364,6 +364,8 @@ class RouterMcpServerTest(unittest.TestCase):
         )
         self.assertEqual(create_res["status"], "created")
         self.assertEqual(create_res["title_source"], "router_auto")
+        self.assertEqual(create_res["project"], self.repo_dir.name)
+        self.assertEqual(create_res["cwd"], str(self.repo_dir))
         stored = self.store.get_session("created-thread-0001")
         assert stored is not None
         self.assertEqual(stored["title_source"], "router_auto")
@@ -652,6 +654,24 @@ class RouterMcpServerTest(unittest.TestCase):
             app_client_factory=lambda: FakeAppClient(target_cwd=str(self.repo_dir)),
             worktree_root=self.worktree_root,
         )
+        # 同项目写入一条更早活跃的旧会话（不同路径），验证 projects_summary.cwd 取最近活跃会话路径
+        self.store.upsert_session_facts(
+            thread_id="fs-session-older",
+            parent_thread_id=None,
+            name="旧 FaultScout 会话",
+            preview="旧会话",
+            cwd="/old/path/FaultScout",
+            git_branch="main",
+            source_kind="vscode",
+            status="idle",
+            active_flags=[],
+            active_turn_id=None,
+            has_unread=False,
+            last_activity_at=int(time.time()) - 3600,
+            consecutive_fails=0,
+            last_seen_item_id="i0",
+            facts={},
+        )
         responses = run_stdio_exchange(
             server,
             [
@@ -674,7 +694,14 @@ class RouterMcpServerTest(unittest.TestCase):
         )
         payload = json.loads(responses[1]["result"]["content"][0]["text"])
         self.assertIn("projects_summary", payload)
-        self.assertEqual(payload["projects_summary"]["FaultScout"], {"total": 1, "active": 0})
+        self.assertEqual(
+            payload["projects_summary"]["FaultScout"],
+            {
+                "total": 2,
+                "active": 0,
+                "cwd": "/data00/home/user/.codex/worktrees/65cb/FaultScout",
+            },
+        )
         fs_item = next(
             item for item in payload["sessions"] if item["thread_id"] == "fs-session-0001"
         )

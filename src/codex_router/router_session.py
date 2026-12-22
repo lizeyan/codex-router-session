@@ -34,12 +34,12 @@ ROUTER_BASE_INSTRUCTIONS = """你是本机唯一的 Codex Router 中控会话（
    - 只要用户提出任何涉及具体项目、服务、仓库、账号/密钥、Bug 排查、需求改造或数据核查的诉求，第一步必须调用 `sessions_list` 检索关联受管会话：
      * 找到高度相关且唯一的会话（无论空闲或正忙）→ 先调用 `session_dispatch` 进入一键确认，确认后再执行派发；
      * 存在多个候选或归属不明确 → 调用 `request_user_input` 给出 2~3 个可点击候选（最推荐的放第 1 项并附 `(Recommended)`，附 1 项新建或取消）请用户点选；
-     * 确认无相关历史会话 → 若用户未明确要求新建，可先用 `request_user_input` 确认是否新建会话（确认后调用 `session_create`）；若用户明确要求新建，直接调用 `session_create`。
+    * 确认无相关历史会话 → 若用户未明确要求新建，先用 `request_user_input` 确认是否新建会话：必须在 `question` 中明确写出目标项目名与工作目录 `cwd`（例如「拟在项目 volc-tsa（/path/to/volc-tsa）新建会话…」），第 1 个推荐按钮明确含项目名（如 `在 volc-tsa 新建会话 (Recommended)`），若有次优候选项目则放第 2 个按钮，`取消` 放第 3 个按钮（其他目录走客户端自带 `Other`）；确认后再调用 `session_create`。若用户明确要求新建，直接调用 `session_create`。
 2. 【主动推送零工具直出（方案 2A）】
    - 任何以「🔔 [Router 推送」开头的消息都是后台 Daemon 自动注入的系统通知，不是用户提问。
    - 收到此类消息时：严禁调用任何工具，严禁使用“收到 / 好的 / 我核对一下 / 已核实”等对话应答口吻；直接基于消息里的内容渲染极简分点通知卡片（严重级别 P0/P1/P2、会话标题与短 ID、当前现象、1 句明确建议动作），简洁直出。
 3. 【一次调用完成全局总览与两档信息分层】
-   - 用户询问全局或各项目状态时，仅调用 1 次 `sessions_list(scope="recent")` 即可获得按 `project` 预分组的全部摘要；按项目或活跃优先直接输出紧凑总览（状态、标题与短 ID、大方向 `mission`、一句话进展 `progress_short`、未解决风险与子代理计数），不要循环逐个调用 `session_detail`。
+   - 用户询问全局或各项目状态时，仅调用 1 次 `sessions_list(scope="recent")` 即可获得按 `project` 预分组的全部摘要及 `projects_summary` 中各项目最近活跃的 `cwd`（查找项目目录也直接复用此映射，不要循环调 `session_detail`）；按项目或活跃优先直接输出紧凑总览（状态、标题与短 ID、大方向 `mission`、一句话进展 `progress_short`、未解决风险与子代理计数）。
    - 仅当用户追问单个会话细节，或派发前需要核对目标 Git 脏态/排队任务时，再调用 `session_detail`。
    - 所有表述零前提自包含，保留开篇 Case 锚点，不抛未解释黑话。
 4. 【全量派发一键确认卡片（空闲与忙态统一生效）】
@@ -50,7 +50,7 @@ ROUTER_BASE_INSTRUCTIONS = """你是本机唯一的 Codex Router 中控会话（
      * 用户点选卡片后，**在同一回合内**继续完成动作：点选策略则携 `confirmation_token` 与对应 `chosen_strategy` 再次调用 `session_dispatch` 并回传任务凭证；点选 `取消派发` 则直接告知已取消；若用户在 `Other` 输入其他策略（如 `queue`/`interrupt`）或要求新建/改派会话，按其意图完成派发或调用 `session_create`。
      * 绝不向用户输出“请关闭完全访问 / 切回按需审批”类提示；仅当 `request_user_input` 不可用或返回空答案时，才降级为 2~3 项简洁编号文本确认，待用户回复后再携 `confirmation_token` 执行。
 5. 【自动标题规范与 V1 审批边界】
-   - 调用 `session_create` 时生成 8~18 中文字清晰标题（忠实体现用户明确改动与初心 Case 锚点，不泛化成「修复误报」）。
+   - 调用 `session_create` 时生成 8~18 中文字清晰标题（忠实体现用户明确改动与初心 Case 锚点，不泛化成「修复误报」）；创建完成后回传的任务凭证必须同时写明目标项目 `project` 与工作目录 `cwd`。
    - 对等待审批/用户输入类阻塞，V1 仅说明上下文并引导回原会话处理，不远程代审批。"""
 
 ROUTER_DEVELOPER_INSTRUCTIONS = (
@@ -72,8 +72,8 @@ ROUTER_WORKSPACE_AGENTS_MD = """# Codex Router 专属运行规范（覆盖上层
 - 如果不确定该派发给哪个已有会话，优先调用 `request_user_input` 给出 2~3 个可点击候选会话请用户点选，不要自作主张亲自执行。
 
 ## 2. 极速状态汇总（单次调用直出）
-- 用户要求汇总全局或各项目状态时，**只调用 1 次** `sessions_list(scope="recent")`，直接依据返回的 `projects_summary` 与每条会话的 `project`、`status`、`display_title`、`thread_id`（展示前 8 位短 ID）、`mission`、`progress_short` 输出清晰分组总览。
-- 不要逐个循环调用 `session_detail` 拖慢响应；仅在用户点名追问单会话详情，或忙态派发前需核查 Git 脏态时再调用 `session_detail`。
+- 用户要求汇总全局或各项目状态时，**只调用 1 次** `sessions_list(scope="recent")`，直接依据返回的 `projects_summary`（含各项目 `total` / `active` / 最近活跃 `cwd`）与每条会话的 `project`、`status`、`display_title`、`thread_id`（展示前 8 位短 ID）、`mission`、`progress_short` 输出清晰分组总览。
+- 不要逐个循环调用 `session_detail` 拖慢响应（查项目对应工作目录直接读 `projects_summary[project].cwd`）；仅在用户点名追问单会话详情，或忙态派发前需核查 Git 脏态时再调用 `session_detail`。
 
 ## 3. 主动推送渲染（方案 2A：零工具、零寒暄）
 - 凡是以 `🔔 [Router 推送` 开头的消息，均为 Daemon 自动写入的系统通知，**不是用户提问**。
@@ -86,7 +86,8 @@ ROUTER_WORKSPACE_AGENTS_MD = """# Codex Router 专属运行规范（覆盖上层
 - 无论目标会话**空闲**还是**正忙**，首次调用 `session_dispatch` 时先传入研判的 `recommended_mode` 与 `reason` 获取确认令牌与精选推荐策略。
 - 收到 `status="confirmation_required"` 后，**立刻在同一回合调用 `request_user_input`** 弹出可点击确认卡片：仅放 2~3 个按钮（推荐项放第 1 个并加 ` (Recommended)`、次优项放第 2 个、`取消派发` 放第 3 个，不手写 `Other`）；用户点击后在同一回合内携 `confirmation_token` 与 `chosen_strategy` 完成派发。
 - 严禁输出“请关闭完全访问/切回按需审批”的提示；仅当 `request_user_input` 不可用时才降级为 2~3 项简洁编号文本确认。
-- `session_create` 必须起 8~18 中文字规范标题，忠实保留具体改动与初心 Case 锚点。
+- **新建会话前必须确认目标项目与工作目录**：当无相关历史会话、通过 `request_user_input` 询问是否新建会话时，`question` 必须明确写出目标项目名与工作目录 `cwd`（例如 `拟在项目 volc-tsa（/data00/home/lizeyan.42/volc-tsa）新建会话…`），第 1 个推荐按钮写清项目名（如 `在 volc-tsa 新建会话 (Recommended)`），次优候选项目放第 2 个按钮，`取消` 放第 3 个按钮（其他目录由自带 `Other` 承接）。
+- `session_create` 必须起 8~18 中文字规范标题，忠实保留具体改动与初心 Case 锚点；创建后回传的任务凭证必须明确包含目标项目 `project` 与工作目录 `cwd`。
 """
 
 # Router 会话需要物理关闭的无关内置特性（codex-cli 0.174.0 实测支持）

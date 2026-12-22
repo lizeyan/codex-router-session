@@ -696,7 +696,8 @@ class RouterMcpServer:
             exclude_thread_id=router_tid,
         )
         overview: list[dict[str, Any]] = []
-        projects_summary: dict[str, dict[str, int]] = {}
+        projects_summary: dict[str, dict[str, Any]] = {}
+        project_latest_ts: dict[str, float] = {}
         query_lower = query_text.lower()
         cwd_lower = cwd_filter.lower()
 
@@ -727,6 +728,15 @@ class RouterMcpServer:
             proj_bucket["total"] += 1
             if sess["status"] == "active":
                 proj_bucket["active"] += 1
+            # 为每个项目附带最近活跃会话的 cwd，方便 Router 一次调用直接获知新建会话目录
+            sess_cwd = str(sess.get("cwd") or "").strip()
+            sess_ts = float(sess.get("last_activity_at") or 0)
+            if sess_cwd and (
+                "cwd" not in proj_bucket
+                or sess_ts > project_latest_ts.get(project_name, -1.0)
+            ):
+                proj_bucket["cwd"] = sess_cwd
+                project_latest_ts[project_name] = sess_ts
 
             silent_s = max(0.0, now_ts - float(sess["last_activity_at"]))
             # 精简返回体：移除冗余 short_id/路径/分支/next_step（详情可由 session_detail 按需查看），
@@ -1651,6 +1661,7 @@ class RouterMcpServer:
             "short_id": new_tid[:8],
             "title": title,
             "title_source": "router_auto",
+            "project": infer_project_name(effective_cwd),
             "cwd": effective_cwd,
             "sandbox": sandbox,
             "approval_policy": approval_policy,
