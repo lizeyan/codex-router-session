@@ -374,6 +374,7 @@ class RouterMcpServerTest(unittest.TestCase):
         )
         self.assertTrue(detail_res["git_workspace"]["is_git_repo"])
         self.assertTrue(detail_res["git_workspace"]["dirty"])
+        self.assertIn("auto_recovery", detail_res)
 
         self.store.record_event_if_not_cooled_down(
             thread_id="target-busy-0001",

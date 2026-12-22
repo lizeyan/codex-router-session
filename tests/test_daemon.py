@@ -213,9 +213,12 @@ class RouterDaemonTest(unittest.TestCase):
         parent_events = self.store.list_events(thread_id="parent-top-0001")
         self.assertEqual(parent_events, [])
 
-        # 若顶层主会话自身发生 P0 硬异常，则立即建档并推送
+        # 若顶层主会话自身发生不可自动恢复的 Tier 4 硬异常，则立即建档并推送 P0
         fake_client.parent_turn_status = "failed"
-        fake_client.parent_turn_error = {"code": "contextWindowExceeded"}
+        fake_client.parent_turn_error = {
+            "codexErrorInfo": "usageLimitExceeded",
+            "message": "quota exceeded",
+        }
         stats_p0 = daemon.reconcile_once(run_summarizer=False)
         self.assertEqual(stats_p0["events_created"], 1)
         self.assertEqual(stats_p0["push_result"]["action"], "pushed")

@@ -73,3 +73,8 @@ class RouterConfig:
     # 在 Default Mode 下开启原生 request_user_input 可点击确认卡片，不受 Desktop「完全访问」覆盖影响
     router_enable_request_user_input: bool = True
     keep_router_subscribed: bool = True
+    # v1.4：简单可恢复报错自动修复/自动继续配置（同类错误最多连续尝试 2 次，失败再升级 P0）
+    enable_auto_recovery: bool = True
+    auto_recovery_max_attempts: int = 2
+    auto_recovery_backoff_seconds: float = 8.0
+    auto_recovery_compact_timeout_seconds: float = 180.0

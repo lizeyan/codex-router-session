@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-SCHEMA_VERSION = "1.2"
+SCHEMA_VERSION = "1.4"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS router_meta (
@@ -84,6 +84,22 @@ CREATE TABLE IF NOT EXISTS dispatch_audit (
     status             TEXT NOT NULL,
     detail_json        TEXT NOT NULL DEFAULT '{}',
     created_at         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_recovery (
+    thread_id              TEXT PRIMARY KEY,
+    error_class            TEXT NOT NULL,
+    attempts               INTEGER NOT NULL DEFAULT 0,
+    chain_attempts         INTEGER NOT NULL DEFAULT 0,
+    phase                  TEXT NOT NULL DEFAULT 'idle',
+    last_failed_turn_id    TEXT,
+    last_recovery_turn_id  TEXT,
+    last_action            TEXT,
+    phase_started_at       INTEGER NOT NULL,
+    next_retry_at          REAL,
+    last_error_summary     TEXT,
+    history_json           TEXT NOT NULL DEFAULT '[]',
+    updated_at             INTEGER NOT NULL
 );
 """
 
@@ -779,6 +795,125 @@ class RouterStore:
                 )
             return cursor.rowcount
 
+    def has_hard_error_event_for_turn(self, thread_id: str, turn_id: str) -> bool:
+        """检查指定失败回合是否已在历史事件表生成过 P0，用于冷启动防误重试历史失败会话。"""
+        if not turn_id:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM session_events
+                WHERE thread_id = ?
+                  AND event_type = 'hard_error'
+                  AND dedup_key LIKE ?
+                  AND state != 'cancelled'
+                LIMIT 1
+                """,
+                (thread_id, f"%:{turn_id}"),
+            ).fetchone()
+            return row is not None
+
+    # ---------- session_recovery ----------
+
+    def get_recovery_state(self, thread_id: str) -> Optional[dict[str, Any]]:
+        """读取指定会话的自动修复持久化状态与近期尝试审计轨迹。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM session_recovery WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            return self._row_to_recovery(row) if row is not None else None
+
+    def upsert_recovery_state(
+        self,
+        thread_id: str,
+        *,
+        error_class: str,
+        attempts: int,
+        chain_attempts: int,
+        phase: str,
+        last_failed_turn_id: Optional[str],
+        last_recovery_turn_id: Optional[str],
+        last_action: Optional[str],
+        phase_started_at: int,
+        next_retry_at: Optional[float],
+        last_error_summary: Optional[str],
+        history: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """写入或更新会话自动修复状态机记录，保证 Daemon 重启后不丢失 2 次上限计数。"""
+        now_ts = int(time.time())
+        # 仅保留最近 12 条审计记录，防止长期运行导致字段膨胀
+        trimmed_history = history[-12:]
+        history_json = json.dumps(trimmed_history, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO session_recovery (
+                    thread_id, error_class, attempts, chain_attempts, phase,
+                    last_failed_turn_id, last_recovery_turn_id, last_action,
+                    phase_started_at, next_retry_at, last_error_summary,
+                    history_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    error_class           = excluded.error_class,
+                    attempts              = excluded.attempts,
+                    chain_attempts        = excluded.chain_attempts,
+                    phase                 = excluded.phase,
+                    last_failed_turn_id   = excluded.last_failed_turn_id,
+                    last_recovery_turn_id = excluded.last_recovery_turn_id,
+                    last_action           = excluded.last_action,
+                    phase_started_at      = excluded.phase_started_at,
+                    next_retry_at         = excluded.next_retry_at,
+                    last_error_summary    = excluded.last_error_summary,
+                    history_json          = excluded.history_json,
+                    updated_at            = excluded.updated_at
+                """,
+                (
+                    thread_id,
+                    error_class,
+                    attempts,
+                    chain_attempts,
+                    phase,
+                    last_failed_turn_id,
+                    last_recovery_turn_id,
+                    last_action,
+                    phase_started_at,
+                    next_retry_at,
+                    last_error_summary,
+                    history_json,
+                    now_ts,
+                ),
+            )
+        return {
+            "thread_id": thread_id,
+            "error_class": error_class,
+            "attempts": attempts,
+            "chain_attempts": chain_attempts,
+            "phase": phase,
+            "last_failed_turn_id": last_failed_turn_id,
+            "last_recovery_turn_id": last_recovery_turn_id,
+            "last_action": last_action,
+            "phase_started_at": phase_started_at,
+            "next_retry_at": next_retry_at,
+            "last_error_summary": last_error_summary,
+            "history": trimmed_history,
+            "updated_at": now_ts,
+        }
+
+    def next_recovery_retry_at(self) -> Optional[float]:
+        """返回所有处于退避等待（backoff）状态会话中最早到期的重试时间戳。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT MIN(next_retry_at) AS earliest
+                FROM session_recovery
+                WHERE phase = 'backoff' AND next_retry_at IS NOT NULL
+                """
+            ).fetchone()
+            if row is None or row["earliest"] is None:
+                return None
+            return float(row["earliest"])
+
     # ---------- dispatch_audit ----------
 
     def record_dispatch_audit(
@@ -871,4 +1006,23 @@ class RouterStore:
             "state": row["state"],
             "created_at": int(row["created_at"]),
             "pushed_at": row["pushed_at"],
+        }
+
+    @staticmethod
+    def _row_to_recovery(row: sqlite3.Row) -> dict[str, Any]:
+        """将会话自动修复持久化行转换为字典结构。"""
+        return {
+            "thread_id": row["thread_id"],
+            "error_class": row["error_class"],
+            "attempts": int(row["attempts"]),
+            "chain_attempts": int(row["chain_attempts"]),
+            "phase": row["phase"],
+            "last_failed_turn_id": row["last_failed_turn_id"],
+            "last_recovery_turn_id": row["last_recovery_turn_id"],
+            "last_action": row["last_action"],
+            "phase_started_at": int(row["phase_started_at"]),
+            "next_retry_at": row["next_retry_at"],
+            "last_error_summary": row["last_error_summary"],
+            "history": json.loads(row["history_json"] or "[]"),
+            "updated_at": int(row["updated_at"]),
         }

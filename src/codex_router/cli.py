@@ -75,6 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="禁用空闲 turn/start 主动推送（事件仍记录在 SQLite 供手动查询）",
     )
     daemon_cmd.add_argument(
+        "--no-auto-recovery",
+        action="store_true",
+        help="禁用可恢复报错的自动继续/压缩修复（遇报错直接记录并推送 P0）",
+    )
+    daemon_cmd.add_argument(
         "--exclude-prefix",
         action="append",
         default=[],
@@ -327,6 +332,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config.reconcile_interval_seconds = args.interval
         config.enable_summarizer = not args.no_summarize
         config.enable_proactive_push = not args.no_push
+        config.enable_auto_recovery = not args.no_auto_recovery
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
         daemon = RouterDaemon(config)
 
@@ -341,6 +347,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "sync-once":
         config.enable_summarizer = not args.no_summarize
         config.enable_proactive_push = bool(args.push)
+        config.enable_auto_recovery = False
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
         daemon = RouterDaemon(config)
         try:
@@ -348,6 +355,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             stats = daemon.reconcile_once(
                 run_summarizer=not args.no_summarize,
                 run_pusher=bool(args.push),
+                run_recovery=False,
                 ensure_router_sub=False,
                 max_summaries_per_cycle=args.max_summaries,
             )

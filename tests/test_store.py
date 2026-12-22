@@ -187,6 +187,35 @@ class RouterStoreTest(unittest.TestCase):
         self.assertEqual(acked_count, 2)
         self.assertEqual(self.store.list_events(thread_id=tid), [])
 
+    def test_recovery_state_persistence_and_next_retry_at(self) -> None:
+        """验证 session_recovery 持久化读写、历史长度裁剪与最早退避到期查询。"""
+        tid = "rec-session-0001"
+        self.assertIsNone(self.store.get_recovery_state(tid))
+        self.assertIsNone(self.store.next_recovery_retry_at())
+
+        long_history = [{"ts": i, "event": "dispatched_continue"} for i in range(20)]
+        saved = self.store.upsert_recovery_state(
+            tid,
+            error_class="sensitive_content",
+            attempts=1,
+            chain_attempts=1,
+            phase="backoff",
+            last_failed_turn_id="turn-1",
+            last_recovery_turn_id=None,
+            last_action="direct_continue",
+            phase_started_at=1000,
+            next_retry_at=1010.5,
+            last_error_summary="sensitive",
+            history=long_history,
+        )
+        self.assertEqual(len(saved["history"]), 12)
+        self.assertEqual(self.store.next_recovery_retry_at(), 1010.5)
+
+        loaded = self.store.get_recovery_state(tid)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["attempts"], 1)
+        self.assertEqual(loaded["error_class"], "sensitive_content")
+
 
 if __name__ == "__main__":
     unittest.main()

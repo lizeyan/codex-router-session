@@ -887,6 +887,7 @@ class RouterMcpServer:
 
         git_workspace = inspect_git_workspace(cwd_path)
         open_alerts = self.store.list_events(thread_id=resolved_tid)
+        auto_recovery = self.store.get_recovery_state(resolved_tid)
 
         return {
             "thread_id": resolved_tid,
@@ -897,6 +898,7 @@ class RouterMcpServer:
             "queued_tasks": live_queue,
             "recent_turns_chronological": live_turns_chronological,
             "open_alerts": open_alerts,
+            "auto_recovery": auto_recovery,
             "app_server_warning": app_server_error,
         }
 

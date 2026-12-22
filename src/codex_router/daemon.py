@@ -23,6 +23,7 @@ from codex_router.extractor import (
     inspect_thread_facts,
 )
 from codex_router.pusher import ProactivePusher
+from codex_router.recovery import AutoRecoveryManager
 from codex_router.router_session import RouterSessionManager
 from codex_router.store import RouterStore
 from codex_router.summarizer import SessionSummarizer
@@ -42,6 +43,7 @@ class RouterDaemon:
         summarizer: Optional[SessionSummarizer] = None,
         router_manager: Optional[RouterSessionManager] = None,
         pusher: Optional[ProactivePusher] = None,
+        recovery_manager: Optional[AutoRecoveryManager] = None,
     ) -> None:
         self.config = config
         self.store = store or RouterStore(config.db_path)
@@ -61,6 +63,9 @@ class RouterDaemon:
         self.pusher = pusher or ProactivePusher(
             self.client, self.store, self.config, self.router_manager
         )
+        self.recovery_manager = recovery_manager or AutoRecoveryManager(
+            self.client, self.store, self.config
+        )
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -69,6 +74,8 @@ class RouterDaemon:
         self._router_subscribed_tid: Optional[str] = None
         # 缓存已识别的 ephemeral 临时线程（如轻量摘要线程），避免每轮对账重复全量 thread/read 拖慢主循环
         self._known_ephemeral_ids: set[str] = set()
+        # 标记冷启动首轮扫描是否完成，避免启动瞬间对历史陈旧失败回合误触发自动继续
+        self._baseline_initialized = False
 
     def _is_excluded(self, thread_obj: dict[str, Any]) -> bool:
         """判定是否应硬排除（ephemeral 临时线程、Router 会话自身、配置排除前缀）。"""
@@ -156,6 +163,7 @@ class RouterDaemon:
         *,
         run_summarizer: Optional[bool] = None,
         run_pusher: Optional[bool] = None,
+        run_recovery: Optional[bool] = None,
         ensure_router_sub: Optional[bool] = None,
         max_summaries_per_cycle: int = 4,
     ) -> dict[str, Any]:
@@ -169,11 +177,16 @@ class RouterDaemon:
         should_push = (
             self.config.enable_proactive_push if run_pusher is None else run_pusher
         )
+        should_recover = (
+            self.config.enable_auto_recovery if run_recovery is None else run_recovery
+        )
         should_keep_router_sub = (
             self.config.keep_router_subscribed
             if ensure_router_sub is None
             else ensure_router_sub
         )
+        is_baseline_scan = not self._baseline_initialized
+        bound_router_tid = self.store.get_meta("router_thread_id")
 
         loaded_ids = list(
             self.client.request("thread/loaded/list", {}).get("data") or []
@@ -183,7 +196,6 @@ class RouterDaemon:
         # 仅对 Router 线程自身保持常驻订阅，防止被卸载后桌面端以默认 Coding Agent 配置重建；
         # 绝不对任何业务会话调用 thread/resume
         if should_keep_router_sub:
-            bound_router_tid = self.store.get_meta("router_thread_id")
             if bound_router_tid and (
                 self._router_subscribed_tid != bound_router_tid
                 or bound_router_tid not in loaded_set
@@ -248,6 +260,7 @@ class RouterDaemon:
         managed_count = 0
         events_created = 0
         summaries_refreshed = 0
+        recoveries_triggered = 0
 
         for thread_obj in top_level:
             thread_id = thread_obj["id"]
@@ -349,9 +362,38 @@ class RouterDaemon:
             )
             managed_count += 1
 
+            recovery_res = {
+                "suppress_hard_error_p0": False,
+                "suppress_milestone": False,
+                "p0_override_detail": None,
+                "synthetic_p0_detail": None,
+                "action_taken": None,
+            }
+            if should_recover:
+                recovery_res = self.recovery_manager.evaluate_thread(
+                    facts,
+                    now_ts=now_ts,
+                    router_thread_id=bound_router_tid,
+                    baseline_scan=is_baseline_scan,
+                )
+                if recovery_res.get("action_taken") in (
+                    "direct_continue",
+                    "compact_started",
+                    "compact_continue_sent",
+                ):
+                    recoveries_triggered += 1
+
             # 写入冷却去重后的异常告警与阶段完成里程碑事件
             thread_events_created = 0
+            hard_error_emitted = False
             for anom in facts["anomalies"]:
+                if anom["kind"] == "hard_error" and recovery_res["suppress_hard_error_p0"]:
+                    continue
+                detail_text = anom["detail"]
+                if anom["kind"] == "hard_error":
+                    hard_error_emitted = True
+                    if recovery_res.get("p0_override_detail"):
+                        detail_text = str(recovery_res["p0_override_detail"])
                 dedup_key = f"{thread_id}:{anom['kind']}:{anom.get('signature', '')}"
                 # 绑定具体失败 turn_id 的 P0 硬异常仅告警一次，避免未处理会话每 15 分钟整夜重复刷屏
                 cooldown = (
@@ -367,9 +409,28 @@ class RouterDaemon:
                     payload={
                         "short_id": thread_id[:8],
                         "name": facts.get("name"),
-                        "detail": anom["detail"],
+                        "detail": detail_text,
                     },
                     cooldown_seconds=cooldown,
+                )
+                if created is not None:
+                    events_created += 1
+                    thread_events_created += 1
+
+            # 当压缩超时或压缩后第二阶段续跑 RPC 失败时，原回合已无 hard_error，需补发合成 P0
+            if not hard_error_emitted and recovery_res.get("synthetic_p0_detail"):
+                synth_key = f"{thread_id}:hard_error:recovery_failed:{facts.get('latest_turn_id') or 'none'}"
+                created = self.store.record_event_if_not_cooled_down(
+                    thread_id=thread_id,
+                    severity="P0",
+                    event_type="hard_error",
+                    dedup_key=synth_key,
+                    payload={
+                        "short_id": thread_id[:8],
+                        "name": facts.get("name"),
+                        "detail": str(recovery_res["synthetic_p0_detail"]),
+                    },
+                    cooldown_seconds=None,
                 )
                 if created is not None:
                     events_created += 1
@@ -378,7 +439,11 @@ class RouterDaemon:
             completed_transition = (
                 diff["prev_status"] == "active" and diff["new_status"] == "idle"
             )
-            if completed_transition and not facts["anomalies"]:
+            if (
+                completed_transition
+                and not facts["anomalies"]
+                and not recovery_res["suppress_milestone"]
+            ):
                 milestone = self.store.record_event_if_not_cooled_down(
                     thread_id=thread_id,
                     severity="P2",
@@ -426,6 +491,7 @@ class RouterDaemon:
         if should_push:
             push_result = self.pusher.flush_pending_events()
 
+        self._baseline_initialized = True
         elapsed_ms = round((time.perf_counter() - start_clock) * 1000.0, 1)
         return {
             "elapsed_ms": elapsed_ms,
@@ -433,6 +499,7 @@ class RouterDaemon:
             "managed_sessions": managed_count,
             "events_created": events_created,
             "summaries_refreshed": summaries_refreshed,
+            "recoveries_triggered": recoveries_triggered,
             "push_result": push_result,
         }
 
@@ -456,14 +523,22 @@ class RouterDaemon:
                 stats = self.reconcile_once()
                 pushed_count = (stats.get("push_result") or {}).get("pushed_count", 0)
                 LOGGER.info(
-                    "对账完成: managed=%d events=%d summaries=%d pushed=%d elapsed=%.1fms",
+                    "对账完成: managed=%d events=%d summaries=%d recoveries=%d pushed=%d elapsed=%.1fms",
                     stats["managed_sessions"],
                     stats["events_created"],
                     stats["summaries_refreshed"],
+                    stats["recoveries_triggered"],
                     pushed_count,
                     stats["elapsed_ms"],
                 )
-                self._wake_event.wait(timeout=self.config.reconcile_interval_seconds)
+                wait_timeout = self.config.reconcile_interval_seconds
+                if self.config.enable_auto_recovery:
+                    next_retry_at = self.store.next_recovery_retry_at()
+                    if next_retry_at is not None:
+                        wait_timeout = min(
+                            wait_timeout, max(1.0, next_retry_at - time.time())
+                        )
+                self._wake_event.wait(timeout=wait_timeout)
                 self._wake_event.clear()
             except Exception as exc:
                 LOGGER.warning("Daemon 循环异常，%.1fs 后重试: %s", backoff_s, exc)
