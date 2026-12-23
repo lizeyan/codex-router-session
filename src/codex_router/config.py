@@ -89,6 +89,8 @@ class RouterConfig:
     # 在 Default Mode 下开启原生 request_user_input 可点击确认卡片，不受 Desktop「完全访问」覆盖影响
     router_enable_request_user_input: bool = True
     keep_router_subscribed: bool = True
+    # 源码变更后在 Router 空闲时自动推进 CODEX_ROUTER_MCP_REV 并触发 app-server 重启旧 MCP 子进程
+    auto_reload_mcp_on_code_change: bool = True
     # v1.4：简单可恢复报错自动修复/自动继续配置（同类错误最多连续尝试 2 次，失败再升级 P0）
     enable_auto_recovery: bool = True
     auto_recovery_max_attempts: int = 2

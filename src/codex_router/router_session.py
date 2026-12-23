@@ -128,6 +128,10 @@ DEFAULT_KEEP_PLUGIN_IDS: tuple[str, ...] = (
     "visualize@openai-bundled",
 )
 
+# app-server 托管的 MCP 服务名与版本戳环境变量键（仅靠 bare reload 不会重启配置未变的常驻子进程）
+MCP_SERVER_NAME = "codex_router"
+MCP_REV_ENV_KEY = "CODEX_ROUTER_MCP_REV"
+
 
 def ensure_router_workspace_agents_md(router_cwd: Path) -> Path:
     """在 Router 专用工作目录落盘最深层 AGENTS.md，跨 thread/resume 稳定覆盖全局编程规范。"""
@@ -150,6 +154,24 @@ def router_instructions_fingerprint() -> str:
     ):
         digest.update(block.encode("utf-8"))
         digest.update(b"\x00")
+    return digest.hexdigest()[:16]
+
+
+def mcp_code_fingerprint(package_dir: Optional[Path] = None) -> str:
+    """计算 codex_router Python 源码目录的内容短指纹，无 git 依赖且同时兼容源码树与 wheel 安装。"""
+    root = Path(package_dir) if package_dir is not None else Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    if root.exists():
+        for py_file in sorted(root.rglob("*.py")):
+            try:
+                rel_path = py_file.relative_to(root).as_posix()
+                content = py_file.read_bytes()
+            except OSError:
+                continue
+            digest.update(rel_path.encode("utf-8"))
+            digest.update(b"\x00")
+            digest.update(content)
+            digest.update(b"\x00")
     return digest.hexdigest()[:16]
 
 
@@ -310,6 +332,106 @@ class RouterSessionManager:
             self._store.get_meta("router_instructions_sync")
             != self._instructions_sync_token(thread_id)
         )
+
+    def needs_mcp_reload(self, *, fingerprint: Optional[str] = None) -> bool:
+        """判断当前源码指纹是否与上次成功刷新 MCP 子进程时记录的指纹不同。"""
+        target_fp = fingerprint or mcp_code_fingerprint()
+        return self._store.get_meta("mcp_code_fingerprint") != target_fp
+
+    def sync_mcp_server_if_needed(
+        self,
+        thread_id: Optional[str] = None,
+        *,
+        current_status: Optional[str] = None,
+        fingerprint: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """当 codex_router 源码变化且 Router 空闲时，推进 MCP 版本环境变量并触发 app-server 重建子进程。
+
+        app-server 仅在 MCP 配置（含 env）发生变化时才会销毁并重建既有线程的长驻 MCP 子进程；
+        为避免在仅使用插件 .mcp.json 的环境中写入残缺配置块，仅当 config.toml 已声明
+        mcp_servers.codex_router.command 时才调用 config/batchWrite 更新 CODEX_ROUTER_MCP_REV。
+        """
+        target_fp = fingerprint or mcp_code_fingerprint()
+        if self._store.get_meta("mcp_code_fingerprint") == target_fp:
+            return {
+                "reloaded": False,
+                "reason": "up_to_date",
+                "fingerprint": target_fp,
+                "config_updated": False,
+            }
+
+        if thread_id:
+            status_type = current_status
+            if status_type is None:
+                try:
+                    read_resp = self._client.request(
+                        "thread/read",
+                        {"threadId": thread_id, "includeTurns": False},
+                        timeout=10.0,
+                    )
+                    status_type = str(
+                        ((read_resp.get("thread") or {}).get("status") or {}).get("type")
+                        or "notLoaded"
+                    )
+                except RpcError as exc:
+                    LOGGER.warning("刷新 MCP 前探活 Router 会话状态失败: %s (%s)", thread_id, exc)
+                    return {
+                        "reloaded": False,
+                        "reason": "rpc_error",
+                        "error": str(exc),
+                        "fingerprint": target_fp,
+                        "config_updated": False,
+                    }
+            # Router 正在执行用户对话或卡片动作时绝不重启 MCP，等其回落空闲后再刷新
+            if status_type == "active":
+                return {
+                    "reloaded": False,
+                    "reason": "router_busy",
+                    "fingerprint": target_fp,
+                    "config_updated": False,
+                }
+
+        config_updated = False
+        try:
+            cfg_resp = self._client.request("config/read", {}, timeout=10.0)
+            mcp_servers = ((cfg_resp or {}).get("config") or {}).get("mcp_servers") or {}
+            entry = mcp_servers.get(MCP_SERVER_NAME)
+            if isinstance(entry, dict) and entry.get("command"):
+                current_rev = str((entry.get("env") or {}).get(MCP_REV_ENV_KEY) or "")
+                if current_rev != target_fp:
+                    self._client.request(
+                        "config/batchWrite",
+                        {
+                            "edits": [
+                                {
+                                    "keyPath": f"mcp_servers.{MCP_SERVER_NAME}.env.{MCP_REV_ENV_KEY}",
+                                    "value": target_fp,
+                                    "mergeStrategy": "replace",
+                                }
+                            ],
+                            "reloadUserConfig": True,
+                        },
+                        timeout=15.0,
+                    )
+                    config_updated = True
+            self._client.request("config/mcpServer/reload", None, timeout=20.0)
+        except RpcError as exc:
+            LOGGER.warning("自动刷新 codex_router MCP 失败，温和降级: %s", exc)
+            return {
+                "reloaded": False,
+                "reason": "rpc_error",
+                "error": str(exc),
+                "fingerprint": target_fp,
+                "config_updated": config_updated,
+            }
+
+        self._store.set_meta("mcp_code_fingerprint", target_fp)
+        return {
+            "reloaded": True,
+            "reason": "reloaded",
+            "fingerprint": target_fp,
+            "config_updated": config_updated,
+        }
 
     def sync_router_instructions_if_needed(
         self,

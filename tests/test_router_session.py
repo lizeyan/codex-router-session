@@ -22,9 +22,13 @@ class FakeRouterLifecycleClient:
         *,
         section_supported: bool = True,
         inject_supported: bool = True,
+        mcp_config_entry: dict[str, Any] | None = None,
+        fail_mcp_reload_rpc: bool = False,
     ) -> None:
         self.section_supported = section_supported
         self.inject_supported = inject_supported
+        self.mcp_config_entry = mcp_config_entry
+        self.fail_mcp_reload_rpc = fail_mcp_reload_rpc
         self.threads: dict[str, dict[str, Any]] = {}
         self.sections: list[dict[str, Any]] = []
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -95,6 +99,30 @@ class FakeRouterLifecycleClient:
             return {"thread": self.threads[tid]}
         if method == "thread/inject_items":
             if not self.inject_supported:
+                raise RpcError(method, {"code": -32601, "message": "Method not found"})
+            return {}
+        if method == "config/read":
+            if self.fail_mcp_reload_rpc:
+                raise RpcError(method, {"code": -32601, "message": "Method not found"})
+            mcp_servers: dict[str, Any] = {}
+            if self.mcp_config_entry is not None:
+                mcp_servers["codex_router"] = dict(self.mcp_config_entry)
+            return {"config": {"mcp_servers": mcp_servers}}
+        if method == "config/batchWrite":
+            if self.fail_mcp_reload_rpc:
+                raise RpcError(method, {"code": -32601, "message": "Method not found"})
+            for edit in params.get("edits") or []:
+                if (
+                    edit.get("keyPath")
+                    == "mcp_servers.codex_router.env.CODEX_ROUTER_MCP_REV"
+                    and self.mcp_config_entry is not None
+                ):
+                    env = dict(self.mcp_config_entry.get("env") or {})
+                    env["CODEX_ROUTER_MCP_REV"] = edit.get("value")
+                    self.mcp_config_entry["env"] = env
+            return {"status": "ok"}
+        if method == "config/mcpServer/reload":
+            if self.fail_mcp_reload_rpc:
                 raise RpcError(method, {"code": -32601, "message": "Method not found"})
             return {}
         raise AssertionError(f"Unexpected RPC: {method} {params}")
@@ -344,6 +372,120 @@ class RouterSessionManagerTest(unittest.TestCase):
             len([p for m, p in fake_client.calls if m == "thread/inject_items"]),
             1,
         )
+
+    def test_mcp_code_fingerprint_changes_when_python_source_changes(self) -> None:
+        """源码目录任意 .py 文件内容变化时，mcp_code_fingerprint 应立即变化且长度固定为 16。"""
+        from codex_router.router_session import mcp_code_fingerprint
+
+        pkg_dir = self.tmp_root / "fake_pkg"
+        pkg_dir.mkdir()
+        target_py = pkg_dir / "mcp_server.py"
+        target_py.write_text("VALUE = 1\n", encoding="utf-8")
+
+        fp1 = mcp_code_fingerprint(pkg_dir)
+        fp1_repeat = mcp_code_fingerprint(pkg_dir)
+        self.assertEqual(len(fp1), 16)
+        self.assertEqual(fp1, fp1_repeat)
+
+        target_py.write_text("VALUE = 2\n", encoding="utf-8")
+        fp2 = mcp_code_fingerprint(pkg_dir)
+        self.assertNotEqual(fp1, fp2)
+
+    def test_sync_mcp_server_defers_when_busy_updates_rev_when_idle_and_is_idempotent(self) -> None:
+        """Router 忙时推迟 MCP 刷新；转空闲后先更新 CODEX_ROUTER_MCP_REV 再 reload，二次调用幂等跳过。"""
+        fake_client = FakeRouterLifecycleClient(
+            section_supported=True,
+            mcp_config_entry={
+                "command": "/usr/bin/python3",
+                "args": ["-m", "codex_router", "mcp"],
+                "env": {
+                    "CODEX_ROUTER_DB_PATH": str(self.db_path),
+                    "CODEX_ROUTER_MCP_REV": "old-rev-00000000",
+                },
+            },
+        )
+        manager = RouterSessionManager(fake_client, self.store, self.config)
+        created = manager.ensure_router_session()
+        router_tid = created["thread_id"]
+
+        # 场景 1：Router 正忙（active）时必须推迟，绝不中途重启 MCP 子进程
+        fake_client.threads[router_tid]["status"] = {"type": "active", "activeFlags": []}
+        busy_res = manager.sync_mcp_server_if_needed(router_tid, fingerprint="fp11112222333344")
+        self.assertFalse(busy_res["reloaded"])
+        self.assertEqual(busy_res["reason"], "router_busy")
+        self.assertIsNone(self.store.get_meta("mcp_code_fingerprint"))
+        self.assertEqual(
+            [m for m, _ in fake_client.calls if m in ("config/batchWrite", "config/mcpServer/reload")],
+            [],
+        )
+
+        # 场景 2：Router 转为空闲后，应按 config/read -> config/batchWrite -> config/mcpServer/reload 顺序刷新
+        fake_client.threads[router_tid]["status"] = {"type": "idle", "activeFlags": []}
+        ok_res = manager.sync_mcp_server_if_needed(router_tid, fingerprint="fp11112222333344")
+        self.assertTrue(ok_res["reloaded"])
+        self.assertEqual(ok_res["reason"], "reloaded")
+        self.assertTrue(ok_res["config_updated"])
+        self.assertEqual(self.store.get_meta("mcp_code_fingerprint"), "fp11112222333344")
+        self.assertEqual(
+            fake_client.mcp_config_entry["env"]["CODEX_ROUTER_MCP_REV"],
+            "fp11112222333344",
+        )
+
+        mcp_calls = [
+            (m, p)
+            for m, p in fake_client.calls
+            if m in ("config/read", "config/batchWrite", "config/mcpServer/reload")
+        ]
+        self.assertEqual(
+            [m for m, _ in mcp_calls],
+            ["config/read", "config/batchWrite", "config/mcpServer/reload"],
+        )
+        batch_params = mcp_calls[1][1]
+        self.assertTrue(batch_params["reloadUserConfig"])
+        self.assertEqual(
+            batch_params["edits"],
+            [
+                {
+                    "keyPath": "mcp_servers.codex_router.env.CODEX_ROUTER_MCP_REV",
+                    "value": "fp11112222333344",
+                    "mergeStrategy": "replace",
+                }
+            ],
+        )
+        self.assertIsNone(mcp_calls[2][1])
+
+        # 场景 3：指纹一致时再次调用应直接命中 up_to_date，不再触发任何 RPC
+        calls_before = len(fake_client.calls)
+        again_res = manager.sync_mcp_server_if_needed(router_tid, fingerprint="fp11112222333344")
+        self.assertFalse(again_res["reloaded"])
+        self.assertEqual(again_res["reason"], "up_to_date")
+        self.assertEqual(len(fake_client.calls), calls_before)
+
+    def test_sync_mcp_server_skips_batch_write_when_plugin_only_and_degrades_on_rpc_error(self) -> None:
+        """未在 config.toml 配置 codex_router 时不写残缺配置块；RPC 不支持时温和降级不抛异常。"""
+        # 场景 1：仅插件挂载（config.toml 无 mcp_servers.codex_router）
+        plugin_only_client = FakeRouterLifecycleClient(mcp_config_entry=None)
+        manager = RouterSessionManager(plugin_only_client, self.store, self.config)
+        res = manager.sync_mcp_server_if_needed(None, fingerprint="fp_plugin_only_01")
+        self.assertTrue(res["reloaded"])
+        self.assertFalse(res["config_updated"])
+        self.assertEqual(
+            [
+                m
+                for m, _ in plugin_only_client.calls
+                if m in ("config/read", "config/batchWrite", "config/mcpServer/reload")
+            ],
+            ["config/read", "config/mcpServer/reload"],
+        )
+        self.assertEqual(self.store.get_meta("mcp_code_fingerprint"), "fp_plugin_only_01")
+
+        # 场景 2：旧版 app-server 报 RpcError 时温和降级且不污染已记录指纹
+        failing_client = FakeRouterLifecycleClient(fail_mcp_reload_rpc=True)
+        failing_manager = RouterSessionManager(failing_client, self.store, self.config)
+        err_res = failing_manager.sync_mcp_server_if_needed(None, fingerprint="fp_new_needs_rpc")
+        self.assertFalse(err_res["reloaded"])
+        self.assertEqual(err_res["reason"], "rpc_error")
+        self.assertEqual(self.store.get_meta("mcp_code_fingerprint"), "fp_plugin_only_01")
 
 
 if __name__ == "__main__":

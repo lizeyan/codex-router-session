@@ -463,6 +463,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config.enable_scheduler = False
         config.enable_followup_reminders = False
         config.enable_desktop_keepalive = False
+        config.auto_reload_mcp_on_code_change = False
         if args.no_cards:
             config.enable_interactive_cards = False
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
@@ -477,6 +478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 run_followup=False,
                 run_keepalive=False,
                 ensure_router_sub=False,
+                sync_mcp=False,
                 max_summaries_per_cycle=args.max_summaries,
             )
         finally:

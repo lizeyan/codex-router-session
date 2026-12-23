@@ -29,7 +29,7 @@ from codex_router.followup import evaluate_followup_reminders
 from codex_router.keepalive import DesktopKeepAliveManager
 from codex_router.pusher import ProactivePusher
 from codex_router.recovery import AutoRecoveryManager
-from codex_router.router_session import RouterSessionManager
+from codex_router.router_session import RouterSessionManager, mcp_code_fingerprint
 from codex_router.scheduler import TaskScheduler
 from codex_router.store import RouterStore
 from codex_router.summarizer import SessionSummarizer
@@ -91,6 +91,8 @@ class RouterDaemon:
         self._dirty_lock = threading.Lock()
         self._dirty_threads: set[str] = set()
         self._router_subscribed_tid: Optional[str] = None
+        # 记录因服务端不支持或 RPC 异常导致 MCP 自动刷新失败的指纹，避免同版本每轮循环刷屏重试
+        self._mcp_sync_failed_fp: Optional[str] = None
         # 缓存已识别的 ephemeral 临时线程（如轻量摘要线程），避免每轮对账重复全量 thread/read 拖慢主循环
         self._known_ephemeral_ids: set[str] = set()
         # 标记冷启动首轮扫描是否完成，避免启动瞬间对历史陈旧失败回合误触发自动继续
@@ -202,6 +204,7 @@ class RouterDaemon:
         run_followup: Optional[bool] = None,
         run_keepalive: Optional[bool] = None,
         ensure_router_sub: Optional[bool] = None,
+        sync_mcp: Optional[bool] = None,
         max_summaries_per_cycle: int = 4,
     ) -> dict[str, Any]:
         """执行一轮严格只读的全量对账、子代理聚合、异常记录与按需轻量摘要。"""
@@ -235,6 +238,11 @@ class RouterDaemon:
             if ensure_router_sub is None
             else ensure_router_sub
         )
+        should_sync_mcp = (
+            (self.config.auto_reload_mcp_on_code_change and should_keep_router_sub)
+            if sync_mcp is None
+            else sync_mcp
+        )
         is_baseline_scan = not self._baseline_initialized
         bound_router_tid = self.store.get_meta("router_thread_id")
 
@@ -258,6 +266,27 @@ class RouterDaemon:
             ):
                 # 若首次订阅时 Router 恰在忙态未能注入新版指令，待其回落空闲后在此补齐一次性热同步
                 self.router_manager.sync_router_instructions_if_needed(bound_router_tid)
+
+        mcp_sync_result: Optional[dict[str, Any]] = None
+        if should_sync_mcp:
+            code_fp = mcp_code_fingerprint()
+            if (
+                self.router_manager.needs_mcp_reload(fingerprint=code_fp)
+                and self._mcp_sync_failed_fp != code_fp
+            ):
+                mcp_sync_result = self.router_manager.sync_mcp_server_if_needed(
+                    bound_router_tid,
+                    fingerprint=code_fp,
+                )
+                if mcp_sync_result.get("reason") == "rpc_error":
+                    self._mcp_sync_failed_fp = code_fp
+                elif mcp_sync_result.get("reloaded"):
+                    self._mcp_sync_failed_fp = None
+                    LOGGER.info(
+                        "检测到源码变更，已自动刷新 codex_router MCP 进程 (fp=%s, config_updated=%s)",
+                        code_fp,
+                        mcp_sync_result.get("config_updated"),
+                    )
         recent_list = (
             self.client.request(
                 "thread/list",
@@ -609,6 +638,7 @@ class RouterDaemon:
             "push_result": push_result,
             "schedule_result": schedule_result,
             "keepalive_result": keepalive_result,
+            "mcp_sync_result": mcp_sync_result,
         }
 
     def stop(self) -> None:
@@ -628,6 +658,7 @@ class RouterDaemon:
                     LOGGER.info("连接本地 app-server: %s", self.config.app_server_sock)
                     self.client.connect()
                     self._router_subscribed_tid = None
+                    self._mcp_sync_failed_fp = None
                     self.keepalive.reset()
                     backoff_s = 1.0
                 stats = self.reconcile_once()

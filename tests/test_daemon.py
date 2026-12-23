@@ -11,6 +11,7 @@ from typing import Any
 from codex_router.config import RouterConfig
 from codex_router.daemon import RouterDaemon
 from codex_router.store import RouterStore
+from codex_router.app_server import RpcError
 
 
 class FakeDaemonClient:
@@ -33,6 +34,14 @@ class FakeDaemonClient:
         self.parent_status_sequence: list[str] = []
         self.thread_read_counts: dict[str, int] = {}
         self.parent_items_desc: list[dict[str, Any]] = []
+        self.router_status = "idle"
+        self.mcp_config_entry: dict[str, Any] = {
+            "command": "/usr/bin/python3",
+            "args": ["-m", "codex_router", "mcp"],
+            "env": {"CODEX_ROUTER_MCP_REV": "stale-rev"},
+        }
+        self.fail_mcp_reload = False
+        self.mcp_reload_count = 0
 
     def set_notification_handler(self, handler: Any) -> None:
         self._handler = handler
@@ -122,7 +131,7 @@ class FakeDaemonClient:
                     "thread": {
                         "id": tid,
                         "name": "Codex Router",
-                        "status": {"type": "idle", "activeFlags": []},
+                        "status": {"type": self.router_status, "activeFlags": []},
                         "updatedAt": self.now_ts,
                         "source": "vscode",
                     }
@@ -183,6 +192,24 @@ class FakeDaemonClient:
             return {}
         if method == "turn/start":
             return {"turn": {"id": "daemon-push-turn-1"}}
+        if method == "config/read":
+            if self.fail_mcp_reload:
+                raise RpcError(method, {"code": -32601, "message": "Method not found"})
+            return {"config": {"mcp_servers": {"codex_router": dict(self.mcp_config_entry)}}}
+        if method == "config/batchWrite":
+            if self.fail_mcp_reload:
+                raise RpcError(method, {"code": -32601, "message": "Method not found"})
+            for edit in params.get("edits") or []:
+                if edit.get("keyPath") == "mcp_servers.codex_router.env.CODEX_ROUTER_MCP_REV":
+                    env = dict(self.mcp_config_entry.get("env") or {})
+                    env["CODEX_ROUTER_MCP_REV"] = edit.get("value")
+                    self.mcp_config_entry["env"] = env
+            return {"status": "ok"}
+        if method == "config/mcpServer/reload":
+            if self.fail_mcp_reload:
+                raise RpcError(method, {"code": -32601, "message": "Method not found"})
+            self.mcp_reload_count += 1
+            return {}
         raise AssertionError(f"Unexpected RPC: {method} {params}")
 
     def close(self) -> None:
@@ -348,6 +375,70 @@ class RouterDaemonTest(unittest.TestCase):
         stats3 = daemon.reconcile_once(run_summarizer=False, run_pusher=False)
         self.assertEqual(stats3["events_created"], 1)
         self.assertEqual(len(self.store.list_events(thread_id="parent-top-0001")), 2)
+
+    def test_daemon_auto_reloads_mcp_when_code_fingerprint_changes_and_avoids_error_spam(self) -> None:
+        """源码指纹变更时 Daemon 应在 Router 空闲时自动刷新 MCP 一次；sync_mcp=False 跳过；RpcError 不死循环刷屏。"""
+        from codex_router.router_session import mcp_code_fingerprint
+
+        now_ts = time.time()
+        expected_fp = mcp_code_fingerprint()
+
+        # 1) sync_mcp=False（如 sync-once）绝不触发 MCP 刷新
+        fake_client = FakeDaemonClient(now_ts)
+        daemon = RouterDaemon(self.config, store=self.store, client=fake_client)
+        stats_skip = daemon.reconcile_once(
+            run_summarizer=False,
+            run_pusher=False,
+            run_keepalive=False,
+            sync_mcp=False,
+        )
+        self.assertIsNone(stats_skip["mcp_sync_result"])
+        self.assertEqual(fake_client.mcp_reload_count, 0)
+
+        # 2) Router 忙时推迟，转空闲后自动刷新一次，后续对账不再重复 reload
+        fake_client.router_status = "active"
+        stats_busy = daemon.reconcile_once(
+            run_summarizer=False, run_pusher=False, run_keepalive=False
+        )
+        self.assertEqual(stats_busy["mcp_sync_result"]["reason"], "router_busy")
+        self.assertEqual(fake_client.mcp_reload_count, 0)
+
+        fake_client.router_status = "idle"
+        stats_ok = daemon.reconcile_once(
+            run_summarizer=False, run_pusher=False, run_keepalive=False
+        )
+        self.assertTrue(stats_ok["mcp_sync_result"]["reloaded"])
+        self.assertEqual(fake_client.mcp_reload_count, 1)
+        self.assertEqual(
+            fake_client.mcp_config_entry["env"]["CODEX_ROUTER_MCP_REV"],
+            expected_fp,
+        )
+        self.assertEqual(self.store.get_meta("mcp_code_fingerprint"), expected_fp)
+
+        # 再次对账指纹已最新，不再触发 reload
+        stats_noop = daemon.reconcile_once(
+            run_summarizer=False, run_pusher=False, run_keepalive=False
+        )
+        self.assertIsNone(stats_noop["mcp_sync_result"])
+        self.assertEqual(fake_client.mcp_reload_count, 1)
+
+        # 3) 当服务端不支持 config/* RPC 报错时，同指纹不再每轮循环刷屏重试
+        self.store.set_meta("mcp_code_fingerprint", "old-fp-force-fail")
+        failing_client = FakeDaemonClient(now_ts)
+        failing_client.fail_mcp_reload = True
+        failing_daemon = RouterDaemon(self.config, store=self.store, client=failing_client)
+        stats_err1 = failing_daemon.reconcile_once(
+            run_summarizer=False, run_pusher=False, run_keepalive=False
+        )
+        self.assertEqual(stats_err1["mcp_sync_result"]["reason"], "rpc_error")
+        calls_after_err1 = failing_client.methods_called.count("config/read")
+        self.assertEqual(calls_after_err1, 1)
+
+        stats_err2 = failing_daemon.reconcile_once(
+            run_summarizer=False, run_pusher=False, run_keepalive=False
+        )
+        self.assertIsNone(stats_err2["mcp_sync_result"])
+        self.assertEqual(failing_client.methods_called.count("config/read"), 1)
 
 
 if __name__ == "__main__":
