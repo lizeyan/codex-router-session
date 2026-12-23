@@ -14,14 +14,17 @@ from codex_router.store import RouterStore
 
 
 class FakeDaemonClient:
-    """模拟 app-server 全局只读接口，验证 Daemon 对业务会话零 resume、子代理不上浮告警与 Router 保活订阅。"""
+    """模拟 app-server 全局接口，验证 Daemon 活跃会话保活挂载、子代理不上浮告警与 Router 常驻订阅。"""
 
     def __init__(self, now_ts: float) -> None:
         self.now_ts = now_ts
         self.is_connected = True
         self.methods_called: list[str] = []
         self.resume_targets: list[str] = []
+        self.keepalive_resume_targets: list[str] = []
+        self.unsubscribed_targets: list[str] = []
         self._handler: Any = None
+        self._server_req_handler: Any = None
         self.parent_status = "active"
         self.parent_turn_status = "inProgress"
         self.parent_turn_error: Any = None
@@ -33,6 +36,12 @@ class FakeDaemonClient:
 
     def set_notification_handler(self, handler: Any) -> None:
         self._handler = handler
+
+    def set_server_request_handler(self, handler: Any) -> None:
+        self._server_req_handler = handler
+
+    def respond_server_request(self, request_id: Any, result: dict[str, Any]) -> None:
+        pass
 
     def request(
         self, method: str, params: dict[str, Any], timeout: float = 30.0
@@ -156,10 +165,16 @@ class FakeDaemonClient:
             return {"data": []}
         if method == "thread/resume":
             tid = params["threadId"]
-            if tid != "router-self-9999":
-                raise AssertionError(f"严禁对业务会话调用 thread/resume: {tid}")
-            self.resume_targets.append(tid)
+            if tid == "router-self-9999":
+                self.resume_targets.append(tid)
+            else:
+                if not params.get("excludeTurns"):
+                    raise AssertionError(f"业务会话保活挂载必须使用 excludeTurns=True: {params}")
+                self.keepalive_resume_targets.append(tid)
             return {"thread": {"id": tid}}
+        if method == "thread/unsubscribe":
+            self.unsubscribed_targets.append(params["threadId"])
+            return {}
         if method == "plugin/installed":
             return {"marketplaces": []}
         if method == "thread/settings/update":
@@ -194,7 +209,7 @@ class RouterDaemonTest(unittest.TestCase):
         self._tmp_dir.cleanup()
 
     def test_reconcile_does_not_escalate_subagent_alerts_and_keeps_router_subscribed(self) -> None:
-        """子代理静默卡死仅作状态折叠、不生成用户告警；排除 router/ephemeral/exec，且保活订阅仅针对 Router。"""
+        """子代理静默卡死仅作状态折叠、不生成用户告警；排除 router/ephemeral/exec，并同时为 Router 与活跃业务/子代理线程维护保活订阅。"""
         now_ts = time.time()
         fake_client = FakeDaemonClient(now_ts)
         daemon = RouterDaemon(self.config, store=self.store, client=fake_client)
@@ -203,8 +218,12 @@ class RouterDaemonTest(unittest.TestCase):
         self.assertEqual(stats["managed_sessions"], 1)
         self.assertEqual(stats["events_created"], 0)
         self.assertEqual(stats["push_result"]["action"], "noop")
-        # 仅对 Router 自身做过一次保活订阅，绝不侵入任何业务会话
+        # Router 自身保活一次，且活跃的顶层主会话与活跃子代理均以 excludeTurns=True 挂载离线保活
         self.assertEqual(fake_client.resume_targets, ["router-self-9999"])
+        self.assertEqual(
+            sorted(fake_client.keepalive_resume_targets),
+            ["parent-top-0001", "sub-child-0001"],
+        )
 
         # 确认被排除会话未入库
         self.assertIsNone(self.store.get_session("router-self-9999"))
@@ -232,12 +251,18 @@ class RouterDaemonTest(unittest.TestCase):
         self.assertEqual(parent_events[0]["state"], "pushed")
 
     def test_sync_once_mode_skips_router_subscription(self) -> None:
-        """ensure_router_sub=False（如 sync-once）保持绝对零 thread/resume 只读。"""
+        """sync-once 模式（ensure_router_sub=False 且 run_keepalive=False）保持绝对零 thread/resume 只读。"""
         now_ts = time.time()
         fake_client = FakeDaemonClient(now_ts)
         daemon = RouterDaemon(self.config, store=self.store, client=fake_client)
-        daemon.reconcile_once(run_summarizer=False, run_pusher=False, ensure_router_sub=False)
+        daemon.reconcile_once(
+            run_summarizer=False,
+            run_pusher=False,
+            run_keepalive=False,
+            ensure_router_sub=False,
+        )
         self.assertEqual(fake_client.resume_targets, [])
+        self.assertEqual(fake_client.keepalive_resume_targets, [])
 
     def test_handle_global_broadcast_updates_status_and_unread(self) -> None:
         """全局 WebSocket 广播应即时同步状态、未读标记与用户改名。"""

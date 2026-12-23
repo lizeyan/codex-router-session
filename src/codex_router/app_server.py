@@ -43,12 +43,14 @@ class AppServerClient:
         client_name: str = "codex-router-daemon",
         experimental_api: bool = True,
         notification_handler: Optional[Callable[[dict[str, Any]], None]] = None,
+        server_request_handler: Optional[Callable[[dict[str, Any]], None]] = None,
         max_notification_buffer: int = 500,
     ) -> None:
         self.sock_path = sock_path
         self.client_name = client_name
         self.experimental_api = experimental_api
         self._notification_handler = notification_handler
+        self._server_request_handler = server_request_handler
         self._max_notification_buffer = max_notification_buffer
 
         self._sock: Optional[socket.socket] = None
@@ -76,6 +78,12 @@ class AppServerClient:
     ) -> None:
         """动态注册或替换服务端广播通知回调。"""
         self._notification_handler = handler
+
+    def set_server_request_handler(
+        self, handler: Optional[Callable[[dict[str, Any]], None]]
+    ) -> None:
+        """动态注册或替换服务端反向请求（ServerRequest）回调。"""
+        self._server_request_handler = handler
 
     def connect(self, timeout: float = 15.0) -> dict[str, Any]:
         """建立 Unix Socket 连接、完成 RFC6455 握手并完成 JSON-RPC initialize。"""
@@ -259,6 +267,16 @@ class AppServerClient:
                         pending_queue.put(msg)
                     continue
 
+                if has_id and has_method:
+                    # 服务端反向请求（例如 item/tool/call）；严禁在回调内同步调用 self.request() 以免读线程死锁
+                    req_handler = self._server_request_handler
+                    if req_handler is not None:
+                        try:
+                            req_handler(msg)
+                        except Exception:
+                            LOGGER.exception("处理 app-server ServerRequest 时发生未捕获异常")
+                    continue
+
                 if has_method and not has_id:
                     with self._event_cond:
                         self._notif_seq += 1
@@ -325,6 +343,18 @@ class AppServerClient:
         if params is not None:
             payload["params"] = params
         self._send_json(payload)
+
+    def respond_server_request(self, request_id: Any, result: dict[str, Any]) -> None:
+        """回复 app-server 发来的 JSON-RPC ServerRequest（线程安全，供保活定时器回包使用）。"""
+        if self._closed.is_set():
+            raise ConnectionError("app-server client is closed")
+        self._send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": result,
+            }
+        )
 
     def notification_watermark(self) -> int:
         """返回当前通知序号水位，用于等待后续产生的特定事件。"""

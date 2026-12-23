@@ -277,7 +277,7 @@ def detect_anomalies(
         and silent_duration_s >= config.silent_hang_seconds
     ):
         hang_note = (
-            f"进行中操作 {in_progress_item['type']}({in_progress_item['detail'][:40]}) 无新输出"
+            f"进行中操作 {in_progress_item['type']}({in_progress_item['detail'][:60]}) 无新输出"
             if in_progress_item
             else "无进行中工具且无新输出"
         )
@@ -301,6 +301,7 @@ def inspect_thread_facts(
     is_loaded: bool,
     config: RouterConfig,
     item_limit: int = 20,
+    live_in_progress_item: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """只读穿透单个线程最新回合，提取 Layer 1 事实态、时间正序轨迹与异常列表。"""
     thread_id = thread_obj["id"]
@@ -395,16 +396,29 @@ def inspect_thread_facts(
                 if isinstance(started_ms, (int, float)) and started_ms > 0
                 else None
             )
-            in_progress_item = {
-                "type": item_type,
-                "elapsed_s": round(elapsed_s, 1) if elapsed_s is not None else None,
-                "detail": truncate_text(
+            if item_type == "dynamicToolCall":
+                ns = str(item_obj.get("namespace") or "").strip()
+                tool = str(item_obj.get("tool") or "").strip()
+                raw_detail = (
+                    f"{ns}.{tool}"
+                    if ns and tool and not tool.startswith(f"{ns}.")
+                    else (tool or ns or str(item_type))
+                )
+            elif item_type == "mcpToolCall":
+                srv = str(item_obj.get("server") or "").strip()
+                tool = str(item_obj.get("tool") or "").strip()
+                raw_detail = f"{srv}.{tool}" if srv and tool else (tool or srv or str(item_type))
+            else:
+                raw_detail = (
                     item_obj.get("command")
                     or item_obj.get("tool")
                     or item_obj.get("server")
-                    or str(item_type),
-                    140,
-                ),
+                    or str(item_type)
+                )
+            in_progress_item = {
+                "type": item_type,
+                "elapsed_s": round(elapsed_s, 1) if elapsed_s is not None else None,
+                "detail": truncate_text(str(raw_detail), 140),
             }
 
         ref_ms = completed_ms or started_ms
@@ -459,6 +473,18 @@ def inspect_thread_facts(
                     counting_fails = False
         elif item_type == "contextCompaction":
             has_compaction_item = True
+
+    # app-server 不会在在途工具完成前写入 thread/items/list；若实时事件已观测到在途工具则补齐该视图
+    if in_progress_item is None and live_in_progress_item is not None and status_type == "active":
+        in_progress_item = {
+            "type": live_in_progress_item.get("type"),
+            "elapsed_s": live_in_progress_item.get("elapsed_s"),
+            "detail": truncate_text(str(live_in_progress_item.get("detail") or ""), 140),
+        }
+        live_started_at = live_in_progress_item.get("started_at")
+        # 仅用服务端下发的真实 startedAtMs 推进活动时间，避免重放的旧请求误重置静默计时
+        if isinstance(live_started_at, (int, float)) and live_started_at > 0:
+            last_activity_ts = max(last_activity_ts, float(live_started_at))
 
     silent_duration_s = (
         max(0.0, now_ts - last_activity_ts) if last_activity_ts > 0 else None

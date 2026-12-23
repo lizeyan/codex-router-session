@@ -113,6 +113,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="禁用 Codex Desktop 原生交互式通知与派发确认卡片（全部回退纯文本与 request_user_input）",
     )
     daemon_cmd.add_argument(
+        "--no-keepalive",
+        action="store_true",
+        help="禁用桌面端离线/休眠保活（不再对活跃会话挂载 codex_app.* 超时兜底放行）",
+    )
+    daemon_cmd.add_argument(
         "--exclude-prefix",
         action="append",
         default=[],
@@ -439,6 +444,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config.followup_quiet_hours = None
         if args.no_cards:
             config.enable_interactive_cards = False
+        config.enable_desktop_keepalive = not args.no_keepalive
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
         daemon = RouterDaemon(config)
 
@@ -456,6 +462,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config.enable_auto_recovery = False
         config.enable_scheduler = False
         config.enable_followup_reminders = False
+        config.enable_desktop_keepalive = False
         if args.no_cards:
             config.enable_interactive_cards = False
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
@@ -468,6 +475,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 run_recovery=False,
                 run_scheduler=False,
                 run_followup=False,
+                run_keepalive=False,
                 ensure_router_sub=False,
                 max_summaries_per_cycle=args.max_summaries,
             )

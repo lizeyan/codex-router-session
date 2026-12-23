@@ -120,6 +120,14 @@ class RouterConfig:
     cards_output_dir: Optional[Path] = None
     cards_retention_max_files: int = 80
     dispatch_proposal_ttl_seconds: int = 1800
+    # v1.8：桌面端离线/休眠保活配置（宽限期内优先让在线 Codex Desktop 响应，超时后由 Daemon 代答放行）
+    enable_desktop_keepalive: bool = True
+    # 顶层会话 codex_app.update_running_summary 宽限期（秒）；在线桌面端实测 20-70ms 返回，5s 足够零抢占
+    keepalive_heartbeat_grace_seconds: float = 5.0
+    # 子代理 codex_app.update_running_summary 宽限期（秒）；桌面端通常不订阅子代理，缩短等待避免无谓卡滞
+    keepalive_subagent_grace_seconds: float = 1.0
+    # 其余 codex_app.* 桌面工具宽限期（秒）；超时后返回无桌面更新的正常响应（success=True），避免整晚卡死或误触发重试
+    keepalive_other_tool_grace_seconds: float = 15.0
 
 
 def resolve_thread_link_host_id(

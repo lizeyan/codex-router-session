@@ -2,11 +2,14 @@
 
 核心职责：
 1. 建立单条全局 WebSocket 长连接监听全机广播（thread/started、thread/status/changed、
-   thread/name/updated、thread/readState/changed），绝不对业务会话调用 thread/resume。
-2. 定期执行低频只读对账（reconcile_once）：采集顶层受管会话及活跃子代理的 Layer 1 事实态，
+   thread/name/updated、thread/readState/changed）；仅对 active 活跃顶层会话与子代理执行
+   非侵入式保活挂载（excludeTurns=True，离开 active 即 unsubscribe），其余空闲会话保持零 resume。
+2. 定期执行低频对账（reconcile_once）：采集顶层受管会话及活跃子代理的 Layer 1 事实态，
    仅对顶层主会话自身异常生成 session_events 告警（子代理问题交由父会话自治，仅作状态折叠），
    并对 Router 会话自身保持常驻订阅防止被卸载后丢弃瘦身配置。
 3. 在关键节点（冷启动、active->idle 完成、异常进入、长任务 180s 心跳）触发 Layer 2 轻量摘要。
+4. 桌面端离线/休眠保活（v1.8）：对超时未响应的 codex_app.* 动态工具宽限期后正常放行，
+   严格忽略人工审批/输入/交互卡片，并跟踪实时在途工具补齐 silent_hang 告警细节。
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from codex_router.extractor import (
     inspect_thread_facts,
 )
 from codex_router.followup import evaluate_followup_reminders
+from codex_router.keepalive import DesktopKeepAliveManager
 from codex_router.pusher import ProactivePusher
 from codex_router.recovery import AutoRecoveryManager
 from codex_router.router_session import RouterSessionManager
@@ -47,6 +51,7 @@ class RouterDaemon:
         pusher: Optional[ProactivePusher] = None,
         recovery_manager: Optional[AutoRecoveryManager] = None,
         scheduler: Optional[TaskScheduler] = None,
+        keepalive: Optional[DesktopKeepAliveManager] = None,
     ) -> None:
         self.config = config
         self.store = store or RouterStore(config.db_path)
@@ -56,9 +61,12 @@ class RouterDaemon:
             sock_path=config.app_server_sock,
             client_name="codex-router-daemon",
             notification_handler=self.handle_notification,
+            server_request_handler=self.handle_server_request,
         )
         if hasattr(self.client, "set_notification_handler"):
             self.client.set_notification_handler(self.handle_notification)
+        if hasattr(self.client, "set_server_request_handler"):
+            self.client.set_server_request_handler(self.handle_server_request)
         self.summarizer = summarizer or SessionSummarizer(
             self.client, self.store, self.config
         )
@@ -73,6 +81,9 @@ class RouterDaemon:
         )
         self.scheduler = scheduler or TaskScheduler(
             self.client, self.store, self.config, self.router_manager
+        )
+        self.keepalive = keepalive or DesktopKeepAliveManager(
+            self.client, self.config
         )
 
         self._stop_event = threading.Event()
@@ -98,8 +109,16 @@ class RouterDaemon:
                 return True
         return False
 
+    def handle_server_request(self, msg: dict[str, Any]) -> None:
+        """将 app-server ServerRequest 交给桌面离线保活器处理（仅放行 codex_app.*，绝不碰人工审批）。"""
+        if self.config.enable_desktop_keepalive:
+            self.keepalive.handle_server_request(msg)
+
     def handle_notification(self, msg: dict[str, Any]) -> None:
         """实时消费 app-server 全局状态广播，毫秒级同步 SQLite 并唤醒对账循环。"""
+        # 先同步给保活器（含 Router 线程的 item/completed），确保桌面端在线完成时立刻取消宽限定时器
+        self.keepalive.handle_notification(msg)
+
         method = msg.get("method")
         params = msg.get("params") or {}
 
@@ -144,6 +163,13 @@ class RouterDaemon:
                 )
             ):
                 self._mark_dirty(thread_id)
+            elif (
+                status_type == "active"
+                and self.config.enable_desktop_keepalive
+                and not self.keepalive.is_subscribed(thread_id)
+            ):
+                # 新进入 active 的会话立即唤醒主循环执行保活挂载，避免桌面休眠期间干等下一轮轮询
+                self._wake_event.set()
         elif method == "thread/name/updated":
             new_name = params.get("threadName") or params.get("name")
             if new_name:
@@ -174,6 +200,7 @@ class RouterDaemon:
         run_recovery: Optional[bool] = None,
         run_scheduler: Optional[bool] = None,
         run_followup: Optional[bool] = None,
+        run_keepalive: Optional[bool] = None,
         ensure_router_sub: Optional[bool] = None,
         max_summaries_per_cycle: int = 4,
     ) -> dict[str, Any]:
@@ -198,6 +225,11 @@ class RouterDaemon:
             if run_followup is None
             else run_followup
         )
+        should_keepalive = (
+            self.config.enable_desktop_keepalive
+            if run_keepalive is None
+            else run_keepalive
+        )
         should_keep_router_sub = (
             self.config.keep_router_subscribed
             if ensure_router_sub is None
@@ -211,8 +243,8 @@ class RouterDaemon:
         )
         loaded_set = set(loaded_ids)
 
-        # 仅对 Router 线程自身保持常驻订阅，防止被卸载后桌面端以默认 Coding Agent 配置重建；
-        # 绝不对任何业务会话调用 thread/resume
+        # 对 Router 线程自身保持常驻订阅，防止被卸载后桌面端以默认 Coding Agent 配置重建；
+        # 业务会话仅在启用离线保活且处于 active 时由 DesktopKeepAliveManager 动态挂卸
         if should_keep_router_sub:
             if bound_router_tid and (
                 self._router_subscribed_tid != bound_router_tid
@@ -280,6 +312,26 @@ class RouterDaemon:
             else:
                 top_level.append(thread_obj)
 
+        # v1.8：在进入只读对账与摘要前先同步活跃顶层与子代理的保活订阅，第一时间解救已挂起的桌面工具调用
+        keepalive_result: Optional[dict[str, Any]] = None
+        if should_keepalive:
+            active_top_ids = {
+                str(thread_obj["id"])
+                for thread_obj in top_level
+                if str((thread_obj.get("status") or {}).get("type") or "") == "active"
+            }
+            active_subagent_ids = {
+                str(sub_obj["id"])
+                for subs in loaded_subs_by_parent.values()
+                for sub_obj in subs
+                if str((sub_obj.get("status") or {}).get("type") or "") == "active"
+            }
+            keepalive_result = self.keepalive.sync_active_threads(
+                active_top_ids,
+                active_subagent_ids,
+                router_thread_id=bound_router_tid,
+            )
+
         managed_count = 0
         events_created = 0
         summaries_refreshed = 0
@@ -311,6 +363,9 @@ class RouterDaemon:
                 is_loaded=thread_id in loaded_set,
                 config=self.config,
                 item_limit=22,
+                live_in_progress_item=self.keepalive.get_in_progress_item(
+                    thread_id, now_ts=now_ts
+                ),
             )
             has_unread = bool((thread_obj.get("_read_state") or {}).get("firstUnread"))
             facts["has_unread"] = has_unread
@@ -343,6 +398,9 @@ class RouterDaemon:
                         is_loaded=sub_id in loaded_set,
                         config=self.config,
                         item_limit=10,
+                        live_in_progress_item=self.keepalive.get_in_progress_item(
+                            sub_id, now_ts=now_ts
+                        ),
                     )
                     active_sub_facts.append(sub_facts)
                     self.store.upsert_session_facts(
@@ -550,12 +608,14 @@ class RouterDaemon:
             "followup_result": followup_result,
             "push_result": push_result,
             "schedule_result": schedule_result,
+            "keepalive_result": keepalive_result,
         }
 
     def stop(self) -> None:
         """请求优雅停止常驻循环并关闭连接。"""
         self._stop_event.set()
         self._wake_event.set()
+        self.keepalive.close()
         if hasattr(self.client, "close"):
             self.client.close()
 
@@ -568,20 +628,24 @@ class RouterDaemon:
                     LOGGER.info("连接本地 app-server: %s", self.config.app_server_sock)
                     self.client.connect()
                     self._router_subscribed_tid = None
+                    self.keepalive.reset()
                     backoff_s = 1.0
                 stats = self.reconcile_once()
                 pushed_count = (stats.get("push_result") or {}).get("pushed_count", 0)
                 scheduled_count = (stats.get("schedule_result") or {}).get(
                     "triggered_count", 0
                 )
+                keepalive_info = stats.get("keepalive_result") or {}
                 LOGGER.info(
-                    "对账完成: managed=%d events=%d summaries=%d recoveries=%d pushed=%d scheduled=%d elapsed=%.1fms",
+                    "对账完成: managed=%d events=%d summaries=%d recoveries=%d pushed=%d scheduled=%d keepalive_sub=%d keepalive_ans=%d elapsed=%.1fms",
                     stats["managed_sessions"],
                     stats["events_created"],
                     stats["summaries_refreshed"],
                     stats["recoveries_triggered"],
                     pushed_count,
                     scheduled_count,
+                    keepalive_info.get("subscribed_count", 0),
+                    keepalive_info.get("answered_count", 0),
                     stats["elapsed_ms"],
                 )
                 wait_timeout = self.config.reconcile_interval_seconds
