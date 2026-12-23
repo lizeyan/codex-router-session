@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -215,6 +216,30 @@ class RouterStoreTest(unittest.TestCase):
         self.assertIsNotNone(loaded)
         self.assertEqual(loaded["attempts"], 1)
         self.assertEqual(loaded["error_class"], "sensitive_content")
+
+    def test_connect_explicitly_closes_connection_on_exit_and_rollback(self) -> None:
+        """验证 _connect 退出 with 后会显式关闭底层 SQLite 连接，并在异常时回滚且关闭。"""
+        with self.store._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO router_meta(key, value, updated_at) VALUES (?, ?, ?)",
+                ("close_test_ok", "1", 100),
+            )
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+        self.assertEqual(self.store.get_meta("close_test_ok"), "1")
+
+        captured: dict[str, sqlite3.Connection] = {}
+        with self.assertRaises(RuntimeError):
+            with self.store._connect() as err_conn:
+                captured["conn"] = err_conn
+                err_conn.execute(
+                    "INSERT OR REPLACE INTO router_meta(key, value, updated_at) VALUES (?, ?, ?)",
+                    ("close_test_rollback", "1", 100),
+                )
+                raise RuntimeError("模拟事务内异常")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            captured["conn"].execute("SELECT 1")
+        self.assertIsNone(self.store.get_meta("close_test_rollback"))
 
 
 if __name__ == "__main__":

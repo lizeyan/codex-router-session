@@ -8,12 +8,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from codex_router.extractor import infer_project_name
 
@@ -200,14 +201,21 @@ class RouterStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        """创建启用 WAL 与 Row 字典视图的短生命周期数据库连接。"""
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """创建启用 WAL 与 Row 字典视图的短生命周期数据库连接，退出上下文后显式关闭。"""
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            # sqlite3.Connection 的上下文协议只提交/回滚事务而不关闭底层 FD，
+            # 必须在外层 finally 显式 close，避免常驻 Daemon 与 MCP 子进程堆积大量 SQLite 文件句柄。
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         """初始化全部数据表、执行幂等增量列迁移并写入 schema_version 元数据。"""
