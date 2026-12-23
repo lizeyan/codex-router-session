@@ -249,11 +249,13 @@ class AutoRecoveryStateMachineTest(unittest.TestCase):
             db_path=self.db_path,
             enable_summarizer=False,
             enable_proactive_push=False,
+            push_milestones=True,
             enable_auto_recovery=True,
             auto_recovery_max_attempts=2,
             auto_recovery_backoff_seconds=backoff_s,
             auto_recovery_compact_timeout_seconds=180.0,
             router_cwd=Path(self._tmp_dir.name) / "router-home",
+            cards_output_dir=Path(self._tmp_dir.name) / "cards",
         )
 
     def test_tier2_sensitive_escalates_direct_then_compact_then_p0_on_third_failure(self) -> None:

@@ -31,6 +31,14 @@ def default_thread_link_host_id() -> Optional[str]:
     return raw_host or None
 
 
+def default_enable_interactive_cards() -> bool:
+    """返回是否默认启用 Codex Desktop 原生交互卡片（支持经 CODEX_ROUTER_ENABLE_CARDS=0 关闭）。"""
+    raw_val = os.environ.get("CODEX_ROUTER_ENABLE_CARDS", "").strip().lower()
+    if raw_val in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
 @dataclass
 class RouterConfig:
     """集中管理连接路径、轮询周期、异常阈值与轻量摘要模型配置。"""
@@ -67,7 +75,8 @@ class RouterConfig:
     router_section_name: str = "Codex Router"
     router_cwd: Path = field(default_factory=lambda: default_db_path().parent)
     enable_proactive_push: bool = True
-    push_milestones: bool = True
+    # v1.6 起默认关闭 30s 无条件完成推送，改由未读滞留/已读未续提醒替代（保留 CLI 开关按需恢复）
+    push_milestones: bool = False
     push_batch_max_events: int = 5
     push_effort: str = "low"
     # 非 P0 事件推送前稳定观测窗口（秒），配合推送前二次状态校验过滤瞬时自愈抖动
@@ -85,10 +94,32 @@ class RouterConfig:
     auto_recovery_max_attempts: int = 2
     auto_recovery_backoff_seconds: float = 8.0
     auto_recovery_compact_timeout_seconds: float = 180.0
+    # v1.5：通用定时与延迟任务调度配置（默认零任务，仅在用户主动创建时触发）
+    enable_scheduler: bool = True
+    schedule_retry_backoffs: tuple[float, ...] = (30.0, 120.0, 300.0)
+    # v1.6：完成后滞留提醒（未读滞留 15m 最多 1 次；已读未续 30m 起算最多 5 次阶梯退避；夜间静默 23:00-09:00）
+    enable_followup_reminders: bool = True
+    unread_stale_seconds: int = 15 * 60
+    unread_stale_max_reminders: int = 1
+    read_idle_seconds: int = 30 * 60
+    read_idle_max_reminders: int = 5
+    # 已读未续第 2~5 次阶梯退避间隔（秒）：+1h / +2h / +4h / +8h，兼顾不遗忘与不刷屏
+    read_idle_repeat_backoffs: tuple[int, ...] = (3600, 7200, 14400, 28800)
+    # 本机时间夜间静默窗口 [start_hour, end_hour)，仅约束 P2 滞留提醒，永不影响 P0/P1 告警
+    followup_quiet_hours: Optional[tuple[int, int]] = (23, 9)
     # 可点击会话深链的可选客户端 hostId（None=读取 router_meta 持久值；""=显式禁用 hostId 输出裸深链）
     thread_link_host_id: Optional[str] = field(
         default_factory=default_thread_link_host_id
     )
+    # v1.7：交互式通知卡片与统一派发确认卡片配置（依赖 Codex Desktop 内置 visualize 运行时，保留文本兜底）
+    enable_interactive_cards: bool = field(
+        default_factory=default_enable_interactive_cards
+    )
+    # 启用卡片且卡片目录可用时，session_dispatch 默认优先渲染统一交互派发卡片而非单字段 Elicitation
+    prefer_interactive_dispatch_card: bool = True
+    cards_output_dir: Optional[Path] = None
+    cards_retention_max_files: int = 80
+    dispatch_proposal_ttl_seconds: int = 1800
 
 
 def resolve_thread_link_host_id(

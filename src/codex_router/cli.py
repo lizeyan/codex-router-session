@@ -1,4 +1,4 @@
-"""Codex Session Router 命令行入口（daemon / sync-once / status / mcp）。"""
+"""Codex Session Router 命令行入口（daemon / sync-once / status / schedules / mcp）。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from codex_router.extractor import format_duration, short_cwd
 from codex_router.mcp_server import RouterMcpServer
 from codex_router.pusher import ProactivePusher
 from codex_router.router_session import RouterSessionManager
+from codex_router.scheduler import describe_schedule, format_local_time
 from codex_router.store import RouterStore
 
 
@@ -87,6 +88,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="禁用可恢复报错的自动继续/压缩修复（遇报错直接记录并推送 P0）",
     )
     daemon_cmd.add_argument(
+        "--no-scheduler",
+        action="store_true",
+        help="禁用后台定时/延迟任务调度引擎（任务仍持久化在 SQLite 中）",
+    )
+    daemon_cmd.add_argument(
+        "--push-milestones",
+        action="store_true",
+        help="按需恢复 30s 无条件完成里程碑推送（v1.6 起默认关闭，由未读滞留/已读未续提醒替代）",
+    )
+    daemon_cmd.add_argument(
+        "--no-followup-reminders",
+        action="store_true",
+        help="禁用完成后未读滞留与已读未续主动跟进提醒",
+    )
+    daemon_cmd.add_argument(
+        "--no-quiet-hours",
+        action="store_true",
+        help="关闭滞留提醒的夜间静默窗口（默认本机 23:00–09:00 推迟滞留提醒）",
+    )
+    daemon_cmd.add_argument(
+        "--no-cards",
+        action="store_true",
+        help="禁用 Codex Desktop 原生交互式通知与派发确认卡片（全部回退纯文本与 request_user_input）",
+    )
+    daemon_cmd.add_argument(
         "--exclude-prefix",
         action="append",
         default=[],
@@ -106,6 +132,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--push",
         action="store_true",
         help="对账完成后顺便触发一次空闲主动推送（默认关闭以保持 sync-once 严格只读）",
+    )
+    sync_cmd.add_argument(
+        "--no-cards",
+        action="store_true",
+        help="配合 --push 使用时禁用交互式通知卡片，回退纯文本推送",
     )
     sync_cmd.add_argument(
         "--max-summaries",
@@ -141,6 +172,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="as_json",
         help="以纯 JSON 输出会话列表",
+    )
+
+    schedules_cmd = subparsers.add_parser(
+        "schedules", help="查看当前持久化在本地 SQLite 中的定时与延迟任务"
+    )
+    _add_shared_args(schedules_cmd, suppress_defaults=True)
+    schedules_cmd.add_argument(
+        "--active-only",
+        action="store_true",
+        help="仅列出未完成的定时/延迟任务（隐藏已完成的一次性任务）",
+    )
+    schedules_cmd.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以纯 JSON 输出定时任务列表",
     )
 
     mcp_cmd = subparsers.add_parser("mcp", help="以 stdio 模式运行 MCP 2025-11-25 服务端")
@@ -196,9 +243,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="若已绑定 Router 会话被删/归档，不自动重建",
     )
     push_cmd.add_argument(
+        "--push-milestones",
+        action="store_true",
+        help="额外推送旧版 P2 里程碑完成事件（v1.6 起默认关闭）",
+    )
+    push_cmd.add_argument(
         "--no-milestones",
         action="store_true",
-        help="仅推送 P0/P1 异常告警，跳过 P2 里程碑完成通知",
+        help="跳过旧版 P2 里程碑完成通知（v1.6 起已是默认行为，保留兼容参数）",
+    )
+    push_cmd.add_argument(
+        "--no-cards",
+        action="store_true",
+        help="禁用交互式通知卡片，回退纯文本推送",
     )
     push_cmd.add_argument(
         "--json",
@@ -265,6 +322,28 @@ def _format_status_dashboard(sessions: list[dict[str, Any]], now_ts: float) -> s
         for alert_item in alerts[:2]:
             detail = (alert_item.get("payload") or {}).get("detail") or alert_item["event_type"]
             lines.append(f"  告警 [{alert_item['severity']}]：{detail}")
+    return "\n".join(lines)
+
+
+def _format_schedules_dashboard(schedules: list[dict[str, Any]]) -> str:
+    """将 SQLite 定时/延迟任务渲染为紧凑可读的终端清单。"""
+    if not schedules:
+        return "当前无已配置的定时或延迟任务（默认零任务，可在 Codex Router 会话中按需创建）。"
+    lines: list[str] = [f"Codex Router 定时/延迟任务（共 {len(schedules)} 条）："]
+    for sched in schedules:
+        only_active_tag = " | 仅活跃时触发" if sched.get("only_if_active") else ""
+        next_str = format_local_time(sched.get("next_run_at")) or "-"
+        last_str = format_local_time(sched.get("last_run_at")) or "-"
+        status_tag = sched.get("last_status") or "-"
+        lines.append(
+            f"- [{sched['state']}] {sched['name']} ({sched['schedule_id']}) | "
+            f"{describe_schedule(sched)}{only_active_tag}"
+        )
+        lines.append(
+            f"  下次触发：{next_str} | 上次执行：{last_str}（{status_tag}，累计 {sched['run_count']} 次）"
+        )
+        if sched.get("last_error"):
+            lines.append(f"  最近错误：{sched['last_error']}")
     return "\n".join(lines)
 
 
@@ -353,6 +432,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config.enable_summarizer = not args.no_summarize
         config.enable_proactive_push = not args.no_push
         config.enable_auto_recovery = not args.no_auto_recovery
+        config.enable_scheduler = not args.no_scheduler
+        config.push_milestones = bool(args.push_milestones)
+        config.enable_followup_reminders = not args.no_followup_reminders
+        if args.no_quiet_hours:
+            config.followup_quiet_hours = None
+        if args.no_cards:
+            config.enable_interactive_cards = False
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
         daemon = RouterDaemon(config)
 
@@ -368,6 +454,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config.enable_summarizer = not args.no_summarize
         config.enable_proactive_push = bool(args.push)
         config.enable_auto_recovery = False
+        config.enable_scheduler = False
+        config.enable_followup_reminders = False
+        if args.no_cards:
+            config.enable_interactive_cards = False
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
         daemon = RouterDaemon(config)
         try:
@@ -376,6 +466,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 run_summarizer=not args.no_summarize,
                 run_pusher=bool(args.push),
                 run_recovery=False,
+                run_scheduler=False,
+                run_followup=False,
                 ensure_router_sub=False,
                 max_summaries_per_cycle=args.max_summaries,
             )
@@ -406,6 +498,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(sessions, ensure_ascii=False, indent=2))
         else:
             print(_format_status_dashboard(sessions, time.time()))
+        return 0
+
+    if args.command == "schedules":
+        store = RouterStore(config.db_path)
+        schedules = store.list_schedules(include_completed=not args.active_only)
+        if args.as_json:
+            print(json.dumps(schedules, ensure_ascii=False, indent=2))
+        else:
+            print(_format_schedules_dashboard(schedules))
         return 0
 
     if args.command == "mcp":
@@ -452,7 +553,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "push-once":
-        config.push_milestones = not args.no_milestones
+        config.push_milestones = bool(args.push_milestones) and not bool(args.no_milestones)
+        if args.no_cards:
+            config.enable_interactive_cards = False
         store = RouterStore(config.db_path)
         client = AppServerClient(
             sock_path=config.app_server_sock,

@@ -19,8 +19,10 @@ import time
 from typing import Any, Optional
 
 from codex_router.app_server import RpcError
+from codex_router.cards import strip_redundant_next_step, write_notification_card
 from codex_router.config import RouterConfig, resolve_thread_link_host_id
 from codex_router.extractor import format_thread_markdown_link, truncate_text
+from codex_router.followup import is_in_quiet_hours
 from codex_router.router_session import (
     RouterSessionManager,
     collect_disabled_plugin_ids,
@@ -36,6 +38,7 @@ def format_push_user_line(
     *,
     host_id: Optional[str] = None,
     include_links: bool = True,
+    strip_next_step: bool = False,
 ) -> str:
     """把一批待推事件压缩为适合桌面端单行灰色气泡的触发语；仅降级模式内嵌 URL 且截断绝不腰斩链接。"""
     limit = max_line_chars if max_line_chars is not None else (1400 if include_links else 420)
@@ -48,10 +51,14 @@ def format_push_user_line(
                 str(event_item.get("display_title") or short_id), 24
             )
             payload = event_item.get("payload") or {}
-            detail = truncate_text(
-                str(payload.get("detail") or event_item.get("event_type") or "状态更新"),
-                100,
+            raw_detail = str(
+                payload.get("detail") or event_item.get("event_type") or "状态更新"
             )
+            if strip_next_step:
+                raw_detail = strip_redundant_next_step(
+                    raw_detail, str(payload.get("next_step") or "")
+                )
+            detail = truncate_text(raw_detail, 100)
             clauses.append(f"{severity} {title}({short_id}) {detail}")
         full_plain = f"🔔 [Router 推送 · {len(events)} 条] " + "；".join(clauses)
         if len(full_plain) <= limit:
@@ -120,13 +127,40 @@ def format_push_developer_context(
     events: list[dict[str, Any]],
     *,
     host_id: Optional[str] = None,
+    card_reference: Optional[str] = None,
 ) -> str:
     """构造 UI 不可见的 developer 推送上下文，为下一条推送回合提供精确可点击深链并打破历史无链接惯性。"""
+    if card_reference:
+        # 已渲染包含完整会话进展与快捷按钮的交互卡片时，正文仅保留 1 行直达链接，彻底杜绝与卡片内容重复
+        lines = [
+            "【本回合主动推送（已附交互式通知卡片 · 严禁正文重复卡片内容）】",
+            "即将收到一条 `🔔 [Router 推送` 触发消息。下方交互式卡片已完整展示每个会话的任务大方向、当前进展、风险阻塞、状态详情、建议下一步与快捷操作按钮。",
+            "请严格遵守以下 3 条规则（禁止调用任何工具、禁止寒暄、禁止输出“进展/现象/建议动作/屏蔽提示”等任何重复正文）：",
+            "1. 仅按下方清单原样输出每条 1 行可点击直达链接（绝不剥离 `codex://threads/...` URL）；",
+            "2. 紧接其后另起独立一行**一字不差原样输出**卡片引用行（严禁放进代码块、行内反引号或修改任何字符，不要提及 HTML/脚本/文件路径）；",
+            "3. 除此之外不要补充任何额外说明、分点或总结。",
+            "",
+            "请直接按以下内容输出：",
+        ]
+        for event_item in events:
+            severity = str(event_item.get("severity") or "P2")
+            thread_id = str(event_item["thread_id"])
+            short_id = thread_id[:8]
+            title = truncate_text(
+                str(event_item.get("display_title") or short_id), 32
+            )
+            link_md = format_thread_markdown_link(title, thread_id, host_id=host_id)
+            lines.append(f"- **[{severity}]** {link_md} (`{short_id}`)")
+        lines.append("")
+        lines.append(card_reference)
+        return "\n".join(lines)
+
     lines = [
         "【本回合主动推送数据与强制输出格式（禁止调用工具、禁止寒暄、严禁退回纯文本标题）】",
         "即将收到一条 `🔔 [Router 推送` 触发消息。请严格按以下格式逐条输出极简通知卡片，"
         "并**原样复制**每条对应的 Markdown 可点击链接（绝不剥离 `codex://threads/...` URL）：",
         "- **[P0/P1/P2]** [会话标题](完整URL) (`8位短ID`)",
+        "  - **进展**：简述会话大方向与当前进展（若有）",
         "  - **现象**：一句话描述当前状态或异常",
         "  - **建议动作**：1 句明确可执行建议",
         "",
@@ -134,6 +168,7 @@ def format_push_developer_context(
     ]
     for event_item in events:
         severity = str(event_item.get("severity") or "P2")
+        event_type = str(event_item.get("event_type") or "")
         thread_id = str(event_item["thread_id"])
         short_id = thread_id[:8]
         title = truncate_text(
@@ -145,7 +180,27 @@ def format_push_developer_context(
             str(payload.get("detail") or event_item.get("event_type") or "状态更新"),
             180,
         )
-        lines.append(f"- **[{severity}]** {link_md} (`{short_id}`) | 现象：{detail}")
+        session_ctx = event_item.get("session_context") or {}
+        mission = truncate_text(str(session_ctx.get("mission") or ""), 70)
+        progress_short = truncate_text(str(session_ctx.get("progress_short") or ""), 90)
+        next_step = truncate_text(str(payload.get("next_step") or ""), 90)
+        ctx_parts: list[str] = []
+        if mission:
+            ctx_parts.append(f"目标：{mission}")
+        if progress_short:
+            ctx_parts.append(f"进展：{progress_short}")
+        if next_step:
+            ctx_parts.append(f"建议下一步：{next_step}")
+        ctx_suffix = (" | " + " / ".join(ctx_parts)) if ctx_parts else ""
+        extra_hint = ""
+        if event_type in ("unread_stale", "read_idle"):
+            extra_hint = (
+                f" | 快捷说明：若无需再跟进或分类有误，建议动作中提醒用户可直接回复"
+                f"“屏蔽 {short_id} 本轮提醒”或“永久屏蔽 {short_id} 滞留提醒”"
+            )
+        lines.append(
+            f"- **[{severity}]** {link_md} (`{short_id}`) | 现象：{detail}{ctx_suffix}{extra_hint}"
+        )
     return "\n".join(lines)
 
 
@@ -186,6 +241,35 @@ def is_event_still_valid(
         )
     if event_type == "milestone":
         return live_status != "active"
+    if event_type in ("unread_stale", "read_idle"):
+        if live_status in ("active", "systemError"):
+            return False
+        if live_state.get("followup_suppressed_forever"):
+            return False
+        muted_until = live_state.get("muted_until")
+        if muted_until is not None and int(muted_until) > now_ts:
+            return False
+        payload = event_item.get("payload") or {}
+        expected_turn_id = payload.get("completed_turn_id")
+        live_turn_id = live_state.get("completed_turn_id")
+        if expected_turn_id and live_turn_id != expected_turn_id:
+            return False
+        if (
+            expected_turn_id
+            and live_state.get("followup_suppressed_turn_id") == expected_turn_id
+        ):
+            return False
+        if event_type == "unread_stale":
+            return bool(live_state.get("has_unread"))
+        # 若已有更新次数的已读未续提醒生成，旧次数待推事件自动过期，避免跨夜或忙后重复推送
+        reminder_index = payload.get("reminder_index")
+        latest_count = int(live_state.get("read_idle_reminder_count") or 0)
+        if isinstance(reminder_index, int) and latest_count > reminder_index:
+            return False
+        return (
+            not bool(live_state.get("has_unread"))
+            and live_state.get("followup_status") == "awaiting_user"
+        )
     return True
 
 
@@ -229,15 +313,26 @@ class ProactivePusher:
 
         expired_ids: list[str] = []
         settling_events: list[dict[str, Any]] = []
+        quiet_deferred_events: list[dict[str, Any]] = []
         ready_events: list[dict[str, Any]] = []
+        in_quiet_hours = is_in_quiet_hours(current_ts, self._config.followup_quiet_hours)
         for event_item in candidates:
             if not is_event_still_valid(event_item, current_ts, self._config):
                 expired_ids.append(str(event_item["event_id"]))
                 continue
             severity = str(event_item.get("severity") or "P2")
+            event_type = str(event_item.get("event_type") or "")
+            # 夜间静默窗口仅推迟滞留提醒（保留 pending 等次日复核推送），绝不影响 P0/P1 告警
+            if event_type in ("unread_stale", "read_idle") and in_quiet_hours:
+                quiet_deferred_events.append(event_item)
+                continue
             age_s = max(0.0, current_ts - float(event_item.get("created_at") or 0))
-            # P0 硬异常 0 秒立即推送；P1/P2 需度过稳定观察窗口后再推送
-            if severity != "P0" and age_s < self._config.push_settle_seconds:
+            # P0 硬异常与已经历 15m/30m 滞留阈值的跟进提醒立即推送；其余 P1/P2 需度过稳定观察窗口
+            if (
+                severity != "P0"
+                and event_type not in ("unread_stale", "read_idle")
+                and age_s < self._config.push_settle_seconds
+            ):
                 settling_events.append(event_item)
                 continue
             if len(ready_events) < self._config.push_batch_max_events:
@@ -252,6 +347,14 @@ class ProactivePusher:
                     "action": "deferred",
                     "reason": "settling",
                     "settling_count": len(settling_events),
+                    "expired_count": len(expired_ids),
+                    "pushed_count": 0,
+                }
+            if quiet_deferred_events:
+                return {
+                    "action": "deferred",
+                    "reason": "quiet_hours",
+                    "quiet_deferred_count": len(quiet_deferred_events),
                     "expired_count": len(expired_ids),
                     "pushed_count": 0,
                 }
@@ -318,7 +421,29 @@ class ProactivePusher:
                 }
 
         effective_host_id = resolve_thread_link_host_id(self._config, self._store)
-        # 优先经 UI 不可见的 thread/inject_items 下发精确深链与格式约束，既保持灰色气泡整洁又压制轻量模型历史惯性
+        raw_created = router_state.get("created_at") if router_state.get("exists") else None
+        router_created_at: Optional[float] = None
+        if raw_created is not None:
+            try:
+                router_created_at = float(raw_created)
+            except (TypeError, ValueError):
+                router_created_at = None
+        card_info: Optional[dict[str, str]] = None
+        if self._config.enable_interactive_cards:
+            try:
+                card_info = write_notification_card(
+                    pending,
+                    config=self._config,
+                    store=self._store,
+                    router_thread_id=router_tid,
+                    router_created_at=router_created_at,
+                    host_id=effective_host_id,
+                )
+            except Exception as exc:
+                LOGGER.warning("生成主动推送交互卡片失败，自动降级纯文本推送: %s", exc)
+                card_info = None
+
+        # 优先经 UI 不可见的 thread/inject_items 下发精确深链与交互卡片引用，既保持灰色气泡整洁又压制轻量模型历史惯性
         link_injection_mode = "developer_inject"
         try:
             self._client.request(
@@ -333,7 +458,13 @@ class ProactivePusher:
                                 {
                                     "type": "input_text",
                                     "text": format_push_developer_context(
-                                        pending, host_id=effective_host_id
+                                        pending,
+                                        host_id=effective_host_id,
+                                        card_reference=(
+                                            card_info["card_reference"]
+                                            if card_info
+                                            else None
+                                        ),
                                     ),
                                 }
                             ],
@@ -342,10 +473,15 @@ class ProactivePusher:
                 },
                 timeout=15.0,
             )
-            push_line = format_push_user_line(pending, include_links=False)
+            push_line = format_push_user_line(
+                pending,
+                include_links=False,
+                strip_next_step=card_info is not None,
+            )
         except RpcError as exc:
             LOGGER.warning("推送前注入 developer 深链上下文失败，降级写入触发语: %s", exc)
             link_injection_mode = "user_line_fallback"
+            card_info = None
             push_line = format_push_user_line(
                 pending, host_id=effective_host_id, include_links=True
             )
@@ -388,6 +524,9 @@ class ProactivePusher:
             "push_line": push_line,
             "link_injection_mode": link_injection_mode,
         }
+        if card_info is not None:
+            result["card_path"] = card_info["card_path"]
+            result["card_reference"] = card_info["card_reference"]
         if healed_info is not None:
             result["healed_router"] = healed_info
         return result

@@ -22,9 +22,11 @@ from codex_router.extractor import (
     extract_subagent_parent_id,
     inspect_thread_facts,
 )
+from codex_router.followup import evaluate_followup_reminders
 from codex_router.pusher import ProactivePusher
 from codex_router.recovery import AutoRecoveryManager
 from codex_router.router_session import RouterSessionManager
+from codex_router.scheduler import TaskScheduler
 from codex_router.store import RouterStore
 from codex_router.summarizer import SessionSummarizer
 
@@ -44,6 +46,7 @@ class RouterDaemon:
         router_manager: Optional[RouterSessionManager] = None,
         pusher: Optional[ProactivePusher] = None,
         recovery_manager: Optional[AutoRecoveryManager] = None,
+        scheduler: Optional[TaskScheduler] = None,
     ) -> None:
         self.config = config
         self.store = store or RouterStore(config.db_path)
@@ -67,6 +70,9 @@ class RouterDaemon:
         )
         self.recovery_manager = recovery_manager or AutoRecoveryManager(
             self.client, self.store, self.config
+        )
+        self.scheduler = scheduler or TaskScheduler(
+            self.client, self.store, self.config, self.router_manager
         )
 
         self._stop_event = threading.Event()
@@ -166,6 +172,8 @@ class RouterDaemon:
         run_summarizer: Optional[bool] = None,
         run_pusher: Optional[bool] = None,
         run_recovery: Optional[bool] = None,
+        run_scheduler: Optional[bool] = None,
+        run_followup: Optional[bool] = None,
         ensure_router_sub: Optional[bool] = None,
         max_summaries_per_cycle: int = 4,
     ) -> dict[str, Any]:
@@ -181,6 +189,14 @@ class RouterDaemon:
         )
         should_recover = (
             self.config.enable_auto_recovery if run_recovery is None else run_recovery
+        )
+        should_schedule = (
+            self.config.enable_scheduler if run_scheduler is None else run_scheduler
+        )
+        should_followup = (
+            self.config.enable_followup_reminders
+            if run_followup is None
+            else run_followup
         )
         should_keep_router_sub = (
             self.config.keep_router_subscribed
@@ -366,6 +382,8 @@ class RouterDaemon:
                 consecutive_fails=facts["consecutive_fails"],
                 last_seen_item_id=facts["last_seen_item_id"],
                 facts=facts,
+                now_ts=int(now_ts),
+                recent_window_seconds=self.config.recent_window_seconds,
             )
             managed_count += 1
 
@@ -444,10 +462,12 @@ class RouterDaemon:
                     thread_events_created += 1
 
             completed_transition = (
-                diff["prev_status"] == "active" and diff["new_status"] == "idle"
+                bool(diff.get("new_completed_turn"))
+                or (diff["prev_status"] == "active" and diff["new_status"] == "idle")
             )
             if (
-                completed_transition
+                self.config.push_milestones
+                and completed_transition
                 and not facts["anomalies"]
                 and not recovery_res["suppress_milestone"]
             ):
@@ -494,9 +514,29 @@ class RouterDaemon:
                     if summary_res is not None:
                         summaries_refreshed += 1
 
+        followup_result: Optional[dict[str, Any]] = None
+        if should_followup:
+            followup_result = evaluate_followup_reminders(
+                self.store,
+                self.config,
+                now_ts=now_ts,
+                exclude_thread_id=bound_router_tid,
+            )
+            events_created += int(followup_result.get("events_created") or 0)
+
         push_result: Optional[dict[str, Any]] = None
         if should_push:
             push_result = self.pusher.flush_pending_events()
+
+        schedule_result: Optional[dict[str, Any]] = None
+        if should_schedule:
+            pushed_this_cycle = bool(
+                push_result and int(push_result.get("pushed_count") or 0) > 0
+            )
+            schedule_result = self.scheduler.process_due_schedules(
+                now_ts=now_ts,
+                allow_dispatch=not pushed_this_cycle,
+            )
 
         self._baseline_initialized = True
         elapsed_ms = round((time.perf_counter() - start_clock) * 1000.0, 1)
@@ -507,7 +547,9 @@ class RouterDaemon:
             "events_created": events_created,
             "summaries_refreshed": summaries_refreshed,
             "recoveries_triggered": recoveries_triggered,
+            "followup_result": followup_result,
             "push_result": push_result,
+            "schedule_result": schedule_result,
         }
 
     def stop(self) -> None:
@@ -529,13 +571,17 @@ class RouterDaemon:
                     backoff_s = 1.0
                 stats = self.reconcile_once()
                 pushed_count = (stats.get("push_result") or {}).get("pushed_count", 0)
+                scheduled_count = (stats.get("schedule_result") or {}).get(
+                    "triggered_count", 0
+                )
                 LOGGER.info(
-                    "对账完成: managed=%d events=%d summaries=%d recoveries=%d pushed=%d elapsed=%.1fms",
+                    "对账完成: managed=%d events=%d summaries=%d recoveries=%d pushed=%d scheduled=%d elapsed=%.1fms",
                     stats["managed_sessions"],
                     stats["events_created"],
                     stats["summaries_refreshed"],
                     stats["recoveries_triggered"],
                     pushed_count,
+                    scheduled_count,
                     stats["elapsed_ms"],
                 )
                 wait_timeout = self.config.reconcile_interval_seconds
@@ -544,6 +590,12 @@ class RouterDaemon:
                     if next_retry_at is not None:
                         wait_timeout = min(
                             wait_timeout, max(1.0, next_retry_at - time.time())
+                        )
+                if self.config.enable_scheduler:
+                    next_schedule_at = self.store.next_schedule_wake_at()
+                    if next_schedule_at is not None:
+                        wait_timeout = min(
+                            wait_timeout, max(0.5, next_schedule_at - time.time())
                         )
                 self._wake_event.wait(timeout=wait_timeout)
                 self._wake_event.clear()

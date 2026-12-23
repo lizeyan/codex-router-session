@@ -135,6 +135,8 @@ class RouterMcpServerTest(unittest.TestCase):
         self.config = RouterConfig(
             db_path=self.db_path,
             fast_decline_threshold_ms=100.0,
+            enable_interactive_cards=False,
+            cards_output_dir=self.tmp_root / "cards",
         )
         self.store = RouterStore(self.db_path)
         now_ts = int(time.time())
@@ -169,7 +171,7 @@ class RouterMcpServerTest(unittest.TestCase):
         self._tmp_dir.cleanup()
 
     def test_tools_list_all_declare_read_only_hint(self) -> None:
-        """5 个 MCP 工具必须全部声明 readOnlyHint=True（Spike 2 生产硬约束）。"""
+        """6 个 MCP 工具必须全部声明 readOnlyHint=True（Spike 2 生产硬约束）。"""
         server = RouterMcpServer(
             self.config,
             store=self.store,
@@ -200,6 +202,7 @@ class RouterMcpServerTest(unittest.TestCase):
                 "session_dispatch",
                 "session_create",
                 "alerts_control",
+                "schedules_control",
             },
         )
         for tool in tools:
@@ -827,7 +830,12 @@ class RouterMcpServerTest(unittest.TestCase):
         self.assertEqual(acked["thread_url"], f"codex://threads/target-busy-0001{suffix}")
 
         # 显式设为空串时强制退回本机裸深链（不读 router_meta）
-        bare_cfg = RouterConfig(db_path=self.db_path, thread_link_host_id="")
+        bare_cfg = RouterConfig(
+            db_path=self.db_path,
+            thread_link_host_id="",
+            enable_interactive_cards=False,
+            cards_output_dir=self.tmp_root / "cards",
+        )
         bare_server = RouterMcpServer(
             bare_cfg,
             store=self.store,

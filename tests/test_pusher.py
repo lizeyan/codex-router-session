@@ -107,7 +107,9 @@ class ProactivePusherTest(unittest.TestCase):
         self.config = RouterConfig(
             db_path=self.db_path,
             router_cwd=self.tmp_root / "router-home",
+            cards_output_dir=self.tmp_root / "cards",
             push_settle_seconds=30,
+            push_milestones=True,
         )
         self.store = RouterStore(self.db_path)
         now_ts = int(time.time())

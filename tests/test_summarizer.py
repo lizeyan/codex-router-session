@@ -110,10 +110,14 @@ class SummarizerTest(unittest.TestCase):
 
     def test_parse_fenced_json_and_glossary(self) -> None:
         """解析带 Markdown 代码块包裹的 JSON 输出并规整术语表。"""
-        raw = '```json\n{"recommended_title":"ACC CPU 根因定位与切窗修复","mission":"修复切窗丢失","progress_short":"回归测试通过","progress_detail":"已修复切窗截断并通过回归","blocker_or_risk":"","next_step":"准备提交","glossary_entries":[{"term":"ACC CPU","meaning":"核心性能诊断场景"}]}\n```'
+        raw = '```json\n{"recommended_title":"ACC CPU 根因定位与切窗修复","mission":"修复切窗丢失","progress_short":"回归测试通过","progress_detail":"已修复切窗截断并通过回归","blocker_or_risk":"","next_step":"准备提交","followup_status":"awaiting_user","glossary_entries":[{"term":"ACC CPU","meaning":"核心性能诊断场景"}]}\n```'
         parsed = parse_summary_json(raw)
         self.assertEqual(parsed["blocker_or_risk"], "无")
+        self.assertEqual(parsed["followup_status"], "awaiting_user")
         self.assertEqual(parsed["glossary"], {"ACC CPU": "核心性能诊断场景"})
+        # 旧模型漏传或传非法值时温和降级为 None，不中断解析
+        legacy = parse_summary_json('{"recommended_title":"t","mission":"m","progress_short":"p","progress_detail":"d","blocker_or_risk":"无","next_step":"n","glossary_entries":[]}')
+        self.assertIsNone(legacy["followup_status"])
 
     def test_bootstrap_then_incremental_preserves_glossary_and_fallback(self) -> None:
         """验证冷启动 -> 增量更新合并历史 glossary，且支持 outputSchema 自动降级。"""
@@ -179,6 +183,7 @@ class SummarizerTest(unittest.TestCase):
                 "progress_detail": "切窗修复和回归测试均已通过验证",
                 "blocker_or_risk": "无",
                 "next_step": "发起 MR 评审",
+                "followup_status": "waiting_external",
                 "glossary_entries": [{"term": "切窗推理", "meaning": "长监控窗口分段分析逻辑"}],
             }
         )
@@ -190,6 +195,7 @@ class SummarizerTest(unittest.TestCase):
         assert saved is not None
         self.assertTrue(saved["bootstrap_done"])
         self.assertEqual(saved["display_title"], "ACC CPU 根因定位与切窗修复")
+        self.assertEqual(saved["followup"]["status"], "waiting_external")
         self.assertIn("ACC CPU", saved["summary"]["glossary"])
         self.assertIn("切窗推理", saved["summary"]["glossary"])
 

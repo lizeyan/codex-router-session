@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Codex Session Router — 产品与架构设计文档（v1.4 · 四级可恢复报错自动修复、稳定性根治与项目目录确认版）</title>
+  <title>Codex Session Router — 产品与架构设计文档（v1.7 · 原生交互式通知与统一派发卡片、滞留提醒与定时调度版）</title>
   <style>
     :root {
       --bg: #f6f7fb;
@@ -888,7 +888,7 @@
       </nav>
 
       <div class="sidebar-meta">
-        <div><strong>文档版本：</strong>v1.4（四级自动修复 + 稳定性根治 + 项目目录确认）</div>
+        <div><strong>文档版本：</strong>v1.7（原生交互通知与统一派发卡片 + 滞留跟进 + 定时调度）</div>
         <div><strong>协议基线：</strong><code>codex-cli 0.174.0</code></div>
         <div><strong>主用客户端：</strong>Codex Desktop（兼容 CLI / VSCode）</div>
         <div><strong>交付形态：</strong>本地常驻 Daemon + Codex 插件壳</div>
@@ -915,7 +915,7 @@
           <div class="pillar">
             <div class="pillar-label">Pillar 02 · 统一双向交互</div>
             <div class="pillar-title">单一 Router 派发 + 主动推送</div>
-            <p class="pillar-desc">一句话向已有/新建会话派发任务（含明确项目名与 <code>cwd</code> 的一键确认卡片）；常见上游/上下文报错自动分级续跑最多 2 次，失败或不可恢复异常再精准触达。</p>
+            <p class="pillar-desc">一句话跨会话派发（单一非阻塞交互卡片同时呈现 Top 5 候选会话进度与「同卡新建会话」项目目录配置）、按需编排定时/延迟任务（默认零任务）；常见报错分级自动修复最多 2 次，所有异常与滞留提醒均支持携带完整进展的原生交互通知卡片一键处理。</p>
           </div>
           <div class="pillar">
             <div class="pillar-label">Pillar 03 · 零新客户端形态</div>
@@ -937,7 +937,7 @@
           <strong>核心设计判断：</strong>在 Codex 现有扩展体系中，<strong>Codex 插件（Plugin）并非独立常驻进程</strong>，而是封装 <code>skills</code>、<code>hooks</code>、<code>mcpServers</code> 与定时任务的配置与分发壳。因此「插件」与「独立服务」并非二选一，最优落地形态是<strong>以本地常驻守护进程（Daemon）承担状态监听、增量摘要、异常判定与推送调度，用 Codex 插件打包 MCP 工具、Router Skill 和保活 Hook</strong>，让用户安装一次即可在原生 Codex 客户端中无缝使用。
         </div>
 
-        <h3>已锁定的 10 项关键产品与架构决策</h3>
+        <h3>已锁定的 13 项关键产品与架构决策</h3>
         <div class="decision-grid">
           <div class="decision-item">
             <div class="d-key"><span>D1 · 被管会话范围</span><span class="badge ok">已确认</span></div>
@@ -961,11 +961,11 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D6 · 交互确认承载形态</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">采用<strong>双层原生交互确认卡片</strong>：MCP 层优先尝试单字段 <code>oneOf</code> + <code>default</code> 的 <strong>MCP Elicitation（<code>mode: "form"</code>）</strong>；当客户端不支持或 Desktop「完全访问」（<code>approvalPolicy: "never"</code>）导致 Elicitation 在 <code>&lt;100ms</code> 内被跳过时，Router 在<strong>同一回合内</strong>立即调用 Default Mode 开启的原生 <strong><code>request_user_input</code>（<code>features.default_mode_request_user_input=True</code>）</strong>弹出 2~3 个可点击按钮卡片（推荐项居首并附 <code>(Recommended)</code> + 1 项次优备选 + <code>取消派发</code>，客户端自带 <code>Other</code>），全程不要求用户关闭「完全访问」；仅当两者均不可用时降级为简洁编号文本确认。</div>
+            <div class="d-val">采用<strong>三层渐进式交互确认体系（v1.7 升级）</strong>：① <strong>首选「原生非阻塞交互式派发卡片」</strong>（基于 Codex Desktop <code>visualize</code> 沙盒 HTML 片段 + <code>window.openai.sendFollowUpMessage</code>），突破 3 按钮上限，一卡容纳 Top 5 候选会话进展、单会话执行策略切换与「同卡新建会话（项目目录 + 自定义路径 + worktree 开关 + 标题编辑）」，原文与单次令牌存于 SQLite <code>dispatch_proposals</code>；② 启用 <code>--no-cards</code> 或非卡片模式时，回退至单字段 MCP Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮卡片（兼容 Desktop「完全访问」）；③ 无卡片环境统一降级为简洁文本编号确认 + 可点击 <code>codex://threads/...</code> 深链。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D7 · 写操作确认与 V1 审批边界</span><span class="badge ok">已确认</span></div>
-            <div class="d-val"><strong>全量派发与项目目录确认（v1.3–v1.4 升级）</strong>：向任何已有会话执行 <code>session_dispatch</code> 前（无论 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>），均先弹一键确认卡片并做双向 TOCTOU 实时校验；无关联会话拟新建时，<code>request_user_input</code> 卡片与按钮必须写明目标项目名与 <code>cwd</code>，创建回执同样包含 <code>project</code> 与 <code>cwd</code>。V1 对原会话等待审批/输入仅做告警与指引，不做远程代审批（留 V2）。</div>
+            <div class="d-val"><strong>全量派发与同卡新建确认（v1.3–v1.7 升级）</strong>：向任何已有会话或新建会话执行 <code>session_dispatch</code> 前（无论 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>），均先生成带单次防重放令牌的统一确认卡片并做双向 TOCTOU 实时校验（闲转忙自动重弹忙态卡片）；用户可在同一卡片内切换候选目标、修改策略或直接选择目标项目 <code>cwd</code>/<code>worktree</code> 新建会话，创建与派发回执明确包含 <code>project</code>、<code>cwd</code> 与可点击深链。V1 对原会话等待审批/输入仅做告警与指引，不做远程代审批（留 V2）。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D8 · 双层自动总结与成本</span><span class="badge ok">已确认</span></div>
@@ -978,6 +978,18 @@
           <div class="decision-item">
             <div class="d-key"><span>D10 · 单一 Router 生命周期</span><span class="badge ok">已确认</span></div>
             <div class="d-val">SQLite 持久绑定唯一 <code>router_thread_id</code>，置顶至独立侧边栏分组并由 Daemon 常驻订阅保活；通过极简持久化 <code>baseInstructions</code> + <code>&lt;router_cwd&gt;/AGENTS.md</code>、物理裁剪 <code>shell/multi_agent/apps</code> 等无关特性与 <code>effort="low"</code> 实现秒级响应与职责硬边界；误删/归档自动自愈；直接依赖 Codex 原生上下文压缩。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D11 · 通用定时与延迟任务（v1.5）</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">默认<strong>零内置任务</strong>，仅在用户主动提出时由 Router 通过 <code>schedules_control</code> 按需创建一次性延迟/定时（<code>once</code>）、周期循环（<code>interval</code>）或每日/按星期（<code>daily</code>）任务，不局限于进度汇报；所有到期任务统一在 <code>Codex Router</code> 空闲时以 <code>turnTrigger="router_scheduled_task"</code> 触发并<strong>允许调用 MCP 工具</strong>，且受 <code>slot_key</code> 幂等去重、漏跑收敛（最多补跑 1 次）、推送互斥避让与瞬时错误 3 次退避重试保护。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D12 · 完成后滞留跟进提醒（v1.6）</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">以<strong>「未读滞留 + 已读未续」</strong>替代默认 30s 无条件完成推送（<code>push_milestones=False</code>，保留 <code>--push-milestones</code> 开关）：① 回合完成后 <code>has_unread=True</code> 满 <strong>15 分钟</strong>无条件提醒最多 <strong>1 次</strong>；② 已读后复用 Layer 2 摘要新增的 <code>followup_status</code>（仅 <code>awaiting_user</code> 生效，排除 <code>HOLD/已完成</code> 标题与已屏蔽会话），从 <code>read_at</code> 起满 <strong>30 分钟</strong>首次提醒并附 <code>next_step</code>，随后按 <code>+1h/+2h/+4h/+8h</code> 阶梯退避最多提醒 <strong>5 次</strong>；内置升级冷启动基线防刷屏、<code>23:00–09:00</code> 夜间静默（不影响 P0/P1）与 <code>alerts_control</code> 本轮/永久快捷屏蔽。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D13 · 全通知与统一派发交互卡片（v1.7）</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">全面启用 Codex Desktop 原生内嵌交互卡片（<code>cards.py</code> 确定性 HTML 模板，零 LLM 生成 token、通过官方 <code>render.py --check</code> 校验，<strong>正文与卡片零重复，无卡自动回退完整文本兜底</strong>）：① <strong>全 7 类通知推送</strong>在卡片内完整展示会话项目、分支、大方向（<code>mission</code>）、当前进展（<code>progress_short</code>）、非空阻塞风险、去重事件详情与 <code>next_step</code>；卡片标题与<code>前往会话</code>均采用原生 <code>codex://threads/...</code> 深链直接跳转，控制按钮按事件类型差异化挂载（屏蔽本轮/永久、发起分叉续接、静默 1 小时、确认已知晓），卡片上方正文仅保留 1 行原生可点击直达链接；② <strong>任务派发</strong>升级为单一非阻塞「统一派发确认卡片」，正文仅保留 1 句简短引导，一卡支持多候选会话与「同卡新建会话」一次确认，令牌持久化于 SQLite 第 7 张表 <code>dispatch_proposals</code>（TTL 30m，原子消费防双击）；③ Router 插件白名单自动放行 <code>visualize</code> 官方插件，可用 <code>--no-cards</code> 全局关闭。</div>
           </div>
         </div>
       </section>
@@ -1183,7 +1195,7 @@
             <rect x="38" y="190" width="215" height="80" rx="9" fill="#eff6ff" stroke="#60a5fa" />
             <text x="145" y="211" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e3a8a">Router Session（单实例）</text>
             <text x="145" y="229" text-anchor="middle" font-size="11" fill="#334155">普通 Thread + Router Skill</text>
-            <text x="145" y="246" text-anchor="middle" font-size="10.5" fill="#475569">调用 5 个 MCP 工具 + 弹 Elicitation</text>
+            <text x="145" y="246" text-anchor="middle" font-size="10.5" fill="#475569">调用 6 个 MCP 工具 + 弹确认卡片</text>
             <text x="145" y="261" text-anchor="middle" font-size="10.5" fill="#2563eb">Codex 原生压缩 · 独立分组置顶</text>
 
             <rect x="274" y="190" width="268" height="80" rx="9" fill="#f8fafc" stroke="#94a3b8" />
@@ -1204,7 +1216,7 @@
 
             <rect x="722" y="190" width="110" height="78" rx="8" fill="#ffffff" stroke="#5eead4" />
             <text x="777" y="212" text-anchor="middle" font-size="12" font-weight="700" fill="#115e59">MCP 入口</text>
-            <text x="777" y="230" text-anchor="middle" font-size="10.5" fill="#475569">5 个通用工具</text>
+            <text x="777" y="230" text-anchor="middle" font-size="10.5" fill="#475569">6 个通用工具</text>
             <text x="777" y="245" text-anchor="middle" font-size="10.5" fill="#475569">支持 Elicitation</text>
             <text x="777" y="260" text-anchor="middle" font-size="10.5" fill="#475569">桥接 Daemon</text>
 
@@ -1239,15 +1251,15 @@
             <text x="195" y="526" text-anchor="middle" font-size="10.5" fill="#93c5fd">thread/fork(beforeTurnId) + Git worktree 管理</text>
 
             <rect x="368" y="470" width="314" height="70" rx="8" fill="#1e293b" stroke="#f59e0b" />
-            <text x="525" y="491" text-anchor="middle" font-size="12" font-weight="700" fill="#fde68a">Anomaly &amp; Push Engine（异常与推送引擎）</text>
-            <text x="525" y="509" text-anchor="middle" font-size="10.5" fill="#cbd5e1">四级自动修复(≤2次) · P0/P1 异常检测 · 冷却去重</text>
-            <text x="525" y="526" text-anchor="middle" font-size="10.5" fill="#fcd34d">Router 空闲时 turn/start 推送 + 可选副通道</text>
+            <text x="525" y="491" text-anchor="middle" font-size="12" font-weight="700" fill="#fde68a">Anomaly, Push &amp; Scheduler Engine</text>
+            <text x="525" y="509" text-anchor="middle" font-size="10.5" fill="#cbd5e1">四级自动修复(≤2次) · P0/P1 推送 · 定时/延迟调度</text>
+            <text x="525" y="526" text-anchor="middle" font-size="10.5" fill="#fcd34d">空闲 turn/start 互斥触发 · 槽位去重与退避重试</text>
 
             <rect x="724" y="330" width="236" height="106" rx="12" fill="#ffffff" stroke="#64748b" stroke-width="1.4" filter="url(#shadow)" />
             <text x="842" y="354" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">⑤ 本地持久存储（SQLite）</text>
             <text x="842" y="374" text-anchor="middle" font-size="11" fill="#475569">~/.codex/router/state.sqlite</text>
             <text x="842" y="394" text-anchor="middle" font-size="10.5" fill="#64748b">router_meta · managed_sessions</text>
-            <text x="842" y="410" text-anchor="middle" font-size="10.5" fill="#64748b">events · dispatch · recovery（5 表）</text>
+            <text x="842" y="410" text-anchor="middle" font-size="10.5" fill="#64748b">events · dispatch · recovery · schedules（6 表）</text>
             <text x="842" y="426" text-anchor="middle" font-size="10.5" fill="#0f766e">与聊天历史解耦，重建零丢失</text>
 
             <rect x="724" y="452" width="236" height="102" rx="12" fill="#fffbeb" stroke="#d97706" stroke-dasharray="5 3" />
@@ -1284,10 +1296,10 @@
           <li><strong>② 本地共享 <code>codex app-server</code></strong>：作为唯一事实来源（Source of Truth）托管全部会话的运行态、对话历史与权限流。它通过本机 Unix Domain Socket（<code>app-server-control.sock</code>，WebSocket + JSON-RPC 2.0）同时服务于桌面端、CLI 与 Router Daemon。</li>
           <li><strong>③ Codex 插件壳（<code>.codex-plugin</code>）</strong>：负责“安装即生效”的集成胶水，包含三项静态声明：
             (a) <strong>Router Skill</strong>（约束 <code>router session</code> 的汇报风格、忙态分析方法与播报格式）；
-            (b) <strong>MCP Server</strong>（以轻量 stdio 或本地 Unix Socket 桥接进程将 Router Daemon 的 5 个工具暴露给 <code>router session</code>，支持原生的 <code>elicitation/create</code> 表单请求）；
+            (b) <strong>MCP Server</strong>（以轻量 stdio 桥接进程将 Router Daemon 的 6 个通用工具暴露给 <code>router session</code>，支持原生的 <code>elicitation/create</code> 表单请求）；
             (c) <strong>Async Hooks</strong>（随插件 <code>hooks/hooks.json</code> 分发，原生以 <code>source: "plugin"</code> / <code>trusted</code> 跨目录生效，同时监听互斥的 <code>Stop</code> 与 <code>Interrupt</code> 以及 <code>SessionStart</code>、<code>PermissionRequest</code>、<code>PostToolUse</code>，补充工具级细粒度遥测并自动拉起保活 Daemon）。</li>
-          <li><strong>④ Router Daemon（本地常驻服务）</strong>：独立运行在用户态后台进程中（通过 PID 文件锁保证单实例），内部包含 5 个职责清晰的模块：
-            <code>AppServer Client</code>（长连接与 RPC 重试）、<code>State &amp; Ingest Engine</code>（事实状态同步与增量游标）、<code>Incremental Summarizer</code>（轻量 LLM 摘要）、<code>Dispatch Coordinator</code>（跨会话任务派发与 worktree 隔离）、<code>Anomaly &amp; Push Engine</code>（异常判定、去重冷却与空闲推送）。</li>
+          <li><strong>④ Router Daemon（本地常驻服务）</strong>：独立运行在用户态后台进程中（通过 PID 文件锁保证单实例），内部包含 7 个职责清晰的模块：
+            <code>AppServer Client</code>（长连接与 RPC 重试）、<code>State &amp; Ingest Engine</code>（事实状态同步与增量游标）、<code>Incremental Summarizer</code>（轻量 LLM 摘要与 <code>followup_status</code> 分流）、<code>Dispatch Coordinator</code>（跨会话任务派发、worktree 隔离与 <code>dispatch_proposals</code> 防重放）、<code>Anomaly, Follow-up &amp; Push Engine</code>（异常判定、四级自动修复、滞留跟进、去重冷却与空闲推送）、<code>Task Scheduler</code>（v1.5 通用定时与延迟任务调度引擎）以及 <code>Interactive Card Renderer</code>（v1.7 <code>cards.py</code>，零 LLM 成本确定性渲染全通知卡片与统一派发卡片并自动滚动清理）。</li>
           <li><strong>⑤ 本地持久存储（SQLite）</strong>：独立于 Codex 自身数据库存放于 <code>~/.codex/router/state.sqlite</code>（启用 WAL 模式），保存单实例绑定 ID、被管会话最新摘要、告警去重窗口与派发审计日志。即使 <code>router session</code> 被删除或上下文被 Codex 压缩，全局状态依然完整可恢复。</li>
           <li><strong>⑥ 安全与故障隔离边界</strong>：所有通信严格限制在本机回环/Unix Socket（权限 <code>0600</code>），不监听公网端口；<strong>Router Daemon 任何异常退出或重启均不会中断任何正在运行的业务 session</strong>，重连后自动通过 <code>thread/list</code> 与增量游标补齐状态。</li>
         </ul>
@@ -1450,7 +1462,7 @@
           <div class="card">
             <div class="card-title"><span class="badge p2">Layer 2</span> 全会话双尺度自包含摘要（轻量 LLM，事件驱动）</div>
             <ul>
-              <li><strong>全会话大方向 + 双档进展输出</strong>：持久化 <code>mission</code>（整个会话的大方向/总目标，跨回合保持稳定，不因末轮收尾动作跑偏）、<code>progress_short</code>（总览看板 ≤50 字精简版）、<code>progress_detail</code>（单会话详版）、<code>blocker_or_risk</code>（仅记当前未解阻塞/异常）、<code>next_step</code> 及 <code>session_glossary</code>（会话级术语释义表）。</li>
+              <li><strong>全会话大方向 + 双档进展与跟进分类输出</strong>：持久化 <code>mission</code>（整个会话的大方向/总目标，跨回合保持稳定，不因末轮收尾动作跑偏）、<code>progress_short</code>（总览看板 ≤50 字精简版）、<code>progress_detail</code>（单会话详版）、<code>blocker_or_risk</code>（仅记当前未解阻塞/异常）、<code>next_step</code>、<code>followup_status</code>（v1.6 四值跟进判定：<code>awaiting_user</code> / <code>completed</code> / <code>waiting_external</code> / <code>on_hold</code>，几乎零额外成本驱动「已读未续」精准分流）及 <code>session_glossary</code>（会话级术语释义表）。</li>
               <li><strong>零前提自包含 + 初心锚点边界</strong>：假设读者从未打开原会话——<strong>必须保留</strong>用户首轮点名的核心业务 Case / 规则锚点（如 <code>ACC CPU</code>、<code>BurnRatePOT</code>、<code>黑屏规则</code>）；<strong>必须白话化或附释义</strong>中途冒出的内部代号/集群名/样本编号（如 <code>R0</code>、<code>loamppe-gl</code>、<code>035/037</code>），并屏蔽裸 commit SHA、零散文件名等底层噪音。</li>
               <li><strong>冷启动建档 + 增量滚动</strong>：存量会话首次建档走时间轴骨架采样；运行期仅在 <code>Stop</code>/<code>Interrupt</code>、<code>turn/plan/updated</code>、180s 长任务心跳、异常进入时，以「上一版摘要 + 术语表 + 时间正序增量」串行滚动刷新。</li>
               <li><strong>模型复用与零污染</strong>：在 <code>ephemeral: true</code> 临时线程内复用本机 Codex 鉴权调用轻量模型（如 <code>auto/deepseek-v4.1-flash</code>，<code>effort: "low"</code> + <code>outputSchema</code>），不落盘不进侧边栏。</li>
@@ -1663,7 +1675,7 @@
             <ul>
               <li><span class="badge p0">P0 紧急</span> Tier 4 不可恢复硬异常，或 Tier 1–3 自动修复耗尽 2 次后仍失败（及压缩超时/续跑失败合成 P0）→ <strong>立即调度推送</strong>（按 <code>latest_turn_id</code> 永久去重），同时支持触发可选桌面通知 / IM 副通道。</li>
               <li><span class="badge p1">P1 需介入</span> 人工阻塞超时、死循环、静默卡死 → <strong>短窗口聚合（15s）后推送</strong>，避免多个并发异常刷屏。</li>
-              <li><span class="badge p2">P2 进展里程碑</span> 长耗时任务（如运行 ≥2 分钟的 turn）完成、或用户经 Router 亲自派发的任务完成 → <strong>聚合推送进度卡片</strong>（短平快小回合仅静默更新摘要，不推送打扰）。</li>
+              <li><span class="badge p2">P2 滞留跟进（v1.6 主推）</span> 默认关闭 30s 无条件 <code>milestone</code> 推送（<code>push_milestones=False</code>，可由 <code>--push-milestones</code> 恢复），改推<strong>未读滞留（<code>unread_stale</code>，完成 15m 未看，最多 1 次）</strong>与<strong>已读未续（<code>read_idle</code>，<code>awaiting_user</code> 会话已读 30m 无下一步，阶梯退避最多 5 次）</strong>；受夜间静默窗口 <code>23:00–09:00</code> 约束。</li>
               <li><span class="badge p3">P3 过程态</span> 普通工具调用、文件改动、中间推理 → <strong>仅更新 SQLite 事实态，永不主动推送</strong>。</li>
             </ul>
           </div>
@@ -1673,7 +1685,7 @@
               <li><strong>空闲直推与未读驱动（Spike 3 已实测验证）</strong>：检测到 <code>router session</code> 处于 <code>idle</code> 时，Daemon 在独立连接上可直接调用 <code>turn/start(turnTrigger="router_proactive_push", effort="low")</code>（若为 <code>notLoaded</code> 则以完整 Router 瘦身配置 <code>thread/resume(excludeTurns: true)</code>）。Turn 结束后 <code>app-server</code> 自动广播 <code>thread/readState/changed</code>，将 <code>firstUnread</code> 从 <code>null</code> 翻转为本次推送 <code>turnId</code>，稳定驱动侧边栏未读标记。</li>
               <li><strong>方案 2A 零工具直出卡片与隐形深链注入（v1.3–v1.4 校准）</strong>：由于 <code>turn/start</code> 会产生一次真实 LLM 回合与上方单行灰气泡，v1.3 将强约束固化进持久化 <code>baseInstructions</code> 与 <code>&lt;router_cwd&gt;/AGENTS.md</code>：Router 识别 <code>🔔 [Router 推送</code> 前缀后<strong>严禁调用任何工具、严禁使用“收到 / 好的 / 我查一下”等应答口吻</strong>，以 <code>effort="low"</code> 在 1–2 秒内直接输出极简分点通知卡片。同时实测发现把原始 Markdown URL 塞进用户灰气泡既不美观，又容易被轻量模型在数十轮无链接历史惯性下剥离；因此推送引擎在 <code>turn/start</code> 前优先通过 UI 不可见的 <code>thread/inject_items(role="developer")</code> 注入本次推送的完整 <code>[会话标题](codex://threads/&lt;thread_id&gt;[?hostId=...])</code> 与严格卡片模板，保持可见用户气泡为极简纯文本（≤<code>420</code> 字符），由 <code>turn/start</code> 负责渲染与点亮未读；若服务端不支持 <code>thread/inject_items</code>，则自动降级为 <code>format_push_user_line(..., include_links=True)</code>（单行预算 <code>1400</code> 字符，截断时绝不腰斩 URL）。</li>
               <li><strong>忙时排队聚合</strong>：若用户正在 <code>router session</code> 对话（<code>active</code>），待推事件暂存本地缓冲队列并按 <code>threadId</code> 合并去重；待当前回合结束后静默等待 2 秒再统一发送，绝不抢占用户对话。</li>
-              <li><strong>稳态观察窗 + 推送前二次状态复核（Self-Heal Cancel）</strong>：非 P0 事件入队后须等待 <code>push_settle_seconds = 30s</code> 稳定观察窗；真正调用 <code>turn/start</code> 前再次按 SQLite 最新状态复核——已自愈的 <code>retry_loop</code>、已人工解除的审批阻塞、或已重启新回合的过时里程碑自动标为 <code>expired</code> 并跳过推送。</li>
+              <li><strong>稳态观察窗 + 推送前二次状态复核（Self-Heal Cancel）</strong>：P1 异常入队后须等待 <code>push_settle_seconds = 30s</code> 稳定观察窗（已经历 15m/30m 滞留阈值的 <code>unread_stale</code>/<code>read_idle</code> 免重复等待）；真正调用 <code>turn/start</code> 前再次按 SQLite 最新状态复核——已自愈的 <code>retry_loop</code>、已解除的审批阻塞、推送前已被用户点开的 <code>unread_stale</code>、已屏蔽/开启新回合/被更高次提醒覆盖的 <code>read_idle</code> 自动标为 <code>expired</code> 并跳过推送。</li>
             </ul>
           </div>
         </div>
@@ -1729,6 +1741,60 @@
             <li><strong>回合落盘宽限与自动重置</strong>：发送第二阶段续跑进入 <code>awaiting_continue</code> 后保留 15 秒列表同步宽限窗口，避免因 <code>thread/turns/list</code> 短暂滞后误判失败；一旦会话正常跑通一整轮非压缩回合，或用户亲自发起了新一轮对话，<code>attempts</code> 与 <code>chain_attempts</code> 立即自动清零。</li>
             <li><strong>严格作用范围排除</strong>：绝不触碰 <code>router session</code> 自身、<code>sub-agent</code>、<code>exec</code> 一次性会话以及 <code>ephemeral</code> 临时线程。</li>
           </ul>
+        </div>
+
+        <h3>7.5 完成后滞留跟进提醒引擎与交互屏蔽机制（v1.6 新增）</h3>
+        <p>
+          在多会话并行工作流中，除了「Agent 报错/卡死」外，另一类高频遗漏场景是<strong>Agent 已经正常完成了一轮工作，但用户一直没点开看，或者点开看完后被突发事务打断而忘记给出下一步指令</strong>。v1.6 引入独立的 <code>followup.py</code> 滞留跟进提醒引擎，以精准催办替代原本 30 秒无条件完成推送（<code>push_milestones=False</code>，可用 <code>--push-milestones</code> 恢复）：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 155px;">提醒类型</th>
+                <th style="width: 245px;">触发条件与计时起点</th>
+                <th style="width: 220px;">次数上限与退避节律</th>
+                <th>语义过滤、防打扰与自撤销规则</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="badge p2">未读滞留</span><br/><code>unread_stale</code></td>
+                <td>顶层会话正常完成并转入 <code>idle</code> / <code>notLoaded</code> 后，<code>has_unread == True</code> 持续满 <strong>15 分钟</strong>（从 <code>completed_at</code> 起算）。</td>
+                <td>同一完成回合最多提醒 <strong>1 次</strong>（按 <code>thread_id:unread_stale:turn_id:1</code> 永久去重）。</td>
+                <td><strong>无条件触发</strong>（即便 Layer 2 判定任务已 <code>completed</code>，用户至少还没查看最终结果）；若真正推送前用户已打开阅读（<code>thread/readState/changed</code> 翻转为 <code>has_unread=False</code>），推送器二次复核直接将事件过期为 <code>expired</code>。</td>
+              </tr>
+              <tr>
+                <td><span class="badge p2">已读未续</span><br/><code>read_idle</code></td>
+                <td><code>has_unread == False</code> 且持续无新回合满 <strong>30 分钟</strong>（从 <code>read_at</code> 起算；若完成时用户正好停留在原窗口而从未亮红点，则从 <code>completed_at</code> 起算）。</td>
+                <td>同一完成回合最多提醒 <strong>5 次</strong>：首次 <code>30m</code>，后续按 <strong><code>+1h / +2h / +4h / +8h</code></strong> 阶梯退避（均从 <code>last_reminded_at</code> 起算）。</td>
+                <td><strong>精准语义过滤</strong>：复用 Layer 2 轻量摘要器新增的 <code>followup_status</code>，仅对 <code>awaiting_user</code> 触发（自动跳过 <code>completed</code> / <code>waiting_external</code> / <code>on_hold</code>）；额外排除标题含 <code>【HOLD】</code>/<code>[HOLD]</code>/<code>【已完成】</code>/<code>[DONE]</code>/<code>【已结束】</code>/<code>【归档】</code>/<code>【暂缓】</code>、当前有未处理 P0/P1 告警或已被屏蔽的会话；文案直出 <code>next_step</code> 提示待办动作。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="grid-2" style="margin-top: 12px;">
+          <div class="card white">
+            <div class="card-title">冷启动保护、夜间静默与跨夜防连爆</div>
+            <ul>
+              <li><strong>升级冷启动零刷屏</strong>：当 v1.5 升级到 v1.6 或 Daemon 首次扫描到历史上早已处于已读空闲态的旧会话时，自动将当前旧回合记为已基线静默，绝不在重启瞬间把几十个历史旧会话全部推一遍；仅对最近 24 小时内仍处于 <code>has_unread=True</code> 的完成会话保留 1 次未读提醒。</li>
+              <li><strong>精确阅读时刻与 WS 竞态收敛</strong>：全局广播 <code>thread/readState/changed</code> 在 <code>has_unread: True → False</code> 时实时写下 <code>read_at</code>；若 WS 先收到 <code>active → idle</code> 而尚未拿到最终 <code>completed_turn_id</code>，先占位 <code>__pending__</code> 并在随后的只读对账中补齐真实回合 ID 且保留原始 <code>completed_at</code>。</li>
+              <li><strong>夜间静默窗口（<code>23:00–09:00</code>）</strong>：按本机时区屏蔽 P2 滞留提醒生成与推送（可用 <code>--no-quiet-hours</code> 关闭），<strong>永不阻塞 P0/P1 异常告警</strong>；因退避锚点为 <code>last_reminded_at</code> 且推送器自动过期已被更高次提醒取代的旧待推事件，次日 09:00 醒来至多只推最新 1 条，不会连爆。</li>
+            </ul>
+          </div>
+          <div class="card white">
+            <div class="card-title">误分类快捷屏蔽与原生交互通知卡片（v1.7 已落地）</div>
+            <ul>
+              <li><strong>通用快捷屏蔽（全端兜底）</strong>：扩展现有 <code>alerts_control</code> 工具（不新增碎片化工具），提供 <code>suppress_followup</code>（<code>scope="current_turn"</code> 仅静默当前完成回合，下次发新指令后自动恢复；<code>scope="session"</code> 永久静默该会话滞留提醒）与 <code>unsuppress_followup</code>，并立刻使该会话在队列中的 pending 滞留事件失效。</li>
+              <li><strong>v1.7 全面接入 Codex Desktop 原生交互通知卡片</strong>：由 <code>src/codex_router/cards.py</code> 用确定性 HTML 模板将通知卡片直接写入 Router 线程可视化目录（<code>~/.codex/visualizations/&lt;YYYY&gt;/&lt;MM&gt;/&lt;DD&gt;/&lt;router_thread_id&gt;/</code>，按修改时间自动保留最近 <code>80</code> 个文件），通过官方 <code>visualize</code> 插件校验（<code>render.py --check</code>），<strong>零 LLM 生成 token 且样式 100% 稳定</strong>。</li>
+              <li><strong>完整会话进展展示、原生深链跳转与差异化控制按钮</strong>：每条通知卡片不再只写单行告警，而是完整呈现目标会话的 <code>project</code>、<code>git_branch</code>、<strong>大方向（<code>mission</code>）</strong>、<strong>当前进展（<code>progress_short</code>）</strong>、非空阻塞风险、剥离冗余尾段后的事件详情与 <code>next_step</code>；同批多条事件收敛为一张 <code>.card</code>（以 <code>&lt;hr&gt;</code> 分隔）。卡片标题与<code>前往会话</code>均渲染为原生 <code>&lt;a href="codex://threads/..."&gt;</code> 深链直接跳转对应会话（不消耗额外 LLM 回合）；控制类按钮在点击事件同步调用栈内直接调 <code>window.openai.sendFollowUpMessage</code>（满足浏览器 <code>userActivation</code> 约束）发出 <code>[Router卡片操作]</code> 结构化指令并用 <code>setWidgetState</code> 持久化状态，按事件类型提供精准动作：
+                (a) <code>unread_stale</code> / <code>read_idle</code>：<code>屏蔽本轮提醒</code>、<code>永久屏蔽此会话</code>、<code>前往会话</code>（深链）；
+                (b) <code>hard_error</code>：<code>前往会话</code>（深链）、<code>发起分叉续接</code>、<code>确认已知晓</code>；
+                (c) <code>human_block_timeout</code> / <code>silent_hang</code> / <code>retry_loop</code>：<code>前往会话</code>（深链）、<code>静默 1 小时</code>、<code>确认已知晓</code>；
+                (d) <code>milestone</code>：<code>前往会话</code>（深链）、<code>屏蔽本轮后续提醒</code>。</li>
+              <li><strong>正文与卡片零重复 + 无卡文本兜底</strong>：当已生成交互通知卡片时，隐形 <code>developer</code> 上下文强制要求助手在卡片上方<strong>仅输出每条 1 行原生 Markdown 可点击直达链接</strong>（绝不重复卡片内已有的进展/现象/建议动作/屏蔽提示，且兼作宿主 iframe 屏蔽自定义 <code>codex://</code> 协议时的 1-click 直达保底），紧接末行原样透传内联卡片引用；同时同步剥离灰色用户气泡中冗余的<code>建议下一步</code>。在 CLI/VSCode 或启用 <code>--no-cards</code> 无卡片时自动回退完整分点文本与自然语言操作；插件白名单自动放行 <code>visualize@openai-curated-remote</code> 与 <code>visualize@openai-bundled</code>。</li>
+            </ul>
+          </div>
         </div>
       </section>
 
@@ -2000,17 +2066,18 @@
           <div class="diagram-caption">图 3：派发语义研判与双层原生确认时序（Elicitation 允许时由步骤 4–5 工具内直出；Desktop「完全访问」下工具返回 <code>confirmation_required</code> 与 <code>confirmation_token</code>，Router 同回合调用 <code>request_user_input</code> 弹出 3 按钮可点击卡片，点选后同回合携令牌完成 <code>session_dispatch</code>）</div>
         </div>
 
-        <h3>8.3 写操作确认安全边界与双向 TOCTOU 保护（v1.3 升级）</h3>
+        <h3>8.3 统一派发确认交互卡片、安全边界与双向 TOCTOU 保护（v1.3–v1.7 升级）</h3>
         <ul>
-          <li><strong>向已有会话派发任务（空闲与忙态全量一键确认）</strong>：无论目标处于 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>，<code>session_dispatch</code> 首次调用均先返回精选 2 项策略与单次 <code>confirmation_token</code>（若 Elicitation 被跳过）并由 Router 在<strong>同一回合</strong>调用 <code>request_user_input</code> 弹出 3 按钮可点击卡片（空闲默认首推 <code>直接派发至该会话 (Recommended)</code> + 备选分叉 + <code>取消派发</code>；忙态首推语义研判策略 + 最优备选 + <code>取消派发</code>）。用户点选后同回合立即执行并回传 <code>threadId</code>、<code>turnId</code> 与派发单号。</li>
-          <li><strong>歧义消解与新建会话项目目录确认（v1.4 强化）</strong>：
-            (1) 目标存在多个候选或归属不明确时，优先通过 <code>request_user_input</code> 给出 2–3 个可点击候选会话供点选；
-            (2) 确认无关联历史会话、需向用户确认是否新建时，直接复用 <code>sessions_list</code> 返回的 <code>projects_summary[project].cwd</code> 定位目录，并在 <code>request_user_input</code> 的 <code>question</code> 中<strong>明确写出目标项目名与工作目录 <code>cwd</code></strong>（例如「拟在项目 <code>volc-tsa</code>（<code>/path/to/volc-tsa</code>）新建会话…」），第 1 个推荐按钮包含项目名（如 <code>在 volc-tsa 新建会话 (Recommended)</code>），次优候选项目放第 2 个按钮，<code>取消</code> 放第 3 个按钮（其他目录交由自带 <code>Other</code> 承接）；
-            (3) <code>session_create</code> 返回凭证必须同时包含 <code>project</code> 与 <code>cwd</code>；涉及高风险权限（<code>danger-full-access</code> / <code>approvalPolicy: "never"</code>）仍须经确认卡片审批。</li>
-          <li><strong>绝不要求关闭 Desktop「完全访问」</strong>：依靠 <code>features.default_mode_request_user_input=True</code> 提供的内置 <code>request_user_input</code> 卡片，即使 Desktop 底部勾选了「完全访问」（<code>approvalPolicy: "never"</code>），用户依然获得 100% 原生可点击确认体验，无需反复切换权限模式。</li>
+          <li><strong>v1.7 统一非阻塞派发确认卡片（默认首选）</strong>：传统 3 按钮卡片（<code>request_user_input</code>）在存在多个候选会话或需要同时决定“选哪个会话 + 用什么策略 + 要不要在某个项目新建会话”时受按钮上限与阻塞态限制。v1.7 将 <code>session_dispatch</code> 升级为<strong>单一非阻塞原生 HTML 交互卡片</strong>：
+            (1) 顶部清晰预览完整待派发任务指令与 Router 的研判理由，且不让 Router 进入阻塞态（用户点选期间仍可随时插话）；
+            (2) <strong>多候选会话切换（Top 5）</strong>：并排展示全部关联候选会话（推荐项默认选中），每项自带实时状态、所属项目、分支、Git 工作区是否脏（<code>git_dirty</code>）、<code>mission</code> 与 <code>progress_short</code>，以及独立适配该会话实时状态的策略下拉（空闲：<code>direct_turn_start</code> / <code>fork_shared</code> / <code>fork_worktree</code>；忙态：<code>steer</code> / <code>fork_worktree</code> / <code>fork_shared</code> / <code>queue</code> / <code>interrupt</code>）；
+            (3) <strong>同卡「新建会话」选项</strong>：无需二次来回确认，直接在卡片内切换至「新建会话」，通过下拉选择最近活跃项目的 <code>cwd</code>（自动来自 <code>projects_summary</code>）或手填自定义路径、勾选是否创建隔离 Git worktree、并可编辑规范化的会话标题；
+            (4) 点击「确认派发」后通过 <code>window.openai.sendFollowUpMessage</code> 发回精简 <code>[Router派发确认]</code> 参数（仅携带 <code>confirmation_token</code> + 目标/策略/新建选项），点击「取消派发」则取消令牌。</li>
+          <li><strong>原指令持久化与原子防重放（<code>dispatch_proposals</code>）</strong>：为避免长任务原指令经前端 HTML 往返丢失或被篡改，<code>session_dispatch</code> 生成卡片时将完整原 <code>prompt</code>、候选上下文与单次 <code>confirmation_token</code> 持久化至 SQLite 第 7 张表 <code>dispatch_proposals</code>（默认 TTL <code>30 分钟</code>）。二次确认执行时以单条条件 <code>UPDATE ... WHERE state='pending'</code> 原子消费令牌：从库中恢复原始 <code>prompt</code> 执行实际派发或 <code>session_create</code>，若用户手抖双击同一按钮，第二次调用直接命中 <code>already_executed</code> 并安全跳过，绝不重复下发任务。</li>
+          <li><strong>无损多级兜底（兼容 CLI / VSCode / <code>--no-cards</code> 与 Desktop「完全访问」）</strong>：当卡片功能关闭（<code>--no-cards</code>）或尚未解析到 Router 可视化目录时，自动回退至原有的双层确认机制（单字段 MCP Elicitation → 同回合 Default Mode <code>request_user_input</code> 3 按钮可点击卡片 → 简洁文本编号确认），全程不要求用户关闭 Desktop「完全访问」；涉及高风险权限（<code>danger-full-access</code> / <code>approvalPolicy: "never"</code>）仍须经确认审批。</li>
           <li><strong>双向并发防重（TOCTOU 实时校验）</strong>：
             (1) <strong>忙 → 闲</strong>：用户确认期间目标若已从 <code>active</code> 回到 <code>idle</code>，<code>queue</code> / <code>steer</code> 自动平滑转为 <code>direct_turn_start</code>，避免因旧 <code>expectedTurnId</code> 失效报错；
-            (2) <strong>闲 → 忙</strong>：用户确认期间原本空闲的目标若意外进入 <code>active</code>，执行 <code>direct_turn_start</code> 前会拦截盲目并发写入，自动签发新的忙态 <code>confirmation_required</code>（<code>fallback_reason: "target_became_busy"</code>）引导改选忙态策略。</li>
+            (2) <strong>闲 → 忙</strong>：用户确认期间原本空闲的目标若意外进入 <code>active</code>，执行 <code>direct_turn_start</code> 前会拦截盲目并发写入，自动签发新令牌并重新渲染忙态确认卡片（<code>fallback_reason: "target_became_busy"</code>）引导改选忙态策略。</li>
         </ul>
       </section>
 
@@ -2041,15 +2108,15 @@
           线上首轮联调暴露了默认 Coding Agent 会话直接充当 Router 时的三大痛点——① 默认 ~12KB 编程系统提示 + <code>max</code> 推理档位 + 全量无关工具导致一次状态汇总耗时超过 3 分钟；② Desktop 切回/恢复会话后可能丢失非持久化指令与仅线程级 MCP；③ 拥有 shell/编辑工具的 Router 容易越界亲自执行业务任务而非路由派发。v1.3 通过 4 项硬措施从根源收敛：
           <ul style="margin: 8px 0 0 18px;">
             <li><strong>指令与 MCP 双层持久化 + 已加载会话指纹热同步</strong>：以极简纯路由 <code>baseInstructions</code>（实测落盘进 <code>session_meta</code> 跨 <code>thread/resume</code> 保留）替代默认编程系统提示，同步在 Router 专用目录落盘最深层 <code>~/.codex/router/AGENTS.md</code> 覆盖全局编程规范，并将 <code>codex_router</code> MCP 持久化挂载至 <code>~/.codex/config.toml</code>（或插件 <code>.mcp.json</code>）。针对 <code>codex app-server</code> 对已加载线程调用 <code>thread/resume</code> 不覆写内存指令的机制，引入基于指令内容 SHA-256 指纹（<code>router_meta["router_instructions_sync"]</code>）的一次性空闲热同步：升级后 Daemon 在 Router 空闲态经 UI 不可见的 <code>thread/inject_items(role="developer")</code> 注入最新版规范，无需重建历史 Router 会话即可覆盖旧指令与历史输出惯性。</li>
-            <li><strong>物理裁剪无关能力</strong>：在 <code>thread/start</code> / <code>thread/resume</code> 配置中关闭 <code>features.shell_tool</code>、<code>features.unified_exec</code>、<code>features.multi_agent</code>、<code>features.apps</code>、<code>features.image_generation</code>、<code>features.goals</code>、<code>features.browser_use</code>，并通过 <code>disabledPluginIds</code> 屏蔽与路由无关的第三方插件，从工具面杜绝越界干活。</li>
+            <li><strong>物理裁剪无关能力 + 可视化插件白名单（v1.7）</strong>：在 <code>thread/start</code> / <code>thread/resume</code> 配置中关闭 <code>features.shell_tool</code>、<code>features.unified_exec</code>、<code>features.multi_agent</code>、<code>features.apps</code>、<code>features.image_generation</code>、<code>features.goals</code>、<code>features.browser_use</code>，通过 <code>disabledPluginIds</code> 屏蔽无关第三方插件，但白名单（<code>DEFAULT_KEEP_PLUGIN_IDS</code>）显式放行 <code>codex-router@personal</code>、<code>visualize@openai-curated-remote</code> 与 <code>visualize@openai-bundled</code>（并计入指令指纹，Daemon 升级重启后在 Router 空闲时自动热刷新 <code>AGENTS.md</code> 与 <code>thread/settings</code>），确保内嵌交互卡片开箱即用。</li>
             <li><strong>低推理档位 + 常驻保活订阅</strong>：将 Router 默认推理档位设为 <code>model_reasoning_effort = "low"</code>，并由 Daemon 维持对 <code>router_thread_id</code> 的常驻订阅保活（<code>keep_router_subscribed = True</code>），防止空闲被卸载后恢复成未瘦身配置。</li>
             <li><strong>压缩 <code>sessions_list</code> 返回体</strong>：剔除冗余长路径与展开的子代理明细并预聚合 <code>projects_summary</code> / <code>project</code> 仓库归属，13 个会话的载荷从 <code>10.7KB</code> 压至 <code>~4KB</code>，1 次工具调用数秒内直出分组总览。</li>
           </ul>
         </div>
 
-        <h3>9.2 极简通用 MCP 工具集（仅 5 个长期稳定契约）</h3>
+        <h3>9.2 极简通用 MCP 工具集（6 个长期稳定契约）</h3>
         <p>
-          遵循“不为单一案例设计 ad-hoc 专用字段或碎片工具”的设计原则，Router Daemon 仅向 <code>router session</code> 暴露 <strong>5 个语义清晰、高内聚的通用 MCP 工具</strong>；复杂的自然语言理解、归因与交互语气统一交给 Router Skill 约束：
+          遵循“不为单一案例设计 ad-hoc 专用字段或碎片工具”的设计原则，Router Daemon 仅向 <code>router session</code> 暴露 <strong>6 个语义清晰、高内聚的通用 MCP 工具</strong>；复杂的自然语言理解、归因与交互语气统一交给 Router Skill 约束：
         </p>
         <div class="table-wrap">
           <table>
@@ -2077,8 +2144,8 @@
               <tr>
                 <td><code>session_dispatch</code></td>
                 <td><span class="badge p1">写操作</span></td>
-                <td><code>thread_id: string</code>, <code>prompt: string</code><br/><code>recommended_mode?: "auto" | "steer" | "fork" | "interrupt" | "queue"</code><br/><code>reason?: string</code>, <code>fork_worktree?: boolean</code></td>
-                <td>向已有 session 派发任务（声明 <code>annotations.readOnlyHint: true</code>；二次确认时附加 <code>confirmation_token</code> 与 <code>chosen_strategy</code>，含 <code>direct_turn_start</code> / <code>fork_worktree</code> / <code>fork_shared</code> / <code>steer</code> / <code>queue</code> / <code>interrupt</code>）。<strong>无论目标空闲或正忙均先触发确认</strong>：先尝试单字段 <code>oneOf</code> + <code>default</code> 的 MCP Elicitation（仅精选 2 项策略）；若客户端无卡片或 <code>&lt;100ms</code> 被跳过（如 Desktop「完全访问」），返回 <code>confirmation_required</code>、精选 2 项策略与单次令牌，由 Router 同回合调用原生 <code>request_user_input</code> 弹出 3 按钮可点击卡片，点选后同回合携令牌完成派发，并执行双向 TOCTOU 实时状态校验。所有确认、失败、拒绝与成功回执均附带 <code>target_thread_url</code>（分叉与直派同时附带 <code>source_thread_url</code> / <code>result_thread_url</code>）。</td>
+                <td><code>prompt: string</code>, <code>thread_id?: string</code><br/><code>candidate_thread_ids?: string[]</code>, <code>recommended_target?: string</code><br/><code>recommended_mode?: "auto" | "steer" | "fork" | "interrupt" | "queue"</code><br/><code>recommended_cwd?: string</code>, <code>recommended_title?: string</code><br/><code>reason?: string</code>, <code>fork_worktree?: boolean</code><br/><code>confirmation_token?: string</code>, <code>chosen_strategy?: string</code><br/><code>cwd?: string</code>, <code>name?: string</code>, <code>use_worktree?: boolean</code></td>
+                <td>统一跨会话任务派发与新建确认入口（声明 <code>annotations.readOnlyHint: true</code>）。<strong>无论单目标、多候选还是拟新建会话，首次调用均先生成确认</strong>：开启卡片模式时落盘单一非阻塞 HTML「统一派发确认卡片」（含 Top 5 候选会话进度/脏态/单会话策略选择 + 同卡新建会话含项目目录/worktree/标题）并返回 <code>confirmation_mode="interactive_card"</code>、<code>card_reference</code> 与持久化于 <code>dispatch_proposals</code> 的单次 <code>confirmation_token</code>（TTL 30m，原子消费防双击）；关闭卡片模式时自动回退至 MCP Elicitation / Default Mode <code>request_user_input</code> / 文本编号确认。二次确认携 <code>confirmation_token</code> 与 <code>chosen_strategy</code> 即可按用户所选执行已有会话派发或 <code>chosen_strategy="create_new"</code> 新建会话，执行双向 TOCTOU 校验（闲转忙自动重弹忙态卡片）并附带 <code>target_thread_url</code> / <code>source_thread_url</code> / <code>result_thread_url</code> / <code>project</code> / <code>cwd</code>。</td>
               </tr>
               <tr>
                 <td><code>session_create</code></td>
@@ -2089,8 +2156,14 @@
               <tr>
                 <td><code>alerts_control</code></td>
                 <td><span class="badge p2">管理</span></td>
-                <td><code>action: "list" | "ack" | "mute" | "unmute"</code><br/><code>thread_id?: string</code>, <code>duration_minutes?: number</code></td>
-                <td>查询近期/待推告警、手动标记某异常已处理，或对某个预期耗时较长的 session 临时静默告警（避免卡死误报），各动作返回体均附对应会话的 <code>thread_url</code>。</td>
+                <td><code>action: "list" | "ack" | "mute" | "unmute" | "suppress_followup" | "unsuppress_followup"</code><br/><code>thread_id?: string</code>, <code>duration_minutes?: number</code>, <code>scope?: "current_turn" | "session"</code></td>
+                <td>查询近期/待推告警、手动标记已处理、临时静默异常告警；v1.6 扩展 <code>suppress_followup</code>（仅屏蔽当前完成回合或永久屏蔽该会话滞留提醒，并立即过期对应 pending 提醒）与 <code>unsuppress_followup</code>，各动作返回体均附对应会话的 <code>thread_url</code>。</td>
+              </tr>
+              <tr>
+                <td><code>schedules_control</code></td>
+                <td><span class="badge p2">调度</span></td>
+                <td><code>action: "list" | "create" | "update" | "pause" | "resume" | "delete" | "trigger_now"</code><br/><code>schedule_id?: string</code>, <code>name?: string</code>, <code>prompt?: string</code><br/><code>schedule_kind?: "once" | "interval" | "daily"</code><br/><code>delay_minutes?: number</code>, <code>run_at?: string</code>, <code>interval_minutes?: number</code>, <code>align_to_clock?: boolean</code>, <code>daily_time?: string</code>, <code>weekdays?: string[]</code>, <code>only_if_active?: boolean</code></td>
+                <td>按需管理 Router 的通用定时（scheduled）与延迟（delayed）任务（<strong>默认零任务</strong>，声明 <code>annotations.readOnlyHint: true</code> 以满足 Spike 2 硬约束）。支持一次性延迟/定时、固定间隔循环（含本地时钟刻度对齐）、每日/按星期固定时刻，以及 <code>only_if_active</code> 静默跳过与 <code>trigger_now</code> 手动立即试跑（不扰动周期计划）；每次响应均回传 <code>now_local</code> 与人类可读调度描述，便于 Router 准确回告下次触发时刻。</td>
               </tr>
             </tbody>
           </table>
@@ -2103,6 +2176,31 @@
             <li><strong>防二次编码与展示规范</strong>：<code>build_thread_url</code> 先 <code>unquote</code> 再 <code>quote</code>，防止直接复制已编码 <code>%3A</code> 变成 <code>%253A</code>；<code>format_thread_markdown_link</code> 转义标题中的 <code>\</code>、<code>[</code>、<code>]</code>；Router 指令强制在所有聊天回复正文中渲染 <code>[会话标题](thread_url) (`短ID`)</code>，但 <code>request_user_input</code> 按钮 <code>label</code> 保持简短纯文本以免长 URL 破坏按钮布局。</li>
             <li><strong>抗历史惯性的隐形注入双保险</strong>：对已长期运行的 Router 会话，通过指令指纹触发一次 UI 不可见的 <code>thread/inject_items(role="developer")</code> 热更新最新深链规范；同时主动推送前再经 <code>thread/inject_items(role="developer")</code> 精准投递当批事件的 Markdown 深链与格式示例，使可见灰气泡保持干净纯文本，同时真机实测即使在轻量模型 50+ 轮无链接历史惯性下也能 100% 输出完整可点击链接。</li>
           </ul>
+        </div>
+
+        <h3>9.3 通用定时与延迟任务调度机制（v1.5 · 按需启用、默认零任务）</h3>
+        <p>
+          为了赋予 <code>router session</code> 编排<strong>任意通用定时（scheduled）与延迟（delayed）任务</strong>的能力（例如“每小时整点汇报活跃任务进展”“30 分钟后提醒我复查发版状态”“每天早上 9:30 巡检未处理告警与长耗时任务”等），同时严格遵守“不默认开启、不硬编码特定汇报业务”的原则，v1.5 在 Router Daemon 内新增独立的 <code>TaskScheduler</code> 模块与 SQLite <code>scheduled_tasks</code> 表。
+        </p>
+        <div class="grid-2">
+          <div class="card white">
+            <div class="card-title">执行边界（方案 A）与调度模式</div>
+            <ul>
+              <li><strong>默认零任务、按需创建</strong>：Daemon 启动不预置任何定时任务，可通过 <code>codex-router daemon --no-scheduler</code> 全局关闭；仅当用户显式提出需求时，由 Router 调用 <code>schedules_control(action="create")</code> 持久化落盘。</li>
+              <li><strong>统一在 Router Session 内执行</strong>：到期后由 Daemon 通过 <code>turn/start(turnTrigger="router_scheduled_task", effort=router_default_effort)</code> 触发 Router 回合，并在 <code>turn/start</code> 前优先通过 UI 不可见的 <code>thread/inject_items(role="developer")</code> 注入完整 <code>prompt</code>、<code>schedule_id</code> 与触发时间（若服务端不支持 <code>inject_items</code> 则自动降级将任务指令嵌入可见用户行）。</li>
+              <li><strong>与方案 2A 异常推送的严格隔离</strong>：异常推送前缀 <code>🔔 [Router 推送</code> 强制零工具 1–2 秒直出卡片；而定时任务前缀 <code>⏰ [Router 定时任务 · &lt;name&gt;]</code> <strong>允许 Router 自由调用全部只读/管理 MCP 工具</strong>（如 <code>sessions_list</code> / <code>session_detail</code> / <code>alerts_control</code> / <code>schedules_control</code>）获取实时数据后再回复，且若涉及跨会话写派发，仍强制走既有用户确认卡片门禁，绝不绕过确认。</li>
+              <li><strong>三种通用调度模式 + 按需静默</strong>：支持 <code>once</code>（<code>delay_minutes &ge; 0.1</code> 或绝对时间 <code>run_at</code>，支持本地时间 / ISO 8601 / 当日或次日 <code>HH:MM</code> / Unix 秒时间戳）、<code>interval</code>（<code>interval_minutes &ge; 1</code> + 可选 <code>align_to_clock</code> 本地时钟整点/半点刻度对齐）与 <code>daily</code>（<code>daily_time="HH:MM"</code> + 可选 <code>weekdays=["MO".."SU"]</code>）；可选 <code>only_if_active=true</code> 在无活跃顶层会话且无未处理 P0/P1 告警时零 token 静默跳过（手动 <code>trigger_now</code> 不受此限制且不改动原周期 <code>next_run_at</code>）。</li>
+            </ul>
+          </div>
+          <div class="card white">
+            <div class="card-title">触发机制、去重收敛与失败处理</div>
+            <ul>
+              <li><strong>动态唤醒 + 推送同周期互斥</strong>：Daemon 事件循环将 <code>store.next_schedule_wake_at()</code> 并入等待超时（精确避开 <code>deferred_busy</code> 任务以防 CPU 空转），实现近秒级到期触发；在同一轮 <code>reconcile_once()</code> 中，<code>TaskScheduler</code> 紧随 <code>ProactivePusher</code> 运行——若本周期刚刚发出了异常推送，则本轮不并发发起第二个 <code>turn/start</code>，而是由定时任务保持待发态等待 Router 回落 <code>idle</code> 后立即接棒。</li>
+              <li><strong>槽位幂等去重与漏跑收敛</strong>：每次计划触发按 <code>slot_key = sched:&lt;schedule_id&gt;:&lt;due_epoch&gt;</code>（手动试跑为 <code>sched:&lt;schedule_id&gt;:manual:&lt;epoch&gt;</code>）唯一标识。若电脑休眠或 Daemon 停机导致周期任务漏过多个刻度，调度器只保留<strong>最近 1 个已到期槽位</strong>并把 <code>next_run_at</code> 推进至严格未来，杜绝恢复上线后连续补跑刷屏；若上一待发槽位因 Router 长期繁忙尚未发出时新一轮刻度又到期，新槽位直接覆盖旧待发槽位，不积压重复汇报。</li>
+              <li><strong>忙态挂起与 <code>notLoaded</code> 自动续载</strong>：若到期瞬间 Router 为 <code>active</code>，任务标记 <code>last_status="deferred_busy"</code> 并保留 <code>pending_slot_key</code>；一旦全机广播收到 <code>thread/status/changed(idle)</code>，Daemon 立即唤醒并优先补发待发槽位；若 Router 处于 <code>notLoaded</code>，自动以完整瘦身配置执行 <code>thread/resume(excludeTurns=true)</code> 后再触发。</li>
+              <li><strong>分级失败处理与无静默重建</strong>：<code>turn/start</code> 遇瞬时 <code>RpcError</code> 时在同一 <code>slot_key</code> 下按 <code>+30s / +120s / +300s</code> 最多重试 3 次，耗尽后标记 <code>last_status="failed"</code> 并记录 <code>last_error</code>（不阻塞下一周期）；若检测到 Router 处于 <code>deleted</code> / <code>archived</code> / <code>unbound</code> 状态，定时任务<strong>绝不擅自静默重建新 Router 会话</strong>，而是标记 <code>failed</code>（<code>router_&lt;reason&gt;</code>）留待用户手动恢复或 P0 告警触发自愈。</li>
+            </ul>
+          </div>
         </div>
       </section>
 
@@ -2196,11 +2294,18 @@
                 <td><span class="badge ok">Stable</span></td>
                 <td>通过 <code>session_recovery.phase="compacting"</code> 持续观察至压缩回合 <code>completed</code> 后再发第二阶段 <code>turn/start</code>；压缩超时（<code>180s</code>）或续跑 RPC 失败则补发合成 P0 告警，绝不用于压缩 Router 会话自身。</td>
               </tr>
+              <tr>
+                <td>通用定时/延迟任务触发（v1.5）</td>
+                <td><code>thread/inject_items</code> + <code>turn/start</code></td>
+                <td><code>turnTrigger="router_scheduled_task"</code>，触发前先经 UI 不可见的 <code>role="developer"</code> 注入完整任务指令与触发元数据</td>
+                <td><span class="badge ok">Stable</span></td>
+                <td>由 <code>TaskScheduler</code> 在 Router 空闲且与 <code>ProactivePusher</code> 互斥时调用；回合内允许自由调用只读/管理 MCP 工具，任何跨会话写派发继续服从确认门禁；不支持 <code>inject_items</code> 时自动降级至用户行直传。</td>
+              </tr>
             </tbody>
           </table>
         </div>
 
-        <h3>10.2 本地 SQLite 核心表结构（5 张表，<code>SCHEMA_VERSION = "1.4"</code>）</h3>
+        <h3>10.2 本地 SQLite 核心表结构（7 张表，<code>SCHEMA_VERSION = "1.7"</code>）</h3>
         <pre><code>-- 1. 系统元数据与单实例绑定
 CREATE TABLE router_meta (
   key                TEXT PRIMARY KEY,          -- 如 'router_thread_id', 'router_section_id', 'schema_version'
@@ -2234,7 +2339,17 @@ CREATE TABLE managed_sessions (
   summary_next       TEXT,                      -- Layer 2: 建议下一步
   summary_glossary   TEXT NOT NULL DEFAULT '{}',-- 会话级术语白话释义表 JSON
   summary_updated_at INTEGER,
-  muted_until        INTEGER                    -- 静默告警截止时间戳
+  muted_until        INTEGER,                   -- 静默告警截止时间戳
+  followup_status              TEXT,            -- v1.6: awaiting_user / completed / waiting_external / on_hold
+  completed_turn_id            TEXT,            -- v1.6: 最近正常完成回合 ID（防重复提醒与新回合重置）
+  completed_at                 INTEGER,         -- v1.6: 回合完成时间戳（未读滞留计时起点）
+  read_at                      INTEGER,         -- v1.6: 已读时间戳（已读未续计时起点）
+  followup_suppressed_turn_id  TEXT,            -- v1.6: 仅屏蔽本轮滞留提醒的 turn_id
+  followup_suppressed_forever  INTEGER NOT NULL DEFAULT 0, -- v1.6: 是否永久屏蔽该会话滞留提醒
+  unread_reminder_count        INTEGER NOT NULL DEFAULT 0, -- v1.6: 未读滞留已提醒次数（上限 1）
+  unread_last_reminded_at      INTEGER,         -- v1.6: 最近未读滞留提醒时间戳
+  read_idle_reminder_count     INTEGER NOT NULL DEFAULT 0, -- v1.6: 已读未续已提醒次数（上限 5）
+  read_idle_last_reminded_at   INTEGER          -- v1.6: 最近已读未续提醒时间戳（阶梯退避锚点）
 );
 
 -- 3. 异常检测、告警历史与冷却去重表
@@ -2242,7 +2357,7 @@ CREATE TABLE session_events (
   event_id           TEXT PRIMARY KEY,
   thread_id          TEXT NOT NULL,
   severity           TEXT NOT NULL,             -- P0 / P1 / P2
-  event_type         TEXT NOT NULL,             -- hard_error / retry_loop / waiting_timeout / hung / milestone
+  event_type         TEXT NOT NULL,             -- hard_error / retry_loop / human_block_timeout / silent_hang / milestone / unread_stale / read_idle
   dedup_key          TEXT NOT NULL,             -- thread_id + event_type + error_signature
   payload_json       TEXT NOT NULL,
   state              TEXT NOT NULL,             -- pending / pushed / cancelled / acked
@@ -2279,11 +2394,55 @@ CREATE TABLE session_recovery (
   last_error_summary     TEXT,
   history_json           TEXT NOT NULL DEFAULT '[]', -- 最近 12 条尝试/重置审计轨迹 JSON
   updated_at             INTEGER NOT NULL
-);</code></pre>
+);
+
+-- 6. 通用定时与延迟任务调度表（v1.5 新增，默认零任务，按需由 schedules_control 创建）
+CREATE TABLE scheduled_tasks (
+  schedule_id            TEXT PRIMARY KEY,          -- 如 sch_a1b2c3d4e5f6
+  name                   TEXT NOT NULL,             -- 任务可读名称
+  prompt                 TEXT NOT NULL,             -- 到期时由 Router 执行的完整任务指令
+  schedule_kind          TEXT NOT NULL,             -- once / interval / daily
+  interval_minutes       INTEGER,                   -- interval 模式间隔分钟数（>=1）
+  align_to_clock         INTEGER NOT NULL DEFAULT 0,-- interval 模式是否对齐本地时钟整点/刻度
+  daily_time             TEXT,                      -- daily 模式本地时刻 HH:MM
+  weekdays_json          TEXT NOT NULL DEFAULT '[]',-- daily 模式星期过滤 ["MO".."SU"]，空数组表示每天
+  run_at                 INTEGER,                   -- once 模式目标 Unix 秒时间戳
+  only_if_active         INTEGER NOT NULL DEFAULT 0,-- 仅当存在活跃顶层会话或未处理 P0/P1 告警时触发
+  enabled                INTEGER NOT NULL DEFAULT 1,
+  state                  TEXT NOT NULL DEFAULT 'active', -- active / paused / completed / deleted
+  next_run_at            REAL,                      -- 下一次计划到期时间戳
+  pending_slot_key       TEXT,                      -- 待发出/重试中的幂等槽位键 sched:<id>:<epoch>
+  pending_due_at         REAL,                      -- 当前待发槽位对应的到期时间戳
+  retry_count            INTEGER NOT NULL DEFAULT 0,-- 当前槽位已重试次数（上限 3）
+  next_retry_at          REAL,                      -- 退避重试到期时间戳（+30s / +120s / +300s）
+  last_slot_key          TEXT,                      -- 上次成功或收敛处理的槽位键（防重放）
+  last_run_at            INTEGER,
+  last_turn_id           TEXT,
+  last_status            TEXT,                      -- triggered / skipped_inactive / deferred_busy / retrying / failed
+  last_error             TEXT,
+  run_count              INTEGER NOT NULL DEFAULT 0,
+  created_at             INTEGER NOT NULL,
+  updated_at             INTEGER NOT NULL
+);
+CREATE INDEX idx_schedules_due ON scheduled_tasks(state, enabled, next_run_at);
+
+-- 7. 交互式派发确认提案表（v1.7 新增：持久化原指令与单次确认令牌，原子防双击重放）
+CREATE TABLE dispatch_proposals (
+  token                  TEXT PRIMARY KEY,          -- 单次防重放确认令牌（TTL 默认 1800s）
+  kind                   TEXT NOT NULL,             -- dispatch / create 等提案类型
+  prompt                 TEXT NOT NULL,             -- 完整原始任务指令（不经前端卡片往返篡改）
+  target_thread_id       TEXT,                      -- 默认推荐的目标 thread_id（可为空，如推荐新建）
+  payload_json           TEXT NOT NULL DEFAULT '{}',-- 候选上下文、allow_any_target 与默认策略快照
+  state                  TEXT NOT NULL DEFAULT 'pending', -- pending / consumed / cancelled
+  created_at             INTEGER NOT NULL,
+  expires_at             INTEGER NOT NULL,
+  consumed_at            INTEGER
+);
+CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_at);</code></pre>
 
         <h3>10.3 真机 Spike 实测验证结果与设计校准记录（codex-cli 0.174.0）</h3>
         <div class="callout green">
-          <strong>全部 7 项真机验证（4 项协议/TUI Spike + 真实活跃会话追踪验收 + 生产级 Router Harness 瘦身与一键确认卡片验证 + v1.4 异步压缩探针与线上稳定性根治/四级自动修复/可点击会话深链与隐形注入热更新验证）均已完成，所有发现与校准规则均已固化进本 v1.4 文档与仓库代码（53/53 单元测试通过）。</strong>
+          <strong>全部 7 项真机验证及 v1.5 通用定时调度、v1.6 完成后滞留跟进提醒、v1.7 全通知与统一派发原生交互卡片全链路验证（含官方 <code>visualize</code> 插件 <code>render.py --check</code> 静态安全检查、卡片与正文去重、原生 <code>codex://</code> 深链跳转、SQLite v1.6→v1.7 幂等迁移、6 个 MCP 工具实时重载、插件白名单放行与真实 LLM 卡片原样透传验证）均已完成，所有发现与校准规则均已固化进本 v1.7 文档与仓库代码（78/78 单元测试通过）。</strong>
         </div>
         <div class="table-wrap">
           <table>
@@ -2338,6 +2497,24 @@ CREATE TABLE session_recovery (
                 <td>① 线上隔夜排查抓出三大根因：旧快照 <code>status=systemError</code> 叠加无错 <code>turnStatus=inProgress</code> 触发幽灵 P0、冷却到期后同一失败回合整夜重复推送、以及 500+ 个已结束 <code>ephemeral</code> 摘要线程留在 <code>thread/loaded/list</code> 导致每轮对账卡顿 <code>120–153s</code>；② 真机探测证实 <code>thread/compact/start</code> 异步立返 <code>{}</code>，随后落地独立 <code>contextCompaction</code> 回合；③ 核验 Remote SSH Desktop 会话深链格式为 <code>codex://threads/&lt;id&gt;?hostId=remote-ssh-discovered%3A&lt;host&gt;</code>，并实测发现已加载长会话经 <code>thread/resume</code> 不重读新版 <code>baseInstructions</code> / <code>AGENTS.md</code>、叠加轻量模型数十轮无链接历史惯性会剥离 URL；真机验证 <code>thread/inject_items(role="developer")</code> 隐形注入可稳定压制历史惯性并保持用户灰气泡干净，全链路 53 项单元测试全部通过。</td>
                 <td><strong>修正 14–19（v1.4）</strong>：根治幽灵 <code>systemError</code>（实时复读校验 + 状态纠偏）、实现绑定 <code>latest_turn_id</code> 的单失败回合永久去重、增加 <code>_known_ephemeral_ids</code> 缓存与异常重摘要门禁（对账降至 <code>&lt;1s</code>）；上线 <code>AutoRecoveryManager</code> 四级自动修复与 <code>session_recovery</code> 持久化状态机（同类最多 2 次、冷启动保护、<code>--no-auto-recovery</code>）；在 <code>sessions_list.projects_summary</code> 透出 <code>cwd</code> 并在新建会话确认卡片与 <code>session_create</code> 回执中强制明确目标 <code>project</code> 与 <code>cwd</code>；全链路打通可点击 <code>codex://threads/...</code> 深链（<code>--thread-host-id</code> 持久化至 <code>router_meta</code>、5 个 MCP 工具透出 <code>*_thread_url</code>、空闲态指令指纹 <code>thread/inject_items</code> 热同步 + 推送前隐形 <code>developer</code> 深链注入与干净用户气泡 + 不支持 <code>inject_items</code> 时自动降级防腰斩截断）。</td>
               </tr>
+              <tr>
+                <td><strong>v1.5 通用定时调度验证</strong><br/><code>schedules_control</code> + <code>TaskScheduler</code> 全链路回归与实机热重载</td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>新增 11 项定时调度与 MCP 工具单元测试（总计 64/64 通过），覆盖 <code>once</code> / <code>interval</code>（含时钟刻度对齐）/ <code>daily</code>（含跨周星期过滤）、离线漏跑收敛、Router 忙态 <code>deferred_busy</code> 避让不空转、与 <code>ProactivePusher</code> 同周期互斥、<code>only_if_active</code> 零 token 跳过、<code>trigger_now</code> 不扰动周期、<code>RpcError</code> 三次退避重试（<code>+30s/+120s/+300s</code>）以及 Router 缺失不静默重建边界。</td>
+                <td><strong>新增能力（v1.5）</strong>：扩展至 6 个稳定 MCP 工具（新增 <code>schedules_control</code>，<code>readOnlyHint=True</code>）与 SQLite 6 张表（<code>scheduled_tasks</code>，<code>SCHEMA_VERSION="1.5"</code>）；Daemon 接入动态唤醒 <code>next_schedule_wake_at()</code> 与 <code>--no-scheduler</code> 开关；CLI 新增 <code>codex-router schedules</code>；指令指纹自动更新触发实机长会话空闲热同步。</td>
+              </tr>
+              <tr>
+                <td><strong>v1.6 完成后滞留提醒验证</strong><br/><code>followup.py</code> + Layer 2 <code>followup_status</code> + <code>alerts_control</code> 屏蔽与实机迁移</td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>新增 7 项滞留提醒单元测试（总计 71/71 通过），覆盖 v1.5→v1.6 幂等 <code>ALTER TABLE</code> 迁移、冷启动历史已读零刷屏（仅保留 24h 内未读提醒）、未读 15m 限 1 次与推送前已读自动过期、已读未续 <code>awaiting_user</code> 语义分流 + <code>HOLD/已完成</code> 标题过滤 + <code>30m/+1h/+2h/+4h/+8h</code> 5 次阶梯退避、夜间静默（<code>23:00–09:00</code>）不阻塞 P0 且次日不连爆（自动过期旧次待推事件），以及 <code>alerts_control</code> 本轮/永久屏蔽与解除屏蔽。</td>
+                <td><strong>新增能力（v1.6）</strong>：默认关闭 30s 无条件 <code>milestone</code> 推送（<code>push_milestones=False</code>，保留 <code>--push-milestones</code>），落地 <code>unread_stale</code> / <code>read_idle</code> 双通道催办与 SQLite <code>SCHEMA_VERSION="1.6"</code> 10 个滞留追踪字段；复用现有 <code>alerts_control</code> 零新增工具提供快捷屏蔽，并完成 Codex Desktop 内嵌交互卡片可行性与取舍评估。</td>
+              </tr>
+              <tr>
+                <td><strong>v1.7 原生交互卡片验证</strong><br/><code>cards.py</code> + <code>dispatch_proposals</code> + <code>visualize</code> 白名单与真机 LLM 透传</td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>新增 7 项交互卡片与文本兜底单元测试（总计 78/78 通过）：① 全部 7 类通知卡片（含完整 <code>mission</code>/<code>progress_short</code>/非空 <code>blocker</code>/去重 <code>detail</code>/<code>next_step</code>、标题与<code>前往会话</code>原生 <code>codex://</code> 深链、单卡 <code>&lt;hr&gt;</code> 聚合、XSS 安全转义与同步 <code>sendFollowUpMessage</code>）与统一派发卡片均实测通过官方 <code>visualize</code> <code>render.py --check</code>；② 验证卡片模式下正文与卡片零重复（仅 1 行深链 + <code>card_reference</code>）、关闭卡片自动回退完整分点文本，以及 <code>session_dispatch</code> 切换候选会话、同卡新建会话（含真 Git worktree）、SQLite <code>dispatch_proposals</code> 原子防双击（<code>already_executed</code>）与闲转忙自动重弹忙态卡片；③ 验证 v1.6→v1.7 幂等迁移、<code>--no-cards</code> 开关透传及真实 <code>app-server</code> 线程下轻量模型零工具推送与 <code>card_reference</code> 末行原样透传（不被代码块包裹）。</td>
+                <td><strong>新增能力（v1.7）</strong>：上线 <code>cards.py</code> 确定性卡片渲染器与 SQLite 第 7 张表 <code>dispatch_proposals</code>（<code>SCHEMA_VERSION="1.7"</code>）；在 <code>Pusher</code> 推送全部通知与 <code>session_dispatch</code> 派发确认中默认启用原生交互卡片，正文与卡片严格去重且通知卡内置原生 <code>codex://</code> 会话跳转（同时保留 1 行原生深链与 <code>--no-cards</code> 完整文本兜底）；<code>DEFAULT_KEEP_PLUGIN_IDS</code> 放行 <code>visualize@openai-curated-remote</code> 与 <code>visualize@openai-bundled</code> 并随指令指纹自动热同步至在线 Router 会话。</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -2358,7 +2535,7 @@ CREATE TABLE session_recovery (
               <li>完成状态采集底座：全局 WebSocket 广播主总线 + 插件 Async Hooks（<code>Stop</code>/<code>Interrupt</code>/<code>PermissionRequest</code>）+ 增量分页对账 + SQLite 状态库。</li>
               <li>实现关键节点轻量 LLM 增量摘要器（复用 Codex 既有 provider）。</li>
               <li>完成单实例 <code>Codex Router</code> 会话初始化（锁定 <code>approvalPolicy: "on-request"</code>）、侧边栏独立分组置顶与误删自愈。</li>
-              <li>交付 5 个稳定 MCP 工具与 Router Harness 物理瘦身（持久化 <code>baseInstructions</code>、关闭无关内置特性、<code>effort="low"</code> 与 <code>~4KB</code> 精简总览）。</li>
+              <li>交付 6 个稳定 MCP 工具（含 v1.5 <code>schedules_control</code>）与 Router Harness 物理瘦身（持久化 <code>baseInstructions</code>、关闭无关内置特性、<code>effort="low"</code> 与 <code>~4KB</code> 精简总览）。</li>
             </ul>
           </div>
 
@@ -2371,6 +2548,9 @@ CREATE TABLE session_recovery (
               <li>实现方案 2A 零工具直出空闲 <code>turn/start</code> 推送、忙时排队聚合与恢复自撤销机制。</li>
               <li>落地空闲与忙态全量派发确认及新建会话明确项目名与 <code>cwd</code> 确认：单字段 MCP Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮可点击卡片（兼容 Desktop「完全访问」）、双向 TOCTOU 校验与文本兜底。</li>
               <li>打通 <code>thread/fork(beforeTurnId)</code> + Git worktree 自动隔离与 <code>alerts_control</code> 静默控制。</li>
+              <li>上线 <strong>v1.5 通用定时与延迟任务调度</strong>（<code>schedules_control</code> + <code>TaskScheduler</code> + <code>scheduled_tasks</code>，默认零任务按需创建，支持 <code>once</code>/<code>interval</code>/<code>daily</code>、<code>only_if_active</code>、槽位去重、漏跑收敛、推送互斥与 3 次退避重试）。</li>
+              <li>上线 <strong>v1.6 完成后滞留跟进提醒</strong>（<code>followup.py</code> + Layer 2 <code>followup_status</code> + <code>alerts_control</code> 本轮/永久屏蔽，替代默认 30s 无条件完成推送，覆盖 15m 未读滞留限 1 次、30m 已读未续 5 次阶梯退避、冷启动零刷屏与 <code>23:00–09:00</code> 夜间静默）。</li>
+              <li>上线 <strong>v1.7 全通知与统一派发原生交互卡片</strong>（<code>cards.py</code> 确定性 HTML 卡片、<code>dispatch_proposals</code> SQLite 持久化防双击、全 7 类通知完整进展展示 + 差异化快捷按钮、多候选与同卡新建会话一卡确认、<code>visualize</code> 插件白名单放行与文本/<code>--no-cards</code> 无损兜底）。</li>
             </ul>
           </div>
 
@@ -2412,13 +2592,25 @@ CREATE TABLE session_recovery (
                 <td><strong>故障隔离与自愈</strong></td>
                 <td>强杀 Router Daemon 进程时，所有正在运行的业务 session 零中断；重启 Daemon 后自动重连补齐状态；手动删除 <code>Codex Router</code> 会话后，下次触发可自动重建且历史摘要不丢失。</td>
               </tr>
+              <tr>
+                <td><strong>通用定时与延迟调度可靠性（v1.5）</strong></td>
+                <td>服务冷启动默认零定时任务；通过 <code>schedules_control</code> 创建的 <code>once</code>/<code>interval</code>/<code>daily</code> 任务到期时仅在 Router 空闲且与主动推送互斥时触发，允许调用 MCP 工具且遵守写派发确认门禁；离线漏跑多个刻度最多补跑 1 次；Router 忙态不空转、空闲即唤醒；瞬时 RPC 失败按 <code>+30s/+120s/+300s</code> 最多重试 3 次，Router 缺失时不擅自静默重建。</td>
+              </tr>
+              <tr>
+                <td><strong>完成后滞留跟进提醒精准度（v1.6）</strong></td>
+                <td>默认不发 30s 无条件完成推送；未读满 15 分钟提醒最多 1 次，推送前已读自动撤销；已读未续仅针对 <code>awaiting_user</code> 且非 <code>HOLD/已完成</code> 会话，从已读起 30 分钟首推并按 <code>+1h/+2h/+4h/+8h</code> 最多提醒 5 次；升级重启对历史已读会话零刷屏；夜间 <code>23:00–09:00</code> 仅推迟 P2 不阻塞 P0/P1 且次日不连爆；通过 <code>alerts_control</code> 屏蔽后立即生效并过期在途事件。</td>
+              </tr>
+              <tr>
+                <td><strong>原生交互卡片体验与防重放可靠性（v1.7）</strong></td>
+                <td>全部 7 类主动推送卡片完整展示目标会话项目、大方向、当前进展、非空阻塞风险、去重事件详情与建议下一步，标题与<code>前往会话</code>直接挂载原生 <code>codex://</code> 深链，有卡时正文仅保留 1 行直达链接（零重复）且全部通过官方 <code>visualize</code> <code>render.py --check</code> 校验；统一派发卡片单卡覆盖 Top 5 候选会话与「同卡新建会话（项目目录 + worktree + 标题）」，原指令存于 <code>dispatch_proposals</code> 且双击同一按钮 100% 命中 <code>already_executed</code> 不重复执行；客户端不支持卡片或传入 <code>--no-cards</code> 时完整保留分点文本 + 深链 + Elicitation/<code>request_user_input</code> 兜底。</td>
+              </tr>
             </tbody>
           </table>
         </div>
       </section>
 
       <div class="footer-note">
-        Codex Session Router 产品与架构设计文档 v1.4 · 已完成 <code>codex-cli 0.174.0</code> 全量 7 项真机验证、四级自动修复状态机、隔夜稳定性根治与项目目录确认校准 · 自包含离线单页 HTML
+        Codex Session Router 产品与架构设计文档 v1.7 · 已完成 <code>codex-cli 0.174.0</code> 全量真机验证、原生交互通知与统一派发卡片、完成后滞留跟进提醒、通用定时/延迟调度、四级自动修复状态机与隔夜稳定性根治 · 自包含离线单页 HTML
       </div>
     </main>
   </div>

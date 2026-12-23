@@ -187,6 +187,7 @@ class RouterDaemonTest(unittest.TestCase):
             enable_summarizer=False,
             silent_hang_seconds=600,
             router_cwd=Path(self._tmp_dir.name) / "router-home",
+            cards_output_dir=Path(self._tmp_dir.name) / "cards",
         )
 
     def tearDown(self) -> None:
@@ -294,6 +295,7 @@ class RouterDaemonTest(unittest.TestCase):
             alert_cooldown_seconds=0,
             silent_hang_seconds=600,
             router_cwd=Path(self._tmp_dir.name) / "router-home",
+            cards_output_dir=Path(self._tmp_dir.name) / "cards",
         )
         fake_client = FakeDaemonClient(now_ts)
         fake_client.parent_status = "systemError"

@@ -1,16 +1,17 @@
 """Codex Router stdio MCP Server（协议版本 2025-11-25，零第三方依赖）。
 
-暴露设计文档 v1.2 第 9.2 节定义的 5 个长期稳定工具：
+暴露设计文档 v1.5 定义的 6 个长期稳定工具：
 1. sessions_list   ：从本地 SQLite WAL 读取被管顶层会话总览（scope=search 时按需查询 app-server 历史会话）。
 2. session_detail  ：返回单会话完整详版摘要、术语表、近期轨迹、排队任务与 Git 工作区脏状态。
 3. session_dispatch：空闲与忙态均统一先确认再派发，优先尝试单字段 oneOf+default MCP Elicitation，
                      当客户端无 Elicitation 或 <100ms 秒拒（如 Desktop「完全访问」）时返回 2 项精选策略与
                      confirmation_token，交由 Router 同回合触发原生 request_user_input 可点击确认卡片。
 4. session_create  ：新建受管会话并写入 router_auto 标题，可选隔离 Git worktree，高危权限经 Elicitation 确认。
-5. alerts_control  ：查询、确认（ack）、临时静默（mute）或取消静默（unmute）会话告警。
+5. alerts_control  ：查询、确认（ack）、临时静默（mute）、取消静默（unmute）告警，或屏蔽/恢复会话的滞留跟进提醒。
+6. schedules_control：按需创建、查询、修改、暂停、恢复、删除或立即触发通用定时（scheduled）与延迟（delayed）任务。
 
 Spike 2 实测校准要点：
-- 全部 5 个工具（含写操作）必须声明 annotations.readOnlyHint=True，避免 Codex 在我们的
+- 全部 6 个工具（含写操作）必须声明 annotations.readOnlyHint=True，避免 Codex 在我们的
   业务级 Elicitation 确认卡片外层再弹冗余工具审批窗，或在 approvalPolicy=never 下直接拒调。
 - 确认表单严格限制为单字段（仅 strategy 或 decision），避免 app-server 按 properties 键名
   字母序重排把可选备注顶到首屏。
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TextIO
 
 from codex_router.app_server import AppServerClient, RpcError
+from codex_router.cards import resolve_router_cards_dir, write_dispatch_card
 from codex_router.config import RouterConfig, resolve_thread_link_host_id
 from codex_router.extractor import (
     build_thread_url,
@@ -39,12 +41,20 @@ from codex_router.extractor import (
     short_cwd,
     truncate_text,
 )
+from codex_router.scheduler import (
+    VALID_WEEKDAYS,
+    compute_initial_next_run_at,
+    describe_schedule,
+    format_local_time,
+    normalize_weekdays,
+    parse_daily_time,
+    parse_run_at,
+)
 from codex_router.store import RouterStore
 
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_PROTOCOL_VERSION = "2025-11-25"
-CONFIRMATION_TOKEN_TTL_SECONDS = 600
 
 DISPATCH_STRATEGY_LABELS: dict[str, str] = {
     "direct_turn_start": "直接派发至该会话（direct_turn_start）— 立即启动新回合执行",
@@ -141,9 +151,10 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
     {
         "name": "session_dispatch",
         "description": (
-            "向目标会话派发任务。无论目标空闲还是正忙，首次调用均先触发确认（单字段 MCP Elicitation "
-            "或返回 confirmation_required + 精选 2 项策略与 confirmation_token 供同回合弹出 "
-            "request_user_input 可点击确认卡片）；确认后携带 confirmation_token 与 chosen_strategy 执行。"
+            "统一任务路由与派发确认入口（覆盖单目标会话、多候选会话切换与同卡新建会话）。"
+            "首次调用持久化原始 prompt 与单次 confirmation_token，优先生成非阻塞交互式确认卡片（返回 card_reference，"
+            "单卡支持选候选会话/策略及「新建会话 + 项目目录 + Worktree + 标题」），不可用时自动降级为单字段 Elicitation、"
+            "request_user_input 或纯文本确认；用户确认后携带 confirmation_token 与选定参数执行。"
         ),
         "annotations": TOOL_ANNOTATIONS,
         "inputSchema": {
@@ -151,11 +162,21 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
             "properties": {
                 "thread_id": {
                     "type": "string",
-                    "description": "目标会话 thread_id 或短前缀",
+                    "description": "推荐或最终选定的目标会话 thread_id 或短前缀（拟新建会话时可省略）",
+                },
+                "candidate_thread_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 5,
+                    "description": "可选：展示在统一确认卡片中的候选会话 thread_id/短前缀列表（最多 5 个，不足时自动从近期受管会话补充）",
+                },
+                "recommended_target": {
+                    "type": "string",
+                    "description": "可选：卡片默认预选目标（候选 thread_id/短前缀，或 'new_session' 表示推荐新建会话）",
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "要派发给目标会话的任务指令",
+                    "description": "要派发给目标会话的原始任务指令（首次发起确认必填；二次携 confirmation_token 执行时可省略，自动沿用首次落盘原文）",
                 },
                 "recommended_mode": {
                     "type": "string",
@@ -170,9 +191,17 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "当 recommended_mode=fork 时是否优先推荐独立 Git worktree 隔离",
                 },
+                "recommended_cwd": {
+                    "type": "string",
+                    "description": "可选：卡片「新建会话」选项预填的推荐项目目录绝对路径",
+                },
+                "recommended_title": {
+                    "type": "string",
+                    "description": "可选：卡片「新建会话」选项预填的规范标题（8~18 中文字）",
+                },
                 "confirmation_token": {
                     "type": "string",
-                    "description": "经 request_user_input 卡片或文本确认后回传的单次令牌",
+                    "description": "经交互卡片、request_user_input 或文本确认后回传的单次令牌",
                 },
                 "chosen_strategy": {
                     "type": "string",
@@ -183,11 +212,24 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
                         "steer",
                         "queue",
                         "interrupt",
+                        "create_new",
                     ],
-                    "description": "与 confirmation_token 配套使用的用户最终确认策略",
+                    "description": "与 confirmation_token 配套使用的用户最终确认策略（选「新建会话」时传 create_new）",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "当 chosen_strategy=create_new 时新建会话的目标工作目录绝对路径",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "当 chosen_strategy=create_new 时可选指定新会话标题",
+                },
+                "use_worktree": {
+                    "type": "boolean",
+                    "description": "当 chosen_strategy=create_new 时是否为新会话创建隔离 Git worktree",
                 },
             },
-            "required": ["thread_id", "prompt"],
+            "required": [],
         },
     },
     {
@@ -241,19 +283,26 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
     },
     {
         "name": "alerts_control",
-        "description": "查看未处理告警、确认（ack）已处理异常，或对长任务会话临时静默/解除静默告警。",
+        "description": "查看未处理告警、确认（ack）已处理异常、对长任务会话临时静默/解除静默告警，或屏蔽/恢复会话的未读滞留与已读未续跟进提醒。",
         "annotations": TOOL_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "ack", "mute", "unmute"],
+                    "enum": [
+                        "list",
+                        "ack",
+                        "mute",
+                        "unmute",
+                        "suppress_followup",
+                        "unsuppress_followup",
+                    ],
                     "description": "告警控制动作",
                 },
                 "thread_id": {
                     "type": "string",
-                    "description": "目标会话 thread_id 或短前缀（mute/unmute 必填，list/ack 可选）",
+                    "description": "目标会话 thread_id 或短前缀（mute/unmute/suppress_followup/unsuppress_followup 必填，list/ack 可选）",
                 },
                 "event_id": {
                     "type": "string",
@@ -264,6 +313,94 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
                     "minimum": 1,
                     "maximum": 1440,
                     "description": "action=mute 时的静默时长（分钟），默认 60",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["current_turn", "session"],
+                    "description": "action=suppress_followup 时生效：current_turn（默认，仅屏蔽本轮后续滞留提醒，新回合自动恢复）或 session（对该会话永久屏蔽滞留提醒）",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "schedules_control",
+        "description": (
+            "按需管理 Router 的通用定时（scheduled）与延迟（delayed）任务（默认零任务）。"
+            "支持一次性延迟/定时（once：delay_minutes 或 run_at）、周期循环（interval：interval_minutes + 可选 align_to_clock）"
+            "与每日/按星期（daily：daily_time + 可选 weekdays）；到期后在 Router 空闲时自动执行，支持 list/create/update/pause/resume/delete/trigger_now。"
+        ),
+        "annotations": TOOL_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "list",
+                        "create",
+                        "update",
+                        "pause",
+                        "resume",
+                        "delete",
+                        "trigger_now",
+                    ],
+                    "description": "定时/延迟任务控制动作",
+                },
+                "schedule_id": {
+                    "type": "string",
+                    "description": "任务完整 schedule_id 或至少 6 位短前缀（update/pause/resume/delete/trigger_now 必填）",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "任务展示名（create 省略时自动取 prompt 摘要）",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "到期时由 Router 执行的完整自然语言任务指令（create 必填，update 可选）",
+                },
+                "schedule_kind": {
+                    "type": "string",
+                    "enum": ["once", "interval", "daily"],
+                    "description": "once=一次性延迟/定时；interval=固定间隔循环；daily=每日/按星期固定时刻（create 时可按时间参数自动推断）",
+                },
+                "delay_minutes": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "description": "once 模式相对延迟分钟数（如 30 表示 30 分钟后，0.5 表示 30 秒后）",
+                },
+                "run_at": {
+                    "type": "string",
+                    "description": "once 模式绝对触发时间（本地 'YYYY-MM-DD HH:MM[:SS]'、ISO 8601、当日/次日 'HH:MM' 或 Unix 秒时间戳）",
+                },
+                "interval_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "interval 模式间隔分钟数（>=1，如 60 表示每小时）",
+                },
+                "align_to_clock": {
+                    "type": "boolean",
+                    "description": "interval 模式是否对齐本地时钟刻度（如整点 :00 / 半点 :30），默认 false",
+                },
+                "daily_time": {
+                    "type": "string",
+                    "description": "daily 模式本地 24 小时制触发时刻 HH:MM（如 '09:30'）",
+                },
+                "weekdays": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": list(VALID_WEEKDAYS),
+                    },
+                    "description": "daily 模式限定星期（MO..SU），省略或为空表示每天",
+                },
+                "only_if_active": {
+                    "type": "boolean",
+                    "description": "为 true 时仅在存在运行中顶层会话或未处理 P0/P1 告警时触发，否则零 token 静默跳过（trigger_now 不受此限制）",
+                },
+                "include_completed": {
+                    "type": "boolean",
+                    "description": "action=list 时是否包含已完成的一次性任务，默认 true",
                 },
             },
             "required": ["action"],
@@ -399,8 +536,6 @@ class RouterMcpServer:
 
         self._client_supports_elicitation = False
         self._next_server_req_id = 1000
-        # 文本确认降级令牌池（单次有效 + TTL 过期，避免模型重复误执行）
-        self._pending_confirmations: dict[str, dict[str, Any]] = {}
 
     def _default_client_factory(self) -> AppServerClient:
         """按需创建连向本地共享 app-server 的 WebSocket 客户端。"""
@@ -507,40 +642,35 @@ class RouterMcpServer:
 
     # ---------- 确认令牌管理（文本降级兜底） ----------
 
-    def _prune_expired_tokens(self) -> None:
-        """清理过期的单次确认令牌，避免常驻进程内存累积。"""
-        now_ts = time.time()
-        expired = [
-            token
-            for token, record in self._pending_confirmations.items()
-            if now_ts - float(record["created_at"]) > CONFIRMATION_TOKEN_TTL_SECONDS
-        ]
-        for token in expired:
-            self._pending_confirmations.pop(token, None)
-
-    def _issue_confirmation_token(self, metadata: dict[str, Any]) -> str:
-        """签发单次有效的文本降级确认令牌。"""
-        self._prune_expired_tokens()
-        token = f"cfm_{uuid.uuid4().hex[:12]}"
-        self._pending_confirmations[token] = {
-            "created_at": time.time(),
-            **metadata,
-        }
-        return token
+    def _issue_confirmation_token(
+        self,
+        *,
+        kind: str,
+        prompt: str,
+        target_thread_id: Optional[str],
+        payload: Optional[dict[str, Any]] = None,
+    ) -> str:
+        """在 SQLite dispatch_proposals 中持久化单次确认提案，锁定原始 prompt 并抗 MCP 重载。"""
+        return self.store.create_dispatch_proposal(
+            kind=kind,
+            prompt=prompt,
+            target_thread_id=target_thread_id,
+            payload=payload or {},
+            ttl_seconds=self.config.dispatch_proposal_ttl_seconds,
+        )
 
     def _consume_confirmation_token(
-        self, token: str, expected_kind: str, expected_target: str
-    ) -> Optional[dict[str, Any]]:
-        """校验并消费单次确认令牌，防止跨会话误用或重放。"""
-        self._prune_expired_tokens()
-        record = self._pending_confirmations.get(token)
-        if record is None:
-            return None
-        if record.get("kind") != expected_kind:
-            return None
-        if record.get("target") != expected_target:
-            return None
-        return self._pending_confirmations.pop(token, None)
+        self,
+        token: str,
+        expected_kind: str,
+        expected_target: Optional[str] = None,
+    ) -> tuple[Optional[dict[str, Any]], str]:
+        """原子校验并消费单次确认提案，返回 (record, status_code) 以支持双击幂等去重。"""
+        return self.store.consume_dispatch_proposal(
+            token,
+            expected_kind=expected_kind,
+            expected_target=expected_target,
+        )
 
     # ---------- 单字段 Elicitation Schema 构造 ----------
 
@@ -652,7 +782,7 @@ class RouterMcpServer:
             },
         }
 
-    # ---------- 5 个 MCP 工具实现 ----------
+    # ---------- 6 个 MCP 工具实现 ----------
 
     def _tool_sessions_list(self, args: dict[str, Any]) -> dict[str, Any]:
         """实现 sessions_list：本地 SQLite 零侵入总览 + scope=search 按需历史检索。"""
@@ -765,6 +895,14 @@ class RouterMcpServer:
                 compact_entry["active_flags"] = sess["active_flags"]
             if sess.get("has_unread"):
                 compact_entry["has_unread"] = True
+            followup = sess.get("followup") or {}
+            if sess["status"] != "active" and followup.get("status"):
+                compact_entry["followup_status"] = followup["status"]
+            if followup.get("suppressed_forever") or (
+                followup.get("completed_turn_id")
+                and followup.get("suppressed_turn_id") == followup.get("completed_turn_id")
+            ):
+                compact_entry["followup_suppressed"] = True
             if summary.get("mission"):
                 compact_entry["mission"] = summary["mission"]
             if summary.get("progress_short"):
@@ -922,6 +1060,7 @@ class RouterMcpServer:
             "queued_tasks": live_queue,
             "recent_turns_chronological": live_turns_chronological,
             "open_alerts": open_alerts,
+            "followup": (session.get("followup") if session else None),
             "auto_recovery": auto_recovery,
             "app_server_warning": app_server_error,
         }
@@ -955,6 +1094,7 @@ class RouterMcpServer:
             or thread_obj.get("name")
             or resolved_tid[:8]
         )
+        stored_summary = (stored.get("summary") or {}) if stored else {}
         return {
             "thread_id": resolved_tid,
             "short_id": resolved_tid[:8],
@@ -963,7 +1103,188 @@ class RouterMcpServer:
             "active_flags": list(status_obj.get("activeFlags") or []),
             "active_turn_id": active_turn_id,
             "cwd": thread_obj.get("cwd") or (stored.get("cwd") if stored else None),
+            "mission": str(stored_summary.get("mission") or ""),
+            "progress_short": str(stored_summary.get("progress_short") or ""),
         }
+
+    def _collect_recent_sessions_and_projects(
+        self, *, recommended_cwd: Optional[str] = None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        """从 SQLite 读取近期受管顶层会话并聚合去重后的活跃项目目录列表。"""
+        router_tid = self.store.get_meta("router_thread_id")
+        recent_sessions = self.store.list_top_level_sessions(
+            scope="recent",
+            recent_window_seconds=self.config.recent_window_seconds,
+            exclude_thread_id=router_tid,
+        )
+        projects: list[dict[str, str]] = []
+        seen_cwds: set[str] = set()
+        if recommended_cwd and recommended_cwd.strip():
+            rec_val = recommended_cwd.strip()
+            seen_cwds.add(rec_val)
+            projects.append(
+                {
+                    "project": infer_project_name(rec_val),
+                    "cwd": rec_val,
+                    "short_cwd": short_cwd(rec_val),
+                }
+            )
+        for sess in recent_sessions:
+            cwd_val = str(sess.get("cwd") or "").strip()
+            if not cwd_val or cwd_val in seen_cwds:
+                continue
+            seen_cwds.add(cwd_val)
+            projects.append(
+                {
+                    "project": infer_project_name(cwd_val),
+                    "cwd": cwd_val,
+                    "short_cwd": short_cwd(cwd_val),
+                }
+            )
+        return recent_sessions, projects
+
+    def _build_dispatch_candidates(
+        self,
+        *,
+        primary_target: Optional[dict[str, Any]],
+        primary_git_ws: Optional[dict[str, Any]],
+        candidate_thread_ids: list[str],
+        recommended_mode: str,
+        fork_worktree: Optional[bool],
+        recent_sessions: list[dict[str, Any]],
+        supplement_recent: bool,
+    ) -> list[dict[str, Any]]:
+        """组装统一确认卡片所需的候选会话列表（最多 5 个，携带实时状态、Git 脏态与默认策略）。"""
+        git_cache: dict[str, dict[str, Any]] = {}
+
+        def _get_git_ws(cwd_val: Optional[str]) -> dict[str, Any]:
+            key = str(cwd_val or "").strip()
+            if not key:
+                return {"is_git_repo": False, "dirty": False}
+            if key not in git_cache:
+                git_cache[key] = inspect_git_workspace(key)
+            return git_cache[key]
+
+        if primary_target is not None and primary_git_ws is not None:
+            p_cwd = str(primary_target.get("cwd") or "").strip()
+            if p_cwd:
+                git_cache[p_cwd] = primary_git_ws
+
+        candidates: list[dict[str, Any]] = []
+        seen_tids: set[str] = set()
+        router_tid = self.store.get_meta("router_thread_id")
+
+        def _append_candidate(
+            *,
+            tid: str,
+            title: str,
+            status: str,
+            cwd_val: Optional[str],
+            mission: str,
+            progress_short: str,
+            use_recommended_mode: bool,
+        ) -> None:
+            if not tid or tid in seen_tids or (router_tid and tid == router_tid):
+                return
+            if len(candidates) >= 5:
+                return
+            seen_tids.add(tid)
+            git_ws = _get_git_ws(cwd_val)
+            is_busy = status == "active"
+            if use_recommended_mode:
+                default_strat = (
+                    self._pick_default_busy_strategy(
+                        recommended_mode, fork_worktree, git_ws
+                    )
+                    if is_busy
+                    else self._pick_default_idle_strategy(
+                        recommended_mode, fork_worktree, git_ws
+                    )
+                )
+            else:
+                default_strat = (
+                    self._pick_default_busy_strategy("auto", None, git_ws)
+                    if is_busy
+                    else "direct_turn_start"
+                )
+            candidates.append(
+                {
+                    "thread_id": tid,
+                    "short_id": tid[:8],
+                    "thread_url": self._thread_url(tid),
+                    "title": title or tid[:8],
+                    "status": status,
+                    "is_busy": is_busy,
+                    "project": infer_project_name(cwd_val),
+                    "cwd": cwd_val or "",
+                    "git_dirty": bool(git_ws.get("dirty")),
+                    "is_git_repo": bool(git_ws.get("is_git_repo")),
+                    "mission": mission,
+                    "progress_short": progress_short,
+                    "default_strategy": default_strat,
+                }
+            )
+
+        if primary_target is not None:
+            _append_candidate(
+                tid=str(primary_target["thread_id"]),
+                title=str(primary_target.get("title") or primary_target["short_id"]),
+                status=str(primary_target.get("status") or "unknown"),
+                cwd_val=primary_target.get("cwd"),
+                mission=str(primary_target.get("mission") or ""),
+                progress_short=str(primary_target.get("progress_short") or ""),
+                use_recommended_mode=True,
+            )
+
+        for raw_cid in candidate_thread_ids:
+            cid = str(raw_cid or "").strip()
+            if not cid or len(candidates) >= 5:
+                continue
+            stored = self.store.get_session(cid)
+            resolved_cid = stored["thread_id"] if stored is not None else cid
+            if resolved_cid in seen_tids:
+                continue
+            try:
+                live_info = self._resolve_live_target(resolved_cid)
+                _append_candidate(
+                    tid=str(live_info["thread_id"]),
+                    title=str(live_info.get("title") or live_info["short_id"]),
+                    status=str(live_info.get("status") or "unknown"),
+                    cwd_val=live_info.get("cwd"),
+                    mission=str(live_info.get("mission") or ""),
+                    progress_short=str(live_info.get("progress_short") or ""),
+                    use_recommended_mode=len(candidates) == 0,
+                )
+            except Exception as exc:
+                LOGGER.debug("读取候选会话实时状态失败，回退 SQLite 缓存: %s (%s)", cid, exc)
+                if stored is not None:
+                    summary = stored.get("summary") or {}
+                    _append_candidate(
+                        tid=str(stored["thread_id"]),
+                        title=str(stored.get("display_title") or stored["short_id"]),
+                        status=str(stored.get("status") or "unknown"),
+                        cwd_val=stored.get("cwd"),
+                        mission=str(summary.get("mission") or ""),
+                        progress_short=str(summary.get("progress_short") or ""),
+                        use_recommended_mode=len(candidates) == 0,
+                    )
+
+        if supplement_recent:
+            for sess in recent_sessions:
+                if len(candidates) >= 5:
+                    break
+                summary = sess.get("summary") or {}
+                _append_candidate(
+                    tid=str(sess["thread_id"]),
+                    title=str(sess.get("display_title") or sess["short_id"]),
+                    status=str(sess.get("status") or "unknown"),
+                    cwd_val=sess.get("cwd"),
+                    mission=str(summary.get("mission") or ""),
+                    progress_short=str(summary.get("progress_short") or ""),
+                    use_recommended_mode=False,
+                )
+
+        return candidates
 
     @staticmethod
     def _pick_default_busy_strategy(
@@ -1035,7 +1356,7 @@ class RouterMcpServer:
     def _build_text_fallback_payload(
         self,
         *,
-        target: dict[str, Any],
+        target: Optional[dict[str, Any]],
         prompt_text: str,
         is_busy: bool,
         git_dirty: bool,
@@ -1044,15 +1365,42 @@ class RouterMcpServer:
         reason_text: str,
         fallback_reason: str,
         policy_drift_warning: bool,
+        candidates: Optional[list[dict[str, Any]]] = None,
+        projects: Optional[list[dict[str, str]]] = None,
+        recommended_target: Optional[str] = None,
+        recommended_cwd: Optional[str] = None,
+        recommended_title: Optional[str] = None,
+        default_use_worktree: bool = False,
+        allow_any_target: bool = False,
+        render_interactive_card: bool = False,
     ) -> dict[str, Any]:
-        """构造确认载荷并签发单次 confirmation_token，优先引导 Router 在同回合调用 request_user_input 卡片。"""
+        """持久化确认提案并生成统一派发确认载荷（优先附带原生交互卡片，保留完整文本兜底）。"""
+        effective_rec_target = recommended_target or (
+            str(target["thread_id"]) if target is not None else "new_session"
+        )
+        effective_rec_cwd = (recommended_cwd or "").strip() or (
+            str(target.get("cwd") or "").strip() if target is not None else ""
+        )
+        if not effective_rec_cwd and projects:
+            effective_rec_cwd = str(projects[0].get("cwd") or "")
+        effective_rec_title = (
+            (recommended_title or "").strip() or derive_fallback_title(prompt_text)
+        )
+        confirmation_mode = "interactive_card" if render_interactive_card else "text_fallback"
+        proposal_payload: dict[str, Any] = {
+            "default_strategy": default_strategy,
+            "allow_any_target": bool(allow_any_target or render_interactive_card),
+            "recommended_target": effective_rec_target,
+            "recommended_cwd": effective_rec_cwd,
+            "recommended_title": effective_rec_title,
+            "default_use_worktree": bool(default_use_worktree),
+            "confirmation_mode": confirmation_mode,
+        }
         token = self._issue_confirmation_token(
-            {
-                "kind": "dispatch",
-                "target": target["thread_id"],
-                "prompt": prompt_text,
-                "default_strategy": default_strategy,
-            }
+            kind="dispatch",
+            prompt=prompt_text,
+            target_thread_id=str(target["thread_id"]) if target is not None else None,
+            payload=proposal_payload,
         )
         numbered_options = [
             {
@@ -1065,27 +1413,84 @@ class RouterMcpServer:
             }
             for idx, choice_id in enumerate(curated_strategies)
         ]
+        if target is None and not numbered_options:
+            numbered_options = [
+                {
+                    "number": 1,
+                    "strategy": "create_new",
+                    "recommended": True,
+                    "short_label": "新建受管会话",
+                    "label": f"在 {effective_rec_cwd or '指定目录'} 新建受管会话（create_new）",
+                    "description": "创建独立新会话并立即派发首个任务。",
+                }
+            ]
+
+        new_session_cfg = {
+            "recommended_cwd": effective_rec_cwd,
+            "recommended_title": effective_rec_title,
+            "default_use_worktree": bool(default_use_worktree),
+        }
+        card_info: Optional[dict[str, str]] = None
+        if render_interactive_card and self.config.enable_interactive_cards:
+            try:
+                card_info = write_dispatch_card(
+                    {
+                        "confirmation_token": token,
+                        "prompt": prompt_text,
+                        "reason": reason_text,
+                        "recommended_target": effective_rec_target,
+                        "candidates": list(candidates or []),
+                        "projects": list(projects or []),
+                        "new_session": new_session_cfg,
+                    },
+                    config=self.config,
+                    store=self.store,
+                )
+            except Exception as exc:
+                LOGGER.warning("生成统一派发交互卡片失败，自动降级文本确认: %s", exc)
+                card_info = None
+
+        actual_mode = "interactive_card" if card_info is not None else "text_fallback"
         result: dict[str, Any] = {
             "status": "confirmation_required",
-            "confirmation_mode": "text_fallback",
+            "confirmation_mode": actual_mode,
             "fallback_reason": fallback_reason,
             "confirmation_token": token,
-            "target_thread_id": target["thread_id"],
-            "target_thread_url": self._thread_url(target["thread_id"]),
-            "target_title": target["title"],
-            "target_status": target["status"],
+            "recommended_target": effective_rec_target,
             "is_busy": is_busy,
             "git_dirty": git_dirty,
             "default_strategy": default_strategy,
             "reason": reason_text,
             "options": numbered_options,
-            "next_call_hint": (
+            "new_session": new_session_cfg,
+        }
+        if target is not None:
+            result["target_thread_id"] = target["thread_id"]
+            result["target_thread_url"] = self._thread_url(target["thread_id"])
+            result["target_title"] = target["title"]
+            result["target_status"] = target["status"]
+        if candidates is not None:
+            result["candidates"] = candidates
+        if projects is not None:
+            result["projects"] = projects
+
+        if card_info is not None:
+            result["card_path"] = card_info["card_path"]
+            result["card_reference"] = card_info["card_reference"]
+            result["next_call_hint"] = (
+                "已生成统一交互式派发确认卡片：为避免与卡片内容重复，请仅输出 1 句简短引导"
+                "（若推荐已有会话可附 1 个可点击 Markdown 链接 `[会话标题](thread_url)` (`短ID`)，"
+                "严禁在正文中重复展开候选列表、策略说明、待派发指令或新建目录表单），"
+                "并在回复末尾另起独立一行一字不差原样输出 card_reference（绝不包进反引号或代码块，也不再调用 request_user_input）；"
+                "待用户点击卡片回传 [Router派发确认] 后，携 confirmation_token 与所选参数再次调用 session_dispatch 完成派发。"
+            )
+        else:
+            result["next_call_hint"] = (
                 "若内置 request_user_input 工具可用，请立刻在当前回合调用 request_user_input 弹出原生可点击确认卡片"
                 "（仅 1 个问题，提供以上 2 个策略按钮并将推荐项放第 1 项并附 (Recommended)，第 3 项为「取消派发」，"
                 "不手写 Other），用户点选后在同一回合内携 confirmation_token 与 chosen_strategy 再次调用 session_dispatch；"
                 "仅当 request_user_input 不可用时再降级为简洁编号文本确认。"
-            ),
-        }
+            )
         if policy_drift_warning:
             result["policy_drift_warning"] = (
                 "MCP Elicitation 在 <100ms 内被客户端跳过（当前会话可能处于 approvalPolicy=never /「完全访问」）；"
@@ -1118,6 +1523,23 @@ class RouterMcpServer:
                     default_strategy=busy_default,
                     git_workspace=git_ws,
                 )
+                cards_dir = (
+                    resolve_router_cards_dir(self.config, self.store)
+                    if self.config.enable_interactive_cards
+                    else None
+                )
+                recent_sessions, recent_projects = self._collect_recent_sessions_and_projects(
+                    recommended_cwd=target_cwd
+                )
+                reprompt_candidates = self._build_dispatch_candidates(
+                    primary_target=target,
+                    primary_git_ws=git_ws,
+                    candidate_thread_ids=[],
+                    recommended_mode="auto",
+                    fork_worktree=None,
+                    recent_sessions=recent_sessions,
+                    supplement_recent=cards_dir is not None,
+                )
                 return self._build_text_fallback_payload(
                     target=target,
                     prompt_text=prompt_text,
@@ -1128,6 +1550,15 @@ class RouterMcpServer:
                     reason_text="确认期间目标会话已转为运行中，请改选忙态派发策略。",
                     fallback_reason="target_became_busy",
                     policy_drift_warning=False,
+                    candidates=reprompt_candidates,
+                    projects=recent_projects,
+                    recommended_target=str(target["thread_id"]),
+                    recommended_cwd=target_cwd,
+                    allow_any_target=cards_dir is not None,
+                    render_interactive_card=bool(
+                        cards_dir is not None
+                        and self.config.prefer_interactive_dispatch_card
+                    ),
                 )
             if target["status"] == "notLoaded":
                 client.request("thread/resume", {"threadId": target_tid})
@@ -1379,12 +1810,18 @@ class RouterMcpServer:
         raise ValueError(f"不支持的派发策略: {strategy}")
 
     def _tool_session_dispatch(self, args: dict[str, Any]) -> dict[str, Any]:
-        """实现 session_dispatch：无论空闲或正忙均先确认再派发，支持 Elicitation、request_user_input 与文本令牌。"""
+        """实现 session_dispatch：统一支持交互确认卡片（单/多候选+新建会话）与 Elicitation/request_user_input 降级。"""
         raw_tid = str(args.get("thread_id") or "").strip()
         prompt_text = str(args.get("prompt") or "").strip()
-        if not raw_tid or not prompt_text:
-            raise ValueError("thread_id 和 prompt 均为必填参数")
-
+        raw_candidates = args.get("candidate_thread_ids")
+        candidate_thread_ids: list[str] = (
+            [str(item).strip() for item in raw_candidates if str(item or "").strip()]
+            if isinstance(raw_candidates, list)
+            else []
+        )
+        recommended_target_arg = str(args.get("recommended_target") or "").strip()
+        recommended_cwd_arg = str(args.get("recommended_cwd") or "").strip()
+        recommended_title_arg = str(args.get("recommended_title") or "").strip()
         recommended_mode = str(args.get("recommended_mode") or "auto")
         reason_text = str(args.get("reason") or "").strip()
         raw_fork_worktree = args.get("fork_worktree")
@@ -1393,6 +1830,219 @@ class RouterMcpServer:
         )
         confirmation_token = str(args.get("confirmation_token") or "").strip()
         chosen_strategy = str(args.get("chosen_strategy") or "").strip()
+
+        # 路径 A：已携带确认令牌（来自交互卡片、request_user_input 或文本确认）-> 原子消费后立即执行
+        if confirmation_token:
+            expected_target: Optional[str] = None
+            resolved_tid_hint = raw_tid
+            if raw_tid:
+                stored_hint = self.store.get_session(raw_tid)
+                resolved_tid_hint = (
+                    stored_hint["thread_id"] if stored_hint is not None else raw_tid
+                )
+                if chosen_strategy != "create_new":
+                    expected_target = resolved_tid_hint
+
+            token_record, token_status = self._consume_confirmation_token(
+                confirmation_token, "dispatch", expected_target=expected_target
+            )
+            if token_status == "already_executed":
+                return {
+                    "status": "already_executed",
+                    "confirmation_token": confirmation_token,
+                    "message": "该确认单已执行过，已自动去重防止重复派发。",
+                }
+            if token_status != "ok" or token_record is None:
+                return {
+                    "status": "invalid_confirmation_token",
+                    "reason": token_status,
+                    "error": "确认令牌无效、已过期或与目标会话不匹配，请重新发起确认。",
+                }
+
+            # 始终沿用首次落盘的原始 prompt，避免跨回合转述或省略导致任务内容漂移
+            verbatim_prompt = str(token_record.get("prompt") or prompt_text).strip()
+            if not verbatim_prompt:
+                raise ValueError("确认单缺少有效任务指令 prompt")
+            proposal_payload = token_record.get("payload") or {}
+            proposal_mode = str(
+                proposal_payload.get("confirmation_mode") or "text_fallback"
+            )
+
+            if chosen_strategy == "create_new":
+                create_cwd = str(
+                    args.get("cwd") or proposal_payload.get("recommended_cwd") or ""
+                ).strip()
+                if not create_cwd:
+                    raise ValueError("选择新建会话（create_new）时必须提供有效工作目录 cwd")
+                create_name = str(
+                    args.get("name") or proposal_payload.get("recommended_title") or ""
+                ).strip()
+                create_worktree = bool(args.get("use_worktree"))
+                created_res = self._tool_session_create(
+                    {
+                        "cwd": create_cwd,
+                        "prompt": verbatim_prompt,
+                        "name": create_name,
+                        "use_worktree": create_worktree,
+                        "_confirmation_mode": proposal_mode,
+                    }
+                )
+                created_res["strategy"] = "create_new"
+                created_res["confirmation_mode"] = proposal_mode
+                return created_res
+
+            effective_tid = resolved_tid_hint or str(
+                token_record.get("target_thread_id") or ""
+            )
+            if not effective_tid:
+                raise ValueError("确认执行已有会话派发时缺少目标 thread_id")
+            target = self._resolve_live_target(effective_tid)
+            is_busy = target["status"] == "active"
+            git_workspace = inspect_git_workspace(target.get("cwd"))
+            fallback_default = (
+                self._pick_default_busy_strategy(
+                    recommended_mode, fork_worktree, git_workspace
+                )
+                if is_busy
+                else self._pick_default_idle_strategy(
+                    recommended_mode, fork_worktree, git_workspace
+                )
+            )
+            effective_strategy = (
+                chosen_strategy
+                if chosen_strategy in VALID_STRATEGIES
+                else str(proposal_payload.get("default_strategy") or fallback_default)
+            )
+            return self._execute_strategy(
+                target=target,
+                prompt_text=verbatim_prompt,
+                strategy=effective_strategy,
+                confirmation_mode=proposal_mode,
+            )
+
+        if not prompt_text:
+            raise ValueError("首次发起派发确认时 prompt 为必填参数")
+
+        cards_dir = (
+            resolve_router_cards_dir(self.config, self.store)
+            if self.config.enable_interactive_cards
+            else None
+        )
+        use_unified_card = bool(
+            cards_dir is not None and self.config.prefer_interactive_dispatch_card
+        )
+
+        # 解析主目标（若仅传 candidate_thread_ids 或 recommended_target 指向某会话，可自动补全主目标）
+        primary_tid_input = raw_tid
+        if not primary_tid_input and recommended_target_arg and recommended_target_arg != "new_session":
+            primary_tid_input = recommended_target_arg
+        if not primary_tid_input and candidate_thread_ids:
+            primary_tid_input = candidate_thread_ids[0]
+
+        if not primary_tid_input and recommended_target_arg != "new_session" and not use_unified_card:
+            raise ValueError("thread_id 和 prompt 均为必填参数")
+
+        recent_sessions, recent_projects = self._collect_recent_sessions_and_projects(
+            recommended_cwd=recommended_cwd_arg or None
+        )
+
+        # 场景 1：显式推荐新建会话（无特定主目标）或统一交互卡片模式
+        if use_unified_card or not primary_tid_input or bool(candidate_thread_ids) or recommended_target_arg == "new_session":
+            primary_target: Optional[dict[str, Any]] = None
+            primary_git_ws: Optional[dict[str, Any]] = None
+            if primary_tid_input:
+                primary_target = self._resolve_live_target(primary_tid_input)
+                primary_git_ws = inspect_git_workspace(primary_target.get("cwd"))
+
+            candidates = self._build_dispatch_candidates(
+                primary_target=primary_target,
+                primary_git_ws=primary_git_ws,
+                candidate_thread_ids=candidate_thread_ids,
+                recommended_mode=recommended_mode,
+                fork_worktree=fork_worktree,
+                recent_sessions=recent_sessions,
+                supplement_recent=True,
+            )
+
+            resolved_rec_target = recommended_target_arg
+            if resolved_rec_target and resolved_rec_target != "new_session":
+                stored_rec = self.store.get_session(resolved_rec_target)
+                if stored_rec is not None:
+                    resolved_rec_target = str(stored_rec["thread_id"])
+            if not resolved_rec_target:
+                resolved_rec_target = (
+                    str(primary_target["thread_id"])
+                    if primary_target is not None
+                    else (
+                        str(candidates[0]["thread_id"])
+                        if candidates
+                        else "new_session"
+                    )
+                )
+
+            if primary_target is not None and primary_git_ws is not None:
+                is_busy = primary_target["status"] == "active"
+                default_strategy = (
+                    self._pick_default_busy_strategy(
+                        recommended_mode, fork_worktree, primary_git_ws
+                    )
+                    if is_busy
+                    else self._pick_default_idle_strategy(
+                        recommended_mode, fork_worktree, primary_git_ws
+                    )
+                )
+                curated_strategies = self._curate_confirmation_options(
+                    is_busy=is_busy,
+                    default_strategy=default_strategy,
+                    git_workspace=primary_git_ws,
+                )
+                git_dirty = bool(primary_git_ws.get("dirty"))
+            else:
+                is_busy = False
+                default_strategy = "create_new"
+                curated_strategies = []
+                git_dirty = False
+
+            if not reason_text:
+                if resolved_rec_target == "new_session":
+                    reason_text = "未命中高度匹配的历史会话，推荐在目标项目新建独立会话（也可直接切换为下方任一候选会话）。"
+                elif is_busy:
+                    reason_text = (
+                        f"目标会话正忙，优先建议 {DISPATCH_SHORT_LABELS[default_strategy]}；"
+                        "也可在卡内改选其他候选会话或直接新建会话。"
+                    )
+                else:
+                    reason_text = (
+                        f"目标会话当前空闲，推荐 {DISPATCH_SHORT_LABELS[default_strategy]} 延续既有上下文；"
+                        "也可在卡内切换其他候选或新建会话。"
+                    )
+
+            # 仅在卡片可用，或确属多候选/新建会话场景时直接走统一确认载荷；
+            # 若卡片不可用且为标准单目标派发，继续沿用下方单字段 MCP Elicitation 路径
+            if use_unified_card or primary_target is None or recommended_target_arg == "new_session" or len(candidate_thread_ids) > 1:
+                return self._build_text_fallback_payload(
+                    target=primary_target,
+                    prompt_text=prompt_text,
+                    is_busy=is_busy,
+                    git_dirty=git_dirty,
+                    default_strategy=default_strategy,
+                    curated_strategies=curated_strategies,
+                    reason_text=reason_text,
+                    fallback_reason=(
+                        "interactive_dispatch_card"
+                        if use_unified_card
+                        else "multi_target_or_new_session"
+                    ),
+                    policy_drift_warning=False,
+                    candidates=candidates,
+                    projects=recent_projects,
+                    recommended_target=resolved_rec_target,
+                    recommended_cwd=recommended_cwd_arg or None,
+                    recommended_title=recommended_title_arg or None,
+                    default_use_worktree=bool(fork_worktree),
+                    allow_any_target=True,
+                    render_interactive_card=use_unified_card,
+                )
 
         target = self._resolve_live_target(raw_tid)
         is_busy = target["status"] == "active"
@@ -1419,28 +2069,6 @@ class RouterMcpServer:
                 reason_text = (
                     f"目标当前空闲，推荐 {DISPATCH_SHORT_LABELS[default_strategy]} 以延续既有上下文"
                 )
-
-        # 路径 A：已携带确认令牌（来自 request_user_input 卡片或文本确认）-> 校验后立即执行
-        if confirmation_token:
-            token_record = self._consume_confirmation_token(
-                confirmation_token, "dispatch", target["thread_id"]
-            )
-            if token_record is None:
-                return {
-                    "status": "invalid_confirmation_token",
-                    "error": "确认令牌无效、已过期或与目标会话不匹配，请重新发起确认。",
-                }
-            effective_strategy = (
-                chosen_strategy
-                if chosen_strategy in VALID_STRATEGIES
-                else str(token_record.get("default_strategy") or default_strategy)
-            )
-            return self._execute_strategy(
-                target=target,
-                prompt_text=prompt_text,
-                strategy=effective_strategy,
-                confirmation_mode="text_fallback",
-            )
 
         # 路径 B：发起单字段 MCP Elicitation 表单确认
         elicit_params = self.build_dispatch_elicitation(
@@ -1531,16 +2159,23 @@ class RouterMcpServer:
         decision = str(args.get("decision") or "").strip()
 
         is_high_risk = sandbox == "danger-full-access" or approval_policy == "never"
-        confirmation_mode = "none"
+        confirmation_mode = str(args.get("_confirmation_mode") or "none")
 
         if is_high_risk:
             if confirmation_token:
-                token_record = self._consume_confirmation_token(
-                    confirmation_token, "high_risk_create", cwd_path
+                token_record, token_status = self._consume_confirmation_token(
+                    confirmation_token, "high_risk_create", expected_target=cwd_path
                 )
-                if token_record is None:
+                if token_status == "already_executed":
+                    return {
+                        "status": "already_executed",
+                        "confirmation_token": confirmation_token,
+                        "message": "该高危创建确认单已执行过，已自动去重。",
+                    }
+                if token_status != "ok" or token_record is None:
                     return {
                         "status": "invalid_confirmation_token",
+                        "reason": token_status,
                         "error": "高危权限确认令牌无效或已过期，请重新发起创建。",
                     }
                 confirmation_mode = "text_fallback"
@@ -1571,7 +2206,10 @@ class RouterMcpServer:
                     }
                 else:
                     token = self._issue_confirmation_token(
-                        {"kind": "high_risk_create", "target": cwd_path}
+                        kind="high_risk_create",
+                        prompt=prompt_text,
+                        target_thread_id=cwd_path,
+                        payload={"allow_any_target": False},
                     )
                     is_fast_decline = (
                         outcome_status == "decline"
@@ -1699,11 +2337,12 @@ class RouterMcpServer:
         }
 
     def _tool_alerts_control(self, args: dict[str, Any]) -> dict[str, Any]:
-        """实现 alerts_control：查询、确认（ack）、静默（mute）与取消静默（unmute）告警。"""
+        """实现 alerts_control：查询、确认（ack）、静默（mute/unmute）告警，以及屏蔽/恢复滞留跟进提醒。"""
         action = str(args.get("action") or "").strip()
         raw_tid = str(args.get("thread_id") or "").strip()
         event_id = str(args.get("event_id") or "").strip() or None
         duration_minutes = int(args.get("duration_minutes") or 60)
+        scope = str(args.get("scope") or "current_turn").strip()
 
         resolved_tid: Optional[str] = None
         if raw_tid:
@@ -1765,7 +2404,414 @@ class RouterMcpServer:
                 "thread_url": self._thread_url(resolved_tid),
             }
 
+        if action == "suppress_followup":
+            if not resolved_tid:
+                raise ValueError("action=suppress_followup 时必须提供 thread_id")
+            if scope not in ("current_turn", "session"):
+                raise ValueError("scope 仅支持 current_turn 或 session")
+            res = self.store.set_followup_suppression(
+                resolved_tid, suppressed=True, scope=scope
+            )
+            if res is None:
+                raise ValueError(f"未找到受管会话: {raw_tid}")
+            return {
+                "action": "suppress_followup",
+                **res,
+                "thread_url": self._thread_url(res["thread_id"]),
+                "note": (
+                    "已永久屏蔽该会话的未读滞留与已读未续提醒（随时可通过 unsuppress_followup 恢复）。"
+                    if scope == "session"
+                    else "已屏蔽本轮后续滞留提醒；当该会话开始新回合后将自动恢复正常提醒。"
+                ),
+            }
+
+        if action == "unsuppress_followup":
+            if not resolved_tid:
+                raise ValueError("action=unsuppress_followup 时必须提供 thread_id")
+            res = self.store.set_followup_suppression(resolved_tid, suppressed=False)
+            if res is None:
+                raise ValueError(f"未找到受管会话: {raw_tid}")
+            return {
+                "action": "unsuppress_followup",
+                **res,
+                "thread_url": self._thread_url(res["thread_id"]),
+            }
+
         raise ValueError(f"不支持的 alerts_control action: {action}")
+
+    @staticmethod
+    def _serialize_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
+        """将数据库定时任务记录格式化为面向 Router 展示的紧凑结构。"""
+        return {
+            "schedule_id": schedule["schedule_id"],
+            "name": schedule["name"],
+            "prompt": schedule["prompt"],
+            "schedule_kind": schedule["schedule_kind"],
+            "schedule_summary": describe_schedule(schedule),
+            "interval_minutes": schedule["interval_minutes"],
+            "align_to_clock": schedule["align_to_clock"],
+            "daily_time": schedule["daily_time"],
+            "weekdays": schedule["weekdays"],
+            "run_at": schedule["run_at"],
+            "only_if_active": schedule["only_if_active"],
+            "enabled": schedule["enabled"],
+            "state": schedule["state"],
+            "next_run_at": schedule["next_run_at"],
+            "next_run_at_local": format_local_time(schedule["next_run_at"]),
+            "pending_slot_key": schedule["pending_slot_key"],
+            "retry_count": schedule["retry_count"],
+            "next_retry_at_local": format_local_time(schedule["next_retry_at"]),
+            "last_run_at_local": format_local_time(schedule["last_run_at"]),
+            "last_turn_id": schedule["last_turn_id"],
+            "last_status": schedule["last_status"],
+            "last_error": schedule["last_error"],
+            "run_count": schedule["run_count"],
+        }
+
+    @staticmethod
+    def _resolve_schedule_timing_args(
+        args: dict[str, Any],
+        *,
+        now_ts: float,
+        existing: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """校验并归一化 once / interval / daily 调度参数，返回持久化列与首次 next_run_at。"""
+        raw_kind = str(args.get("schedule_kind") or "").strip()
+        delay_minutes = args.get("delay_minutes")
+        raw_run_at = args.get("run_at")
+        interval_minutes = args.get("interval_minutes")
+        has_align_arg = "align_to_clock" in args and args["align_to_clock"] is not None
+        raw_daily_time = (
+            str(args["daily_time"]).strip()
+            if args.get("daily_time") is not None
+            else None
+        )
+        has_weekdays_arg = "weekdays" in args and args["weekdays"] is not None
+
+        has_once = delay_minutes is not None or raw_run_at is not None
+        has_interval = interval_minutes is not None
+        has_daily = raw_daily_time is not None and raw_daily_time != ""
+
+        if sum([has_once, has_interval, has_daily]) > 1:
+            raise ValueError(
+                "只能选择一种定时模式：once（delay_minutes/run_at）、"
+                "interval（interval_minutes）或 daily（daily_time）"
+            )
+
+        if raw_kind:
+            schedule_kind = raw_kind
+        elif has_once:
+            schedule_kind = "once"
+        elif has_interval:
+            schedule_kind = "interval"
+        elif has_daily:
+            schedule_kind = "daily"
+        elif existing is not None:
+            schedule_kind = str(existing["schedule_kind"])
+        else:
+            raise ValueError(
+                "创建定时任务必须提供时间参数（delay_minutes / run_at / interval_minutes / daily_time）"
+            )
+
+        if schedule_kind not in ("once", "interval", "daily"):
+            raise ValueError(f"不支持的 schedule_kind: {schedule_kind!r}")
+
+        same_kind = existing is not None and existing["schedule_kind"] == schedule_kind
+
+        if schedule_kind == "once":
+            if has_interval or has_daily:
+                raise ValueError("once 模式不能同时传入 interval_minutes 或 daily_time")
+            parsed_run_at: Optional[int] = None
+            if raw_run_at is not None:
+                parsed_run_at = parse_run_at(raw_run_at, now_ts=now_ts)
+            elif delay_minutes is None and same_kind and existing is not None:
+                parsed_run_at = existing.get("run_at")
+            next_run_at, resolved_run_at = compute_initial_next_run_at(
+                schedule_kind="once",
+                now_ts=now_ts,
+                delay_minutes=delay_minutes,
+                run_at=parsed_run_at,
+            )
+            return {
+                "schedule_kind": "once",
+                "interval_minutes": None,
+                "align_to_clock": False,
+                "daily_time": None,
+                "weekdays": [],
+                "run_at": resolved_run_at,
+                "next_run_at": next_run_at,
+            }
+
+        if schedule_kind == "interval":
+            if has_once or has_daily:
+                raise ValueError("interval 模式不能同时传入 delay_minutes、run_at 或 daily_time")
+            eff_interval = (
+                interval_minutes
+                if interval_minutes is not None
+                else (existing.get("interval_minutes") if same_kind and existing else None)
+            )
+            eff_align = (
+                bool(args["align_to_clock"])
+                if has_align_arg
+                else (bool(existing.get("align_to_clock")) if same_kind and existing else False)
+            )
+            next_run_at, _ = compute_initial_next_run_at(
+                schedule_kind="interval",
+                now_ts=now_ts,
+                interval_minutes=eff_interval,
+                align_to_clock=eff_align,
+            )
+            return {
+                "schedule_kind": "interval",
+                "interval_minutes": int(eff_interval),
+                "align_to_clock": eff_align,
+                "daily_time": None,
+                "weekdays": [],
+                "run_at": None,
+                "next_run_at": next_run_at,
+            }
+
+        # daily 模式
+        if has_once or has_interval:
+            raise ValueError("daily 模式不能同时传入 delay_minutes、run_at 或 interval_minutes")
+        eff_daily_time = (
+            raw_daily_time
+            if has_daily
+            else (existing.get("daily_time") if same_kind and existing else None)
+        )
+        if not eff_daily_time:
+            raise ValueError("daily 模式必须提供 HH:MM 格式的 daily_time")
+        parse_daily_time(eff_daily_time)
+        eff_weekdays = (
+            normalize_weekdays(args.get("weekdays"))
+            if has_weekdays_arg
+            else (list(existing.get("weekdays") or []) if same_kind and existing else [])
+        )
+        next_run_at, _ = compute_initial_next_run_at(
+            schedule_kind="daily",
+            now_ts=now_ts,
+            daily_time=eff_daily_time,
+            weekdays=eff_weekdays,
+        )
+        return {
+            "schedule_kind": "daily",
+            "interval_minutes": None,
+            "align_to_clock": False,
+            "daily_time": eff_daily_time,
+            "weekdays": eff_weekdays,
+            "run_at": None,
+            "next_run_at": next_run_at,
+        }
+
+    def _require_schedule(self, args: dict[str, Any]) -> dict[str, Any]:
+        """按必填 schedule_id 或短前缀查回定时任务，不存在时抛出清晰错误。"""
+        raw_sid = str(args.get("schedule_id") or "").strip()
+        if not raw_sid:
+            raise ValueError("必须提供 schedule_id")
+        existing = self.store.get_schedule(raw_sid)
+        if existing is None:
+            raise ValueError(f"未找到定时任务: {raw_sid}")
+        return existing
+
+    def _tool_schedules_control(self, args: dict[str, Any]) -> dict[str, Any]:
+        """实现 schedules_control：通用定时/延迟任务的 list/create/update/pause/resume/delete/trigger_now。"""
+        action = str(args.get("action") or "").strip()
+        now_ts = time.time()
+        now_local = format_local_time(now_ts)
+
+        if action == "list":
+            include_completed = bool(args.get("include_completed", True))
+            rows = self.store.list_schedules(include_completed=include_completed)
+            return {
+                "action": "list",
+                "now_local": now_local,
+                "count": len(rows),
+                "schedules": [self._serialize_schedule(row) for row in rows],
+            }
+
+        if action == "create":
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("action=create 时 prompt 不能为空")
+            timing = self._resolve_schedule_timing_args(args, now_ts=now_ts)
+            name = str(args.get("name") or "").strip() or truncate_text(prompt, 24)
+            only_if_active = bool(args.get("only_if_active", False))
+            created = self.store.create_schedule(
+                name=name,
+                prompt=prompt,
+                schedule_kind=timing["schedule_kind"],
+                next_run_at=timing["next_run_at"],
+                interval_minutes=timing["interval_minutes"],
+                align_to_clock=timing["align_to_clock"],
+                daily_time=timing["daily_time"],
+                weekdays=timing["weekdays"],
+                run_at=timing["run_at"],
+                only_if_active=only_if_active,
+                now_ts=now_ts,
+            )
+            return {
+                "action": "create",
+                "now_local": now_local,
+                "schedule": self._serialize_schedule(created),
+            }
+
+        if action == "update":
+            existing = self._require_schedule(args)
+            updates: dict[str, Any] = {}
+            if "name" in args and args["name"] is not None:
+                new_name = str(args["name"]).strip()
+                if not new_name:
+                    raise ValueError("name 不能为空字符串")
+                updates["name"] = new_name
+            if "prompt" in args and args["prompt"] is not None:
+                new_prompt = str(args["prompt"]).strip()
+                if not new_prompt:
+                    raise ValueError("prompt 不能为空字符串")
+                updates["prompt"] = new_prompt
+            if "only_if_active" in args and args["only_if_active"] is not None:
+                updates["only_if_active"] = bool(args["only_if_active"])
+
+            timing_keys = (
+                "schedule_kind",
+                "delay_minutes",
+                "run_at",
+                "interval_minutes",
+                "align_to_clock",
+                "daily_time",
+                "weekdays",
+            )
+            if any(key in args and args[key] is not None for key in timing_keys):
+                timing = self._resolve_schedule_timing_args(
+                    args, now_ts=now_ts, existing=existing
+                )
+                updates.update(timing)
+                # 调度时间调整后清理旧待发槽位与重试计数，防止过期槽位误发
+                updates["pending_slot_key"] = None
+                updates["pending_due_at"] = None
+                updates["retry_count"] = 0
+                updates["next_retry_at"] = None
+                if existing["state"] == "completed":
+                    updates["state"] = "active"
+                    updates["enabled"] = True
+                    updates["last_status"] = "updated"
+
+            if not updates:
+                raise ValueError("action=update 至少需要提供一个待修改字段")
+            updated = self.store.update_schedule(
+                existing["schedule_id"], now_ts=now_ts, **updates
+            )
+            assert updated is not None
+            return {
+                "action": "update",
+                "now_local": now_local,
+                "schedule": self._serialize_schedule(updated),
+            }
+
+        if action == "pause":
+            existing = self._require_schedule(args)
+            if existing["state"] == "completed":
+                raise ValueError("该一次性任务已完成，无需暂停")
+            updated = self.store.update_schedule(
+                existing["schedule_id"],
+                now_ts=now_ts,
+                enabled=False,
+                state="paused",
+                pending_slot_key=None,
+                pending_due_at=None,
+                retry_count=0,
+                next_retry_at=None,
+                last_status="paused",
+            )
+            assert updated is not None
+            return {
+                "action": "pause",
+                "now_local": now_local,
+                "schedule": self._serialize_schedule(updated),
+            }
+
+        if action == "resume":
+            existing = self._require_schedule(args)
+            if existing["state"] == "completed":
+                raise ValueError("该一次性任务已完成，请通过 update 指定新时间或重新创建")
+            if existing["schedule_kind"] == "once":
+                orig_run_at = existing.get("run_at")
+                if orig_run_at is None or float(orig_run_at) <= now_ts:
+                    raise ValueError(
+                        "原一次性触发时间已过期，请使用 update 指定新的 delay_minutes 或 run_at"
+                    )
+                new_next = float(orig_run_at)
+            else:
+                # 恢复时强制按当前时间重新计算严格未来的下一槽位，绝不补发暂停期间错过的旧周期
+                new_next, _ = compute_initial_next_run_at(
+                    schedule_kind=existing["schedule_kind"],
+                    now_ts=now_ts,
+                    interval_minutes=existing.get("interval_minutes"),
+                    align_to_clock=bool(existing.get("align_to_clock")),
+                    daily_time=existing.get("daily_time"),
+                    weekdays=existing.get("weekdays"),
+                )
+            updated = self.store.update_schedule(
+                existing["schedule_id"],
+                now_ts=now_ts,
+                enabled=True,
+                state="active",
+                next_run_at=new_next,
+                pending_slot_key=None,
+                pending_due_at=None,
+                retry_count=0,
+                next_retry_at=None,
+                last_status="resumed",
+                last_error=None,
+            )
+            assert updated is not None
+            return {
+                "action": "resume",
+                "now_local": now_local,
+                "schedule": self._serialize_schedule(updated),
+            }
+
+        if action == "delete":
+            existing = self._require_schedule(args)
+            deleted = self.store.delete_schedule(existing["schedule_id"])
+            return {
+                "action": "delete",
+                "now_local": now_local,
+                "deleted": deleted,
+                "schedule_id": existing["schedule_id"],
+                "name": existing["name"],
+            }
+
+        if action == "trigger_now":
+            existing = self._require_schedule(args)
+            if existing["state"] != "active" or not existing["enabled"]:
+                raise ValueError(
+                    "该任务当前未启用（paused/completed），请先 resume 后再 trigger_now，或重新创建"
+                )
+            slot_epoch = int(now_ts)
+            manual_key = f"sched:{existing['schedule_id']}:manual:{slot_epoch}"
+            if manual_key == existing.get("last_slot_key"):
+                manual_key = f"sched:{existing['schedule_id']}:manual:{slot_epoch + 1}"
+            # 手动立即执行仅写入 pending_slot_key，不改动原有周期任务的 next_run_at
+            updated = self.store.update_schedule(
+                existing["schedule_id"],
+                now_ts=now_ts,
+                pending_slot_key=manual_key,
+                pending_due_at=now_ts,
+                retry_count=0,
+                next_retry_at=None,
+                last_status="queued_manual",
+            )
+            assert updated is not None
+            return {
+                "action": "trigger_now",
+                "now_local": now_local,
+                "queued": True,
+                "slot_key": manual_key,
+                "note": "已写入立即执行槽位；当前回合结束后守护进程将自动启动新回合执行，且不影响原有周期计划。",
+                "schedule": self._serialize_schedule(updated),
+            }
+
+        raise ValueError(f"不支持的 schedules_control action: {action}")
 
     # ---------- 请求分发与主循环 ----------
 
@@ -1777,6 +2823,7 @@ class RouterMcpServer:
             "session_dispatch": self._tool_session_dispatch,
             "session_create": self._tool_session_create,
             "alerts_control": self._tool_alerts_control,
+            "schedules_control": self._tool_schedules_control,
         }
         handler = handlers.get(tool_name)
         if handler is None:

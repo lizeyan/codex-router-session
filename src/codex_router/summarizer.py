@@ -23,6 +23,13 @@ from codex_router.store import RouterStore
 
 LOGGER = logging.getLogger(__name__)
 
+VALID_FOLLOWUP_STATUSES: tuple[str, ...] = (
+    "awaiting_user",
+    "completed",
+    "waiting_external",
+    "on_hold",
+)
+
 SUMMARY_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -33,6 +40,7 @@ SUMMARY_OUTPUT_SCHEMA: dict[str, Any] = {
         "progress_detail",
         "blocker_or_risk",
         "next_step",
+        "followup_status",
         "glossary_entries",
     ],
     "properties": {
@@ -42,6 +50,10 @@ SUMMARY_OUTPUT_SCHEMA: dict[str, Any] = {
         "progress_detail": {"type": "string"},
         "blocker_or_risk": {"type": "string"},
         "next_step": {"type": "string"},
+        "followup_status": {
+            "type": "string",
+            "enum": list(VALID_FOLLOWUP_STATUSES),
+        },
         "glossary_entries": {
             "type": "array",
             "items": {
@@ -58,7 +70,7 @@ SUMMARY_OUTPUT_SCHEMA: dict[str, Any] = {
 }
 
 SUMMARIZER_DEV_INSTRUCTIONS = """你是 Codex Router 的全会话全局摘要器。你的读者完全没有打开过原会话，也不了解会话中途冒出的内部代号或样本编号。
-请严格遵守以下 5 条硬规则并只输出符合 JSON Schema 的纯 JSON：
+请严格遵守以下 6 条硬规则并只输出符合 JSON Schema 的纯 JSON：
 
 1. 【全会话大方向优先，拒绝末轮近视与代码噪音】
    - mission（<=50字）：概括整个会话真正在推进的业务/工程目标，跨回合保持稳定；绝不要因为最后一个回合只是“提交推送”或“跑测试”就把整个会话窄化成提交文件。
@@ -78,7 +90,14 @@ SUMMARIZER_DEV_INSTRUCTIONS = """你是 Codex Router 的全会话全局摘要器
    - blocker_or_risk 仅记录顶层主会话当前尚未解决的风险或异常（无则严格填“无”）；绝不把已被后续提交/通过覆盖的早期失败当成当前阻塞，也不把子代理的瞬时重试写入父会话阻塞。
 
 5. 【下一步简洁可执行】
-   - next_step（<=35字）：写明接下来要推进的动作或等待的外部依赖。"""
+   - next_step（<=35字）：写明接下来要推进的动作或等待的外部依赖。
+
+6. 【空闲跟进状态判定（followup_status，四选一）】
+   - awaiting_user：本回合已产出方案、改动或核查结果，且明确需要用户拍板、验收、回复确认、补充信息或继续下发下一步动作。
+   - completed：整个任务已完整交付、提交或结案，不再需要用户进一步操作（如“已交付完成”“无需进一步处理”）。
+   - waiting_external：正在等待外部条件（如他人评审、发布观察窗、线上数据成熟、上游依赖），暂无需用户立刻动作。
+   - on_hold：标题或上下文明确表示暂停、搁置、HOLD（如含【HOLD】/暂缓）。
+   - 保守兜底：会话仍在 active 运行时按当前趋势判断；若拿不准且无明确待用户拍板事项，优先判为 completed 或 waiting_external，避免误打扰。"""
 
 
 def build_summary_input(
@@ -130,6 +149,7 @@ def build_summary_input(
             "progress_detail": prev_summary.get("progress_detail"),
             "blocker_or_risk": prev_summary.get("blocker_or_risk"),
             "next_step": prev_summary.get("next_step"),
+            "followup_status": prev_summary.get("followup_status"),
             "glossary": prev_summary.get("glossary") or {},
         }
 
@@ -150,6 +170,10 @@ def parse_summary_json(raw_text: str) -> dict[str, Any]:
         if term and meaning:
             glossary[term] = meaning
 
+    raw_followup = str(parsed.get("followup_status") or "").strip()
+    followup_status = (
+        raw_followup if raw_followup in VALID_FOLLOWUP_STATUSES else None
+    )
     return {
         "recommended_title": str(parsed.get("recommended_title") or "").strip(),
         "mission": str(parsed.get("mission") or "").strip(),
@@ -157,6 +181,7 @@ def parse_summary_json(raw_text: str) -> dict[str, Any]:
         "progress_detail": str(parsed.get("progress_detail") or "").strip(),
         "blocker_or_risk": str(parsed.get("blocker_or_risk") or "无").strip() or "无",
         "next_step": str(parsed.get("next_step") or "").strip(),
+        "followup_status": followup_status,
         "glossary": glossary,
     }
 
@@ -228,6 +253,7 @@ class SessionSummarizer:
                 next_step=result["next_step"],
                 glossary=merged_glossary,
                 recommended_title=result["recommended_title"],
+                followup_status=result.get("followup_status"),
                 mark_bootstrap_done=True,
             )
             return result

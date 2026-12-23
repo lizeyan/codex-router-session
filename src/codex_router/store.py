@@ -1,4 +1,4 @@
-"""Router SQLite WAL 本地持久存储层（4 张核心表，对齐设计文档 v1.2 第 10.2 节）。
+"""Router SQLite WAL 本地持久存储层（7 张核心表，支持状态、摘要、告警、派发审计、自动修复、定时调度与派发确认提案）。
 
 并发设计：
 - 启用 WAL 模式与 5000ms busy_timeout，支持常驻 Daemon 写入与 MCP Server 进程并发读写，
@@ -15,7 +15,23 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-SCHEMA_VERSION = "1.4"
+from codex_router.extractor import infer_project_name
+
+SCHEMA_VERSION = "1.7"
+
+# v1.6 增量迁移列定义（面向已存在的 v1.5 SQLite 数据库自动补列，不破坏历史数据）
+MANAGED_SESSIONS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("followup_status", "TEXT"),
+    ("completed_turn_id", "TEXT"),
+    ("completed_at", "INTEGER"),
+    ("read_at", "INTEGER"),
+    ("followup_suppressed_turn_id", "TEXT"),
+    ("followup_suppressed_forever", "INTEGER NOT NULL DEFAULT 0"),
+    ("unread_reminder_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("unread_last_reminded_at", "INTEGER"),
+    ("read_idle_reminder_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("read_idle_last_reminded_at", "INTEGER"),
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS router_meta (
@@ -51,6 +67,16 @@ CREATE TABLE IF NOT EXISTS managed_sessions (
     summary_glossary   TEXT NOT NULL DEFAULT '{}',
     summary_updated_at INTEGER,
     muted_until        INTEGER,
+    followup_status              TEXT,
+    completed_turn_id            TEXT,
+    completed_at                 INTEGER,
+    read_at                      INTEGER,
+    followup_suppressed_turn_id  TEXT,
+    followup_suppressed_forever  INTEGER NOT NULL DEFAULT 0,
+    unread_reminder_count        INTEGER NOT NULL DEFAULT 0,
+    unread_last_reminded_at      INTEGER,
+    read_idle_reminder_count     INTEGER NOT NULL DEFAULT 0,
+    read_idle_last_reminded_at   INTEGER,
     updated_at         INTEGER NOT NULL
 );
 
@@ -101,6 +127,52 @@ CREATE TABLE IF NOT EXISTS session_recovery (
     history_json           TEXT NOT NULL DEFAULT '[]',
     updated_at             INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    schedule_id         TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    prompt              TEXT NOT NULL,
+    schedule_kind       TEXT NOT NULL,
+    interval_minutes    INTEGER,
+    align_to_clock      INTEGER NOT NULL DEFAULT 0,
+    daily_time          TEXT,
+    weekdays_json       TEXT NOT NULL DEFAULT '[]',
+    run_at              INTEGER,
+    only_if_active      INTEGER NOT NULL DEFAULT 0,
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    state               TEXT NOT NULL DEFAULT 'active',
+    next_run_at         REAL,
+    pending_slot_key    TEXT,
+    pending_due_at      REAL,
+    retry_count         INTEGER NOT NULL DEFAULT 0,
+    next_retry_at       REAL,
+    last_slot_key       TEXT,
+    last_run_at         INTEGER,
+    last_turn_id        TEXT,
+    last_status         TEXT,
+    last_error          TEXT,
+    run_count           INTEGER NOT NULL DEFAULT 0,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_schedules_due
+    ON scheduled_tasks(state, enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS dispatch_proposals (
+    token              TEXT PRIMARY KEY,
+    kind               TEXT NOT NULL,
+    prompt             TEXT NOT NULL,
+    target_thread_id   TEXT,
+    payload_json       TEXT NOT NULL DEFAULT '{}',
+    state              TEXT NOT NULL DEFAULT 'pending',
+    created_at         INTEGER NOT NULL,
+    expires_at         INTEGER NOT NULL,
+    consumed_at        INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_proposals_state
+    ON dispatch_proposals(state, expires_at);
 """
 
 
@@ -138,10 +210,20 @@ class RouterStore:
         return conn
 
     def _init_schema(self) -> None:
-        """初始化全部数据表并写入 schema_version 元数据。"""
+        """初始化全部数据表、执行幂等增量列迁移并写入 schema_version 元数据。"""
         now_ts = int(time.time())
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # 对历史 v1.5 及更早库执行幂等 ALTER TABLE 补列，保证无痛热升级
+            existing_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(managed_sessions)").fetchall()
+            }
+            for col_name, col_ddl in MANAGED_SESSIONS_EXTRA_COLUMNS:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE managed_sessions ADD COLUMN {col_name} {col_ddl}"
+                    )
             conn.execute(
                 """
                 INSERT INTO router_meta(key, value, updated_at)
@@ -195,20 +277,34 @@ class RouterStore:
         last_seen_item_id: Optional[str],
         facts: dict[str, Any],
         explicit_title_source: Optional[str] = None,
+        now_ts: Optional[int] = None,
+        recent_window_seconds: int = 24 * 3600,
     ) -> dict[str, Any]:
-        """写入或刷新单个会话的 Layer 1 事实态，同时严格维护人工标题优先级与 waiting_since_at。"""
-        now_ts = int(time.time())
+        """写入或刷新单个会话的 Layer 1 事实态，同时严格维护人工标题优先级、waiting_since_at 与跟进状态时钟。"""
+        current_ts = int(time.time()) if now_ts is None else int(now_ts)
         is_waiting = any(
             flag in ("waitingOnApproval", "waitingOnUserInput") for flag in active_flags
         )
         flags_json = json.dumps(active_flags, ensure_ascii=False)
         facts_json = json.dumps(facts, ensure_ascii=False)
+        latest_turn_id = str(facts.get("latest_turn_id") or "").strip() or None
+        latest_turn_status = str(facts.get("latest_turn_status") or "").strip() or None
+        latest_turn_error = facts.get("latest_turn_error")
+        is_clean_completed = (
+            status not in ("active", "systemError")
+            and latest_turn_status in ("completed", None)
+            and not latest_turn_error
+        )
 
         with self._connect() as conn:
             existing = conn.execute(
                 """
                 SELECT name, display_title, title_source, status, waiting_since_at,
-                       last_seen_item_id, bootstrap_done, summary_updated_at
+                       last_seen_item_id, bootstrap_done, summary_updated_at,
+                       has_unread, followup_status, completed_turn_id, completed_at,
+                       read_at, followup_suppressed_turn_id, followup_suppressed_forever,
+                       unread_reminder_count, unread_last_reminded_at,
+                       read_idle_reminder_count, read_idle_last_reminded_at
                 FROM managed_sessions
                 WHERE thread_id = ?
                 """,
@@ -223,7 +319,7 @@ class RouterStore:
                 waiting_since_at = (
                     int(existing["waiting_since_at"])
                     if existing and existing["waiting_since_at"] is not None
-                    else now_ts
+                    else current_ts
                 )
             else:
                 waiting_since_at = None
@@ -262,14 +358,108 @@ class RouterStore:
                     title_source = old_source
                     display_title = old_display or ((name or "").strip() or None)
 
+            # 维护滞留跟进时钟（completed_at / read_at / 提醒计数）与冷启动基线保护
+            followup_status = existing["followup_status"] if existing else None
+            completed_turn_id = existing["completed_turn_id"] if existing else None
+            completed_at = existing["completed_at"] if existing else None
+            read_at = existing["read_at"] if existing else None
+            suppressed_turn_id = (
+                existing["followup_suppressed_turn_id"] if existing else None
+            )
+            suppressed_forever = (
+                int(existing["followup_suppressed_forever"] or 0) if existing else 0
+            )
+            unread_count = int(existing["unread_reminder_count"] or 0) if existing else 0
+            unread_last_at = existing["unread_last_reminded_at"] if existing else None
+            read_idle_count = (
+                int(existing["read_idle_reminder_count"] or 0) if existing else 0
+            )
+            read_idle_last_at = (
+                existing["read_idle_last_reminded_at"] if existing else None
+            )
+            new_completed_turn = False
+
+            if status == "active":
+                # 进入新一轮执行后清空旧轮滞留时钟与旧轮语义分类，避免新旧回合串台
+                if completed_turn_id == "__pending__":
+                    completed_turn_id = None
+                completed_at = None
+                read_at = None
+                followup_status = None
+                unread_count = 0
+                unread_last_at = None
+                read_idle_count = 0
+                read_idle_last_at = None
+            elif not is_clean_completed:
+                # systemError / failed / interrupted 不进入正常完成滞留提醒
+                completed_at = None
+                read_at = None
+                unread_count = 0
+                unread_last_at = None
+                read_idle_count = 0
+                read_idle_last_at = None
+            else:
+                is_fresh_completion = (
+                    prev_status == "active"
+                    or completed_turn_id == "__pending__"
+                    or (
+                        completed_turn_id is not None
+                        and latest_turn_id is not None
+                        and latest_turn_id != completed_turn_id
+                    )
+                )
+                if is_fresh_completion:
+                    new_completed_turn = True
+                    turn_marker = latest_turn_id or f"turn:{current_ts}"
+                    if completed_turn_id == "__pending__" and completed_at is not None:
+                        completed_at = int(completed_at)
+                    else:
+                        completed_at = current_ts
+                    completed_turn_id = turn_marker
+                    # 若完成时用户正停留在窗口内（has_unread=False），从完成时刻起算已读未续
+                    read_at = None if has_unread else completed_at
+                    followup_status = None
+                    unread_count = 0
+                    unread_last_at = None
+                    read_idle_count = 0
+                    read_idle_last_at = None
+                    if suppressed_turn_id and suppressed_turn_id != turn_marker:
+                        suppressed_turn_id = None
+                elif completed_turn_id is None and completed_at is None:
+                    # 冷启动基线保护：升级前已处空闲的存量会话不瞬间爆发催办；
+                    # 仅对最近活跃窗口内仍未读（has_unread=True）的完成回合保留 1 次未读提醒
+                    turn_marker = latest_turn_id or f"baseline:{last_activity_at}"
+                    completed_turn_id = turn_marker
+                    completed_at = int(last_activity_at)
+                    if has_unread and (current_ts - int(last_activity_at)) <= recent_window_seconds:
+                        read_at = None
+                    else:
+                        read_at = int(last_activity_at) if not has_unread else None
+                        suppressed_turn_id = turn_marker
+                else:
+                    # 同一完成回合保持空闲：实时捕捉 has_unread 翻转以精准记录 read_at
+                    prev_unread = bool(existing["has_unread"]) if existing else False
+                    if prev_unread and not has_unread:
+                        read_at = current_ts
+                    elif not prev_unread and has_unread:
+                        # 兼容 app-server 广播乱序（先 idle 后 firstUnread）
+                        read_at = None
+                    elif not has_unread and read_at is None:
+                        read_at = completed_at or current_ts
+
             conn.execute(
                 """
                 INSERT INTO managed_sessions (
                     thread_id, parent_thread_id, name, display_title, title_source,
                     cwd, git_branch, source_kind, status, active_flags_json,
                     active_turn_id, has_unread, last_activity_at, waiting_since_at,
-                    consecutive_fails, last_seen_item_id, facts_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    consecutive_fails, last_seen_item_id, facts_json,
+                    followup_status, completed_turn_id, completed_at, read_at,
+                    followup_suppressed_turn_id, followup_suppressed_forever,
+                    unread_reminder_count, unread_last_reminded_at,
+                    read_idle_reminder_count, read_idle_last_reminded_at,
+                    updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(thread_id) DO UPDATE SET
                     parent_thread_id  = COALESCE(excluded.parent_thread_id, managed_sessions.parent_thread_id),
                     name              = COALESCE(excluded.name, managed_sessions.name),
@@ -287,6 +477,16 @@ class RouterStore:
                     consecutive_fails = excluded.consecutive_fails,
                     last_seen_item_id = COALESCE(excluded.last_seen_item_id, managed_sessions.last_seen_item_id),
                     facts_json        = excluded.facts_json,
+                    followup_status              = excluded.followup_status,
+                    completed_turn_id            = excluded.completed_turn_id,
+                    completed_at                 = excluded.completed_at,
+                    read_at                      = excluded.read_at,
+                    followup_suppressed_turn_id  = excluded.followup_suppressed_turn_id,
+                    followup_suppressed_forever  = excluded.followup_suppressed_forever,
+                    unread_reminder_count        = excluded.unread_reminder_count,
+                    unread_last_reminded_at      = excluded.unread_last_reminded_at,
+                    read_idle_reminder_count     = excluded.read_idle_reminder_count,
+                    read_idle_last_reminded_at   = excluded.read_idle_last_reminded_at,
                     updated_at        = excluded.updated_at
                 """,
                 (
@@ -307,13 +507,24 @@ class RouterStore:
                     consecutive_fails,
                     last_seen_item_id,
                     facts_json,
-                    now_ts,
+                    followup_status,
+                    completed_turn_id,
+                    completed_at,
+                    read_at,
+                    suppressed_turn_id,
+                    suppressed_forever,
+                    unread_count,
+                    unread_last_at,
+                    read_idle_count,
+                    read_idle_last_at,
+                    current_ts,
                 ),
             )
 
             return {
                 "prev_status": prev_status,
                 "new_status": status,
+                "new_completed_turn": new_completed_turn,
                 "has_new_items": bool(
                     last_seen_item_id and last_seen_item_id != prev_item_id
                 ),
@@ -330,9 +541,10 @@ class RouterStore:
         active_flags: Optional[list[str]] = None,
         name: Optional[str] = None,
         has_unread: Optional[bool] = None,
+        now_ts: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
         """处理全局 WebSocket 广播（status/name/readState），毫秒级更新已有会话事实态。"""
-        now_ts = int(time.time())
+        current_ts = int(time.time()) if now_ts is None else int(now_ts)
         with self._connect() as conn:
             existing = conn.execute(
                 "SELECT * FROM managed_sessions WHERE thread_id = ?", (thread_id,)
@@ -353,7 +565,7 @@ class RouterStore:
                 waiting_since_at = (
                     existing["waiting_since_at"]
                     if existing["waiting_since_at"] is not None
-                    else now_ts
+                    else current_ts
                 )
             else:
                 waiting_since_at = None
@@ -375,17 +587,57 @@ class RouterStore:
                 else existing["has_unread"]
             )
             new_activity = (
-                now_ts
+                current_ts
                 if status is not None or active_flags is not None
                 else existing["last_activity_at"]
             )
+
+            # 实时同步滞留时钟：active->idle 记下完成瞬间；has_unread True->False 记下已读瞬间
+            completed_turn_id = existing["completed_turn_id"]
+            completed_at = existing["completed_at"]
+            read_at = existing["read_at"]
+            followup_status = existing["followup_status"]
+            unread_count = int(existing["unread_reminder_count"] or 0)
+            unread_last_at = existing["unread_last_reminded_at"]
+            read_idle_count = int(existing["read_idle_reminder_count"] or 0)
+            read_idle_last_at = existing["read_idle_last_reminded_at"]
+
+            if existing["status"] == "active" and new_status == "idle":
+                completed_turn_id = "__pending__"
+                completed_at = current_ts
+                read_at = None if new_unread else current_ts
+                followup_status = None
+                unread_count = 0
+                unread_last_at = None
+                read_idle_count = 0
+                read_idle_last_at = None
+            elif existing["status"] != "active" and new_status == "active":
+                if completed_turn_id == "__pending__":
+                    completed_turn_id = None
+                completed_at = None
+                read_at = None
+                followup_status = None
+                unread_count = 0
+                unread_last_at = None
+                read_idle_count = 0
+                read_idle_last_at = None
+            elif new_status != "active" and has_unread is not None:
+                prev_unread = bool(existing["has_unread"])
+                if prev_unread and not has_unread:
+                    read_at = current_ts
+                elif not prev_unread and has_unread:
+                    read_at = None
 
             conn.execute(
                 """
                 UPDATE managed_sessions
                 SET name = ?, display_title = ?, title_source = ?,
                     status = ?, active_flags_json = ?, waiting_since_at = ?,
-                    has_unread = ?, last_activity_at = ?, updated_at = ?
+                    has_unread = ?, last_activity_at = ?,
+                    followup_status = ?, completed_turn_id = ?, completed_at = ?, read_at = ?,
+                    unread_reminder_count = ?, unread_last_reminded_at = ?,
+                    read_idle_reminder_count = ?, read_idle_last_reminded_at = ?,
+                    updated_at = ?
                 WHERE thread_id = ?
                 """,
                 (
@@ -397,7 +649,15 @@ class RouterStore:
                     waiting_since_at,
                     new_unread,
                     new_activity,
-                    now_ts,
+                    followup_status,
+                    completed_turn_id,
+                    completed_at,
+                    read_at,
+                    unread_count,
+                    unread_last_at,
+                    read_idle_count,
+                    read_idle_last_at,
+                    current_ts,
                     thread_id,
                 ),
             )
@@ -418,6 +678,7 @@ class RouterStore:
         next_step: str,
         glossary: dict[str, str],
         recommended_title: Optional[str] = None,
+        followup_status: Optional[str] = None,
         mark_bootstrap_done: bool = True,
     ) -> None:
         """持久化 Layer 2 全会话摘要与术语表；仅当标题非人工锁定时更新展示别名 display_title。"""
@@ -446,6 +707,7 @@ class RouterStore:
                     summary_next = ?,
                     summary_glossary = ?,
                     summary_updated_at = ?,
+                    followup_status = COALESCE(?, followup_status),
                     updated_at = ?
                 WHERE thread_id = ?
                 """,
@@ -459,6 +721,7 @@ class RouterStore:
                     next_step,
                     json.dumps(glossary, ensure_ascii=False),
                     now_ts,
+                    followup_status,
                     now_ts,
                     thread_id,
                 ),
@@ -497,7 +760,7 @@ class RouterStore:
                 """
                 SELECT * FROM session_events
                 WHERE state IN ('pending', 'pushed')
-                  AND event_type != 'milestone'
+                  AND event_type NOT IN ('milestone', 'unread_stale', 'read_idle')
                 ORDER BY created_at DESC
                 """
             ).fetchall()
@@ -571,6 +834,162 @@ class RouterStore:
             )
             return cursor.rowcount > 0
 
+    def set_followup_suppression(
+        self,
+        thread_id: str,
+        *,
+        suppressed: bool,
+        scope: str = "current_turn",
+        now_ts: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """屏蔽或恢复指定会话的滞留跟进提醒（支持仅屏蔽本轮 current_turn 或会话级永久屏蔽 session）。"""
+        session = self.get_session(thread_id)
+        if session is None:
+            return None
+        resolved_tid = session["thread_id"]
+        current_ts = int(time.time()) if now_ts is None else int(now_ts)
+        followup = session.get("followup") or {}
+        completed_turn_id = followup.get("completed_turn_id")
+        turn_marker = (
+            completed_turn_id
+            if completed_turn_id and completed_turn_id != "__pending__"
+            else (session.get("active_turn_id") or f"suppressed:{current_ts}")
+        )
+
+        expired_pending_count = 0
+        with self._connect() as conn:
+            if suppressed:
+                if scope == "session":
+                    conn.execute(
+                        """
+                        UPDATE managed_sessions
+                        SET followup_suppressed_forever = 1, updated_at = ?
+                        WHERE thread_id = ?
+                        """,
+                        (current_ts, resolved_tid),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE managed_sessions
+                        SET followup_suppressed_turn_id = ?, updated_at = ?
+                        WHERE thread_id = ?
+                        """,
+                        (turn_marker, current_ts, resolved_tid),
+                    )
+                # 立即作废队列中尚未推送的滞留提醒事件，避免刚屏蔽又立刻弹出一条
+                cur = conn.execute(
+                    """
+                    UPDATE session_events
+                    SET state = 'expired'
+                    WHERE thread_id = ?
+                      AND state = 'pending'
+                      AND event_type IN ('unread_stale', 'read_idle')
+                    """,
+                    (resolved_tid,),
+                )
+                expired_pending_count = cur.rowcount
+            else:
+                conn.execute(
+                    """
+                    UPDATE managed_sessions
+                    SET followup_suppressed_turn_id = NULL,
+                        followup_suppressed_forever = 0,
+                        updated_at = ?
+                    WHERE thread_id = ?
+                    """,
+                    (current_ts, resolved_tid),
+                )
+
+        return {
+            "thread_id": resolved_tid,
+            "display_title": session.get("display_title") or resolved_tid[:8],
+            "scope": scope if suppressed else "all",
+            "suppressed": suppressed,
+            "suppressed_turn_id": turn_marker if (suppressed and scope != "session") else None,
+            "expired_pending_count": expired_pending_count,
+        }
+
+    def record_followup_reminder_emitted(
+        self,
+        thread_id: str,
+        *,
+        reminder_kind: str,
+        reminder_count: int,
+        now_ts: int,
+    ) -> None:
+        """原子更新指定会话的未读滞留或已读未续已提醒次数与最近提醒时刻。"""
+        with self._connect() as conn:
+            if reminder_kind == "unread_stale":
+                conn.execute(
+                    """
+                    UPDATE managed_sessions
+                    SET unread_reminder_count = ?, unread_last_reminded_at = ?, updated_at = ?
+                    WHERE thread_id = ?
+                    """,
+                    (reminder_count, now_ts, now_ts, thread_id),
+                )
+            elif reminder_kind == "read_idle":
+                conn.execute(
+                    """
+                    UPDATE managed_sessions
+                    SET read_idle_reminder_count = ?, read_idle_last_reminded_at = ?, updated_at = ?
+                    WHERE thread_id = ?
+                    """,
+                    (reminder_count, now_ts, now_ts, thread_id),
+                )
+            else:
+                raise ValueError(f"Unsupported reminder_kind: {reminder_kind}")
+
+    def list_followup_candidates(
+        self, *, exclude_thread_id: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        """返回全部具备完成时钟且未永久屏蔽的非活跃顶层会话，供滞留提醒引擎评估。"""
+        with self._connect() as conn:
+            if exclude_thread_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM managed_sessions
+                    WHERE parent_thread_id IS NULL
+                      AND thread_id != ?
+                      AND status IN ('idle', 'notLoaded')
+                      AND completed_at IS NOT NULL
+                      AND completed_turn_id IS NOT NULL
+                      AND completed_turn_id != '__pending__'
+                      AND followup_suppressed_forever = 0
+                    ORDER BY completed_at ASC
+                    """,
+                    (exclude_thread_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM managed_sessions
+                    WHERE parent_thread_id IS NULL
+                      AND status IN ('idle', 'notLoaded')
+                      AND completed_at IS NOT NULL
+                      AND completed_turn_id IS NOT NULL
+                      AND completed_turn_id != '__pending__'
+                      AND followup_suppressed_forever = 0
+                    ORDER BY completed_at ASC
+                    """
+                ).fetchall()
+            alert_rows = conn.execute(
+                """
+                SELECT DISTINCT thread_id FROM session_events
+                WHERE state IN ('pending', 'pushed')
+                  AND severity IN ('P0', 'P1')
+                  AND event_type NOT IN ('milestone', 'unread_stale', 'read_idle')
+                """
+            ).fetchall()
+        open_alert_tids = {str(r["thread_id"]) for r in alert_rows}
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            sess = self._row_to_session(row)
+            sess["has_open_p0_p1"] = sess["thread_id"] in open_alert_tids
+            results.append(sess)
+        return results
+
     # ---------- session_events ----------
 
     def record_event_if_not_cooled_down(
@@ -582,9 +1001,10 @@ class RouterStore:
         dedup_key: str,
         payload: dict[str, Any],
         cooldown_seconds: Optional[int] = 15 * 60,
+        now_ts: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
         """写入异常/里程碑事件；若会话处于静默期或同类 dedup_key 在冷却窗口内则跳过。"""
-        now_ts = int(time.time())
+        now_ts = int(time.time()) if now_ts is None else int(now_ts)
         with self._connect() as conn:
             sess_row = conn.execute(
                 "SELECT muted_until FROM managed_sessions WHERE thread_id = ?",
@@ -670,7 +1090,7 @@ class RouterStore:
                 f"""
                 SELECT * FROM session_events
                 WHERE {where_clause}
-                ORDER BY created_at DESC LIMIT ?
+                ORDER BY created_at DESC, rowid DESC LIMIT ?
                 """,
                 params,
             ).fetchall()
@@ -708,7 +1128,8 @@ class RouterStore:
         include_milestones: bool = True,
     ) -> list[dict[str, Any]]:
         """按严重级别（P0 > P1 > P2）与产生时间先后读取待推送的 pending 事件。"""
-        severity_filter = "" if include_milestones else "AND e.severity IN ('P0', 'P1')"
+        # include_milestones=False 仅过滤旧版 30s 无条件完成推送，不误伤 v1.6 的 P2 滞留提醒
+        event_filter = "" if include_milestones else "AND e.event_type != 'milestone'"
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
@@ -716,13 +1137,31 @@ class RouterStore:
                     e.*,
                     s.display_title AS session_display_title,
                     s.name AS session_name,
+                    s.cwd AS session_cwd,
+                    s.git_branch AS session_git_branch,
+                    s.summary_mission AS session_summary_mission,
+                    s.summary_progress AS session_summary_progress,
+                    s.summary_detail AS session_summary_detail,
+                    s.summary_blocker AS session_summary_blocker,
+                    s.waiting_since_at AS session_waiting_since_at,
+                    s.completed_at AS session_completed_at,
+                    s.read_at AS session_read_at,
                     s.status AS session_status,
                     s.active_flags_json AS session_active_flags_json,
                     s.consecutive_fails AS session_consecutive_fails,
-                    s.last_activity_at AS session_last_activity_at
+                    s.last_activity_at AS session_last_activity_at,
+                    s.has_unread AS session_has_unread,
+                    s.followup_status AS session_followup_status,
+                    s.completed_turn_id AS session_completed_turn_id,
+                    s.followup_suppressed_turn_id AS session_followup_suppressed_turn_id,
+                    s.followup_suppressed_forever AS session_followup_suppressed_forever,
+                    s.summary_next AS session_summary_next,
+                    s.unread_reminder_count AS session_unread_reminder_count,
+                    s.read_idle_reminder_count AS session_read_idle_reminder_count,
+                    s.muted_until AS session_muted_until
                 FROM session_events AS e
                 LEFT JOIN managed_sessions AS s ON s.thread_id = e.thread_id
-                WHERE e.state = 'pending' {severity_filter}
+                WHERE e.state = 'pending' {event_filter}
                 ORDER BY
                     CASE e.severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END ASC,
                     e.created_at ASC
@@ -740,14 +1179,46 @@ class RouterStore:
                 or event_dict["thread_id"][:8]
             )
             if row["session_status"] is not None:
+                active_flags = json.loads(row["session_active_flags_json"] or "[]")
                 event_dict["session_live"] = {
                     "status": str(row["session_status"]),
-                    "active_flags": json.loads(row["session_active_flags_json"] or "[]"),
+                    "active_flags": active_flags,
                     "consecutive_fails": int(row["session_consecutive_fails"] or 0),
                     "last_activity_at": int(row["session_last_activity_at"] or 0),
+                    "has_unread": bool(row["session_has_unread"]),
+                    "followup_status": row["session_followup_status"],
+                    "completed_turn_id": row["session_completed_turn_id"],
+                    "followup_suppressed_turn_id": row["session_followup_suppressed_turn_id"],
+                    "followup_suppressed_forever": bool(row["session_followup_suppressed_forever"]),
+                    "summary_next": row["session_summary_next"],
+                    "read_idle_reminder_count": int(
+                        row["session_read_idle_reminder_count"] or 0
+                    ),
+                    "muted_until": row["session_muted_until"],
+                }
+                session_cwd = row["session_cwd"]
+                event_dict["session_context"] = {
+                    "cwd": session_cwd,
+                    "project": infer_project_name(session_cwd),
+                    "git_branch": row["session_git_branch"],
+                    "status": str(row["session_status"]),
+                    "active_flags": active_flags,
+                    "has_unread": bool(row["session_has_unread"]),
+                    "mission": row["session_summary_mission"],
+                    "progress_short": row["session_summary_progress"],
+                    "progress_detail": row["session_summary_detail"],
+                    "blocker_or_risk": row["session_summary_blocker"],
+                    "next_step": row["session_summary_next"],
+                    "waiting_since_at": row["session_waiting_since_at"],
+                    "completed_at": row["session_completed_at"],
+                    "read_at": row["session_read_at"],
+                    "last_activity_at": int(row["session_last_activity_at"] or 0),
+                    "unread_reminder_count": int(row["session_unread_reminder_count"] or 0),
+                    "read_idle_reminder_count": int(row["session_read_idle_reminder_count"] or 0),
                 }
             else:
                 event_dict["session_live"] = None
+                event_dict["session_context"] = None
             results.append(event_dict)
         return results
 
@@ -914,6 +1385,248 @@ class RouterStore:
                 return None
             return float(row["earliest"])
 
+    # ---------- scheduled_tasks ----------
+
+    def create_schedule(
+        self,
+        *,
+        name: str,
+        prompt: str,
+        schedule_kind: str,
+        next_run_at: Optional[float],
+        interval_minutes: Optional[int] = None,
+        align_to_clock: bool = False,
+        daily_time: Optional[str] = None,
+        weekdays: Optional[list[str]] = None,
+        run_at: Optional[int] = None,
+        only_if_active: bool = False,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """创建并持久化一条定时或延迟任务，返回完整任务记录。"""
+        current_ts = int(time.time() if now_ts is None else now_ts)
+        schedule_id = f"sch_{uuid.uuid4().hex[:10]}"
+        weekdays_json = json.dumps(list(weekdays or []), ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO scheduled_tasks (
+                    schedule_id, name, prompt, schedule_kind,
+                    interval_minutes, align_to_clock, daily_time, weekdays_json,
+                    run_at, only_if_active, enabled, state,
+                    next_run_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?)
+                """,
+                (
+                    schedule_id,
+                    name,
+                    prompt,
+                    schedule_kind,
+                    interval_minutes,
+                    1 if align_to_clock else 0,
+                    daily_time,
+                    weekdays_json,
+                    run_at,
+                    1 if only_if_active else 0,
+                    next_run_at,
+                    current_ts,
+                    current_ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE schedule_id = ?",
+                (schedule_id,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_schedule(row)
+
+    def get_schedule(self, schedule_id: str) -> Optional[dict[str, Any]]:
+        """按精确 ID 或至少 6 位唯一前缀读取单条定时任务。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE schedule_id = ?",
+                (schedule_id,),
+            ).fetchone()
+            if row is None and len(schedule_id) >= 6:
+                rows = conn.execute(
+                    "SELECT * FROM scheduled_tasks WHERE schedule_id LIKE ? LIMIT 2",
+                    (f"{schedule_id}%",),
+                ).fetchall()
+                if len(rows) == 1:
+                    row = rows[0]
+            return self._row_to_schedule(row) if row is not None else None
+
+    def list_schedules(
+        self, *, include_completed: bool = True
+    ) -> list[dict[str, Any]]:
+        """按活跃优先、下次触发时间升序列出所有定时/延迟任务。"""
+        query = "SELECT * FROM scheduled_tasks"
+        if not include_completed:
+            query += " WHERE state != 'completed'"
+        query += (
+            " ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,"
+            " COALESCE(next_run_at, 9999999999) ASC, created_at DESC"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(query).fetchall()
+        return [self._row_to_schedule(row) for row in rows]
+
+    def list_runnable_schedules(self) -> list[dict[str, Any]]:
+        """返回全部处于 active 且已启用的定时任务，供 Daemon 评估到期与重试槽位。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM scheduled_tasks
+                WHERE state = 'active' AND enabled = 1
+                ORDER BY COALESCE(pending_due_at, next_run_at, 9999999999) ASC, created_at ASC
+                """
+            ).fetchall()
+        return [self._row_to_schedule(row) for row in rows]
+
+    def update_schedule(
+        self,
+        schedule_id: str,
+        *,
+        now_ts: Optional[float] = None,
+        **fields: Any,
+    ) -> Optional[dict[str, Any]]:
+        """按白名单字段原子更新单条定时任务的状态、槽位或调度参数。"""
+        allowed_columns = {
+            "name",
+            "prompt",
+            "schedule_kind",
+            "interval_minutes",
+            "align_to_clock",
+            "daily_time",
+            "weekdays",
+            "run_at",
+            "only_if_active",
+            "enabled",
+            "state",
+            "next_run_at",
+            "pending_slot_key",
+            "pending_due_at",
+            "retry_count",
+            "next_retry_at",
+            "last_slot_key",
+            "last_run_at",
+            "last_turn_id",
+            "last_status",
+            "last_error",
+            "run_count",
+        }
+        assignments: list[str] = []
+        values: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed_columns:
+                raise ValueError(f"Unsupported schedule field: {key}")
+            if key == "weekdays":
+                assignments.append("weekdays_json = ?")
+                values.append(json.dumps(list(value or []), ensure_ascii=False))
+            elif key in ("align_to_clock", "only_if_active", "enabled"):
+                assignments.append(f"{key} = ?")
+                values.append(1 if value else 0)
+            else:
+                assignments.append(f"{key} = ?")
+                values.append(value)
+
+        current_ts = int(time.time() if now_ts is None else now_ts)
+        assignments.append("updated_at = ?")
+        values.append(current_ts)
+        values.append(schedule_id)
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE scheduled_tasks SET {', '.join(assignments)} WHERE schedule_id = ?",
+                tuple(values),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE schedule_id = ?",
+                (schedule_id,),
+            ).fetchone()
+        return self._row_to_schedule(row) if row is not None else None
+
+    def delete_schedule(self, schedule_id: str) -> bool:
+        """删除单条定时任务，返回是否存在并已删除。"""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM scheduled_tasks WHERE schedule_id = ?",
+                (schedule_id,),
+            )
+            return cur.rowcount > 0
+
+    def next_schedule_wake_at(self) -> Optional[float]:
+        """返回下一条定时/重试槽位的最早唤醒时间戳；Router 忙态推迟项不触发忙等自旋。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT next_run_at, pending_slot_key, next_retry_at, last_status
+                FROM scheduled_tasks
+                WHERE state = 'active' AND enabled = 1
+                """
+            ).fetchall()
+        candidates: list[float] = []
+        for row in rows:
+            if row["pending_slot_key"]:
+                if row["next_retry_at"] is not None:
+                    candidates.append(float(row["next_retry_at"]))
+                elif row["last_status"] != "deferred_busy":
+                    # 例如刚通过 trigger_now 写入的立即执行槽位
+                    candidates.append(0.0)
+            if row["next_run_at"] is not None:
+                candidates.append(float(row["next_run_at"]))
+        return min(candidates) if candidates else None
+
+    def has_active_work_or_open_alerts(
+        self, *, exclude_thread_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        """快速检查是否存在运行中顶层会话或未处理 P0/P1 告警（供 only_if_active 条件免 token 预判）。"""
+        with self._connect() as conn:
+            if exclude_thread_id:
+                active_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM managed_sessions
+                    WHERE parent_thread_id IS NULL
+                      AND status = 'active'
+                      AND thread_id != ?
+                    """,
+                    (exclude_thread_id,),
+                ).fetchone()
+                alert_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM session_events
+                    WHERE state IN ('pending', 'pushed')
+                      AND severity IN ('P0', 'P1')
+                      AND event_type != 'milestone'
+                      AND thread_id != ?
+                    """,
+                    (exclude_thread_id,),
+                ).fetchone()
+            else:
+                active_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM managed_sessions
+                    WHERE parent_thread_id IS NULL
+                      AND status = 'active'
+                    """
+                ).fetchone()
+                alert_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM session_events
+                    WHERE state IN ('pending', 'pushed')
+                      AND severity IN ('P0', 'P1')
+                      AND event_type != 'milestone'
+                    """
+                ).fetchone()
+        active_count = int(active_row["cnt"]) if active_row is not None else 0
+        alert_count = int(alert_row["cnt"]) if alert_row is not None else 0
+        return {
+            "active_session_count": active_count,
+            "open_alert_count": alert_count,
+            "has_active": active_count > 0 or alert_count > 0,
+        }
+
     # ---------- dispatch_audit ----------
 
     def record_dispatch_audit(
@@ -957,6 +1670,148 @@ class RouterStore:
             )
         return dispatch_id
 
+    # ---------- dispatch_proposals（v1.7：跨 MCP 重启与双击幂等确认提案） ----------
+
+    def create_dispatch_proposal(
+        self,
+        *,
+        kind: str,
+        prompt: str,
+        target_thread_id: Optional[str],
+        payload: Optional[dict[str, Any]] = None,
+        ttl_seconds: int = 1800,
+        token: Optional[str] = None,
+        now_ts: Optional[int] = None,
+    ) -> str:
+        """持久化一条单次有效的派发确认提案，锁定原始 prompt 防止跨回合改写。"""
+        current_ts = int(time.time()) if now_ts is None else int(now_ts)
+        self.prune_expired_proposals(now_ts=current_ts)
+        effective_token = token or f"cfm_{uuid.uuid4().hex[:12]}"
+        expires_at = current_ts + max(60, int(ttl_seconds))
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO dispatch_proposals (
+                    token, kind, prompt, target_thread_id, payload_json,
+                    state, created_at, expires_at, consumed_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL)
+                """,
+                (
+                    effective_token,
+                    kind,
+                    prompt,
+                    target_thread_id,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    current_ts,
+                    expires_at,
+                ),
+            )
+        return effective_token
+
+    def get_dispatch_proposal(self, token: str) -> Optional[dict[str, Any]]:
+        """按 token 读取单条派发确认提案记录（不改变其状态）。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM dispatch_proposals WHERE token = ?",
+                (token,),
+            ).fetchone()
+        return self._row_to_dispatch_proposal(row) if row else None
+
+    def consume_dispatch_proposal(
+        self,
+        token: str,
+        *,
+        expected_kind: str,
+        expected_target: Optional[str] = None,
+        now_ts: Optional[int] = None,
+    ) -> tuple[Optional[dict[str, Any]], str]:
+        """原子校验并消费单次确认提案，返回 (提案记录, 状态码) 以彻底杜绝双击重复派发。"""
+        current_ts = int(time.time()) if now_ts is None else int(now_ts)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM dispatch_proposals WHERE token = ?",
+                (token,),
+            ).fetchone()
+            if row is None:
+                return None, "not_found"
+            record = self._row_to_dispatch_proposal(row)
+            if record["kind"] != expected_kind:
+                return record, "kind_mismatch"
+            if record["state"] == "executed":
+                return record, "already_executed"
+            if record["state"] == "cancelled":
+                return record, "cancelled"
+            if int(record["expires_at"]) < current_ts:
+                return record, "expired"
+            allow_any_target = bool((record.get("payload") or {}).get("allow_any_target"))
+            if (
+                expected_target is not None
+                and not allow_any_target
+                and record.get("target_thread_id") != expected_target
+            ):
+                return record, "target_mismatch"
+
+            # 通过条件 UPDATE 保证并发点击同一确认按钮时仅有一个调用能成功消费
+            cursor = conn.execute(
+                """
+                UPDATE dispatch_proposals
+                SET state = 'executed', consumed_at = ?
+                WHERE token = ? AND state = 'pending' AND expires_at >= ?
+                """,
+                (current_ts, token, current_ts),
+            )
+            if cursor.rowcount != 1:
+                refreshed = conn.execute(
+                    "SELECT * FROM dispatch_proposals WHERE token = ?",
+                    (token,),
+                ).fetchone()
+                if refreshed is None:
+                    return None, "not_found"
+                refreshed_rec = self._row_to_dispatch_proposal(refreshed)
+                if refreshed_rec["state"] == "executed":
+                    return refreshed_rec, "already_executed"
+                return refreshed_rec, "expired"
+            record["state"] = "executed"
+            record["consumed_at"] = current_ts
+            return record, "ok"
+
+    def cancel_dispatch_proposal(
+        self, token: str, *, now_ts: Optional[int] = None
+    ) -> bool:
+        """将待确认提案显式标记为已取消，防止后续重放。"""
+        current_ts = int(time.time()) if now_ts is None else int(now_ts)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE dispatch_proposals
+                SET state = 'cancelled', consumed_at = ?
+                WHERE token = ? AND state = 'pending'
+                """,
+                (current_ts, token),
+            )
+            return cursor.rowcount > 0
+
+    def prune_expired_proposals(
+        self,
+        *,
+        now_ts: Optional[int] = None,
+        keep_consumed_seconds: int = 86400,
+    ) -> int:
+        """清理超出保留期的历史提案，控制本地 SQLite 体积。"""
+        current_ts = int(time.time()) if now_ts is None else int(now_ts)
+        # 过期但近期消费的提案保留 keep_consumed_seconds，以便双击/重放时仍能精准返回 already_executed / expired
+        cutoff = current_ts - max(300, int(keep_consumed_seconds))
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM dispatch_proposals
+                WHERE (state = 'pending' AND expires_at < ?)
+                   OR (state != 'pending' AND COALESCE(consumed_at, created_at) < ?)
+                """,
+                (cutoff, cutoff),
+            )
+            return cursor.rowcount
+
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> dict[str, Any]:
         """将 SQLite 行反序列化为统一会话字典。"""
@@ -986,8 +1841,21 @@ class RouterStore:
                 "progress_detail": row["summary_detail"],
                 "blocker_or_risk": row["summary_blocker"],
                 "next_step": row["summary_next"],
+                "followup_status": row["followup_status"],
                 "glossary": json.loads(row["summary_glossary"] or "{}"),
                 "updated_at": row["summary_updated_at"],
+            },
+            "followup": {
+                "status": row["followup_status"],
+                "completed_turn_id": row["completed_turn_id"],
+                "completed_at": row["completed_at"],
+                "read_at": row["read_at"],
+                "suppressed_turn_id": row["followup_suppressed_turn_id"],
+                "suppressed_forever": bool(row["followup_suppressed_forever"]),
+                "unread_reminder_count": int(row["unread_reminder_count"] or 0),
+                "unread_last_reminded_at": row["unread_last_reminded_at"],
+                "read_idle_reminder_count": int(row["read_idle_reminder_count"] or 0),
+                "read_idle_last_reminded_at": row["read_idle_last_reminded_at"],
             },
             "muted_until": row["muted_until"],
             "updated_at": int(row["updated_at"]),
@@ -1025,4 +1893,50 @@ class RouterStore:
             "last_error_summary": row["last_error_summary"],
             "history": json.loads(row["history_json"] or "[]"),
             "updated_at": int(row["updated_at"]),
+        }
+
+    @staticmethod
+    def _row_to_schedule(row: sqlite3.Row) -> dict[str, Any]:
+        """将 scheduled_tasks 表行转换为结构化定时任务字典。"""
+        return {
+            "schedule_id": row["schedule_id"],
+            "name": row["name"],
+            "prompt": row["prompt"],
+            "schedule_kind": row["schedule_kind"],
+            "interval_minutes": row["interval_minutes"],
+            "align_to_clock": bool(row["align_to_clock"]),
+            "daily_time": row["daily_time"],
+            "weekdays": json.loads(row["weekdays_json"] or "[]"),
+            "run_at": row["run_at"],
+            "only_if_active": bool(row["only_if_active"]),
+            "enabled": bool(row["enabled"]),
+            "state": row["state"],
+            "next_run_at": row["next_run_at"],
+            "pending_slot_key": row["pending_slot_key"],
+            "pending_due_at": row["pending_due_at"],
+            "retry_count": int(row["retry_count"]),
+            "next_retry_at": row["next_retry_at"],
+            "last_slot_key": row["last_slot_key"],
+            "last_run_at": row["last_run_at"],
+            "last_turn_id": row["last_turn_id"],
+            "last_status": row["last_status"],
+            "last_error": row["last_error"],
+            "run_count": int(row["run_count"]),
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    @staticmethod
+    def _row_to_dispatch_proposal(row: sqlite3.Row) -> dict[str, Any]:
+        """将 dispatch_proposals 表行转换为结构化字典。"""
+        return {
+            "token": row["token"],
+            "kind": row["kind"],
+            "prompt": row["prompt"],
+            "target_thread_id": row["target_thread_id"],
+            "payload": json.loads(row["payload_json"] or "{}"),
+            "state": row["state"],
+            "created_at": int(row["created_at"]),
+            "expires_at": int(row["expires_at"]),
+            "consumed_at": row["consumed_at"],
         }

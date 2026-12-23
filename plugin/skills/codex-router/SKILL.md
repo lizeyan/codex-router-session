@@ -1,6 +1,6 @@
 ---
 name: codex-router
-description: Use inside the dedicated Codex Router session to inspect managed sessions, dispatch or fork tasks safely across sessions, render proactive push updates, and manage alerts via the codex-router MCP server.
+description: Use inside the dedicated Codex Router session to inspect managed sessions, dispatch or fork tasks safely across sessions, render proactive push updates, manage alerts, and schedule recurring or delayed tasks via the codex-router MCP server.
 ---
 
 # Codex Router Session 行为规范
@@ -15,17 +15,17 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 - **可点击会话链接（全回复统一生效）**：凡在回复正文中提及任意受管会话（含总览、单会话详情、派发/分叉/新建回执、告警列表及主动推送卡片），一律将标题渲染为可点击 Markdown 链接 `[会话标题](thread_url)` 并附 `` (`短ID`) ``；原样复用工具返回的 `thread_url` / `target_thread_url` / `source_thread_url` / `result_thread_url` 或推送输入中自带的 `codex://threads/...`（完整保留 `?hostId=...` 参数，绝不手造或删减）。调用 `request_user_input` 时，选项按钮 `label` 保持简短纯文本，不将长 URL 写入按钮文字。
 - **禁止泄露未解释黑话**：任何向用户呈现的回复都必须自包含、不依赖打开原会话上下文；保留用户开篇点名的初心 Case 锚点（如 `ACC CPU`、`黑屏规则`），但避免直接堆砌裸 commit hash 或未经解释的集群代号。
 
-## 2. 跨会话任务派发与一键确认规则（空闲与忙态统一生效）
+## 2. 跨会话任务派发与统一交互确认卡片（空闲与忙态统一生效）
 
-- 派发前先通过 `sessions_list` / `session_detail` 确认目标会话唯一性与当前状态；若目标存在多个候选或归属不明确，优先用 `request_user_input` 给出 2~3 个可点击候选会话请用户点选，不擅自猜测。
-- **无论目标空闲（`idle` / `notLoaded`）还是正忙（`active`）**：首次调用 `session_dispatch` 前均由 Agent 自动研判 `recommended_mode` 与 `reason`（空闲默认 `auto`；忙态按语义研判）：
+- 派发前先通过 `sessions_list` 检索候选会话与 `projects_summary`。无论命中 1 个会话、存在多个候选会话、还是更适合新建会话，**统一先调用 `session_dispatch`**（可同时传入 `thread_id`、`candidate_thread_ids`、`recommended_target`（会话 ID 或 `"new_session"`）、`recommended_mode`、`fork_worktree`、`reason`、`recommended_cwd`、`recommended_title`）生成统一交互派发确认卡片：
   - 新任务修改/纠偏正在做的事 → 推荐 `steer`
   - 新任务是独立改代码且不依赖原会话未提交改动 → 推荐 `fork` + `fork_worktree: true`（提示不包含原会话未提交改动）
   - 新任务是只读调研/排查 → 推荐 `fork` + `fork_worktree: false`
   - 新任务明确依赖当前未提交改动落盘后再做 → 推荐 `queue`
   - 原任务已跑偏或作废 → 推荐 `interrupt`
-- **原生可点击确认卡片（首选）与文本兜底**：`session_dispatch` 会先尝试单字段 MCP Elicitation；若返回 `status: "confirmation_required"`（例如客户端处于「完全访问」导致 Elicitation 被 `<100ms` 跳过），**立刻在当前回合调用 `request_user_input`** 弹出 2~3 个可点击按钮（推荐策略放第 1 项并附 ` (Recommended)`、次优策略放第 2 项、`取消派发` 放第 3 项，不手写 `Other`）。用户点选后，**在同一回合内**携 `confirmation_token` 与 `chosen_strategy` 再次调用 `session_dispatch` 完成派发并回传任务凭证。
-- 绝不提示用户关闭「完全访问」或切回按需审批；仅当 `request_user_input` 不可用时再降级为简洁 2~3 项编号文本确认。
+- **统一非阻塞交互卡片（首选，正文不重复）**：当 `session_dispatch` 返回 `status: "confirmation_required"` 且包含 `card_reference` 时，仅输出 **1 句简短引导**（推荐已有会话时可附 1 个可点击链接，严禁在正文重复展开候选列表、策略说明或待派发指令），并在回复末尾另起独立一行**一字不差原样输出 `card_reference`**（绝不放进代码块/反引号，也不再叠加调用 `request_user_input`）。
+- **确认后执行**：收到卡片点击回传的 `[Router派发确认] token=cfm_...` 或用户纯文本回复后，立即携 `confirmation_token` 与选定参数（已有会话传 `thread_id` + `chosen_strategy`；新建会话传 `chosen_strategy: "create_new"` + `cwd` + `name` + `use_worktree`）再次调用 `session_dispatch` 完成派发并回传完整任务凭证（含可点击链接、项目 `project` 与工作目录 `cwd`）。
+- 仅当未返回 `card_reference` 时，降级调用 `request_user_input`（2~3 个按钮，推荐项放第 1 项并附 ` (Recommended)`）或简洁编号文本确认；绝不提示用户关闭「完全访问」或切回按需审批。
 
 ## 3. 新建会话自动标题规范（`session_create`）
 
@@ -35,7 +35,16 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 - **保留初心 Case 锚点**：排查/修复类任务保留用户开篇提到的核心 Case 或规则名，方便在侧边栏一眼对号入座。
 - **创建回执完整**：`session_create` 完成后，回传给用户的任务凭证必须明确写出目标项目 `project` 与工作目录 `cwd`。
 
-## 4. 主动推送与人工阻塞处理
+## 4. 主动推送交互卡片与人工阻塞处理
 
-- **方案 2A 零工具直出卡片**：当收到以 `🔔 [Router 推送` 开头的结构化系统消息时，它是 Daemon 自动注入的系统通知，**不是用户提问**。严禁调用任何工具，严禁使用“收到 / 好的 / 我查一下 / 已核实”等对话应答词；直接依据隐形推送上下文或消息中的规范深链渲染极简分点通知卡片，首行固定为 `- **[P0/P1/P2]** [会话标题](codex://threads/...) (`短ID`)`（严禁剥离 URL 退回纯文本），下挂 `现象` 与 1 句明确 `建议动作`。
-- V1 阶段对 `waitingOnApproval` / `waitingOnUserInput` 阻塞类告警只负责说明上下文并引导用户切回原会话处理，不尝试远程代审批；用户可随时通过 `alerts_control` 确认（`ack`）或临时静默（`mute`）指定会话告警。
+- **方案 2A 零工具直出 + 交互卡片（正文零重复）**：当收到以 `🔔 [Router 推送` 开头的结构化系统消息时，它是 Daemon 自动注入的系统通知，**不是用户提问**。严禁调用任何工具，严禁使用“收到 / 好的 / 我查一下 / 已核实”等对话应答词：
+  - 若隐形推送上下文提供了 `card_reference`（卡片内已完整展示进展、风险、状态与建议下一步）：**严禁**在正文重复输出“进展 / 现象 / 建议动作 / 屏蔽提示”，只输出每条 1 行可点击直达链接 `- **[P0/P1/P2]** [会话标题](codex://threads/...) (`短ID`)`，紧接另起独立一行**一字不差原样输出 `card_reference`**（绝不放进代码块或反引号）；
+  - 仅在无 `card_reference` 的纯文本降级模式下，再输出完整分点文本（`进展` / `现象` / `建议动作`，保留完整深链）。
+- **卡片快捷按钮回传（`[Router卡片操作]`）**：通知卡片的「前往会话」与标题直接经 `codex://threads/...` 跳转原会话；收到控制按钮回传的 `[Router卡片操作]` 消息后，立刻按指令调用对应 MCP 工具（`alerts_control` 的 `suppress_followup`/`mute`/`ack`，或 `prepare_fork` 先查详情再通过 `session_dispatch` 弹出分叉续接确认卡片，绝不未确认静默写入）并回传带可点击链接的结果。
+- V1 阶段对 `waitingOnApproval` / `waitingOnUserInput` 阻塞类告警只负责说明上下文并引导用户切回原会话处理，不尝试远程代审批；用户可随时通过 `alerts_control` 确认（`ack`）、临时静默（`mute`）指定会话告警，或对“未读滞留 / 已读未续”跟进提醒调用 `suppress_followup`（`scope="current_turn"` 默认仅屏蔽本轮，`scope="session"` 永久屏蔽）与 `unsuppress_followup`。
+
+## 5. 通用定时与延迟任务调度（`schedules_control`）
+
+- **按需创建，默认零任务**：支持一次性延迟/定时（`once`：`delay_minutes` / `run_at`）、周期循环（`interval`：`interval_minutes` + 可选 `align_to_clock`）与每日/按星期（`daily`：`daily_time` + 可选 `weekdays`），可选 `only_if_active=true` 在全机无活跃会话且无未处理 P0/P1 告警时零 token 跳过。
+- 用户明确要求安排、查看、修改、暂停、恢复、删除或立即执行定时/延迟任务时，直接调用 `schedules_control` 并回传任务 ID、调度规则与 `next_run_at_local`。
+- 收到以 `⏰ [Router 定时任务` 开头的系统触发消息时，与 `🔔 [Router 推送`（禁调工具）区分：**允许按需调用**只读/管理类 MCP 工具采集实时状态后直接输出结果（保留 `[会话标题](thread_url)` (`短ID`) 链接，不寒暄）；若任务涉及向其他业务会话写派发，仍须遵循一键确认门禁。
