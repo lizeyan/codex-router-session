@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -525,6 +526,9 @@ class RouterMcpServer:
         input_stream: Optional[TextIO] = None,
         output_stream: Optional[TextIO] = None,
         worktree_root: Optional[Path] = None,
+        enforce_router_cwd: bool = False,
+        process_cwd: Optional[Path] = None,
+        allowed_cwd: Optional[Path] = None,
     ) -> None:
         self.config = config
         self.store = store or RouterStore(config.db_path)
@@ -533,9 +537,53 @@ class RouterMcpServer:
         self._input = input_stream or sys.stdin
         self._output = output_stream or sys.stdout
         self._worktree_root = worktree_root or (config.db_path.parent / "worktrees")
+        # 第二道防线：开启后仅允许在 Router 专属工作目录内暴露与执行工具，防止普通会话或子代理误调
+        self._enforce_router_cwd = bool(enforce_router_cwd)
+        self._process_cwd = process_cwd
+        self._allowed_cwd = allowed_cwd
+        self._cwd_blocked_logged = False
 
         self._client_supports_elicitation = False
         self._next_server_req_id = 1000
+
+    def _resolve_allowed_router_cwd(self) -> Path:
+        """解析允许暴露 Router MCP 工具的唯一工作目录（优先显式参数/环境变量，其次 router_meta）。"""
+        if self._allowed_cwd is not None:
+            return Path(self._allowed_cwd).expanduser().resolve()
+        if os.environ.get("CODEX_ROUTER_CWD", "").strip():
+            return Path(self.config.router_cwd).expanduser().resolve()
+        saved_cwd = (self.store.get_meta("router_cwd") or "").strip()
+        if saved_cwd:
+            return Path(saved_cwd).expanduser().resolve()
+        return Path(self.config.router_cwd).expanduser().resolve()
+
+    def _is_cwd_allowed(self) -> bool:
+        """校验当前 MCP 进程工作目录是否与 Router 专属目录一致（自动解引用软链接）。"""
+        if not self._enforce_router_cwd:
+            return True
+        try:
+            actual_cwd = (
+                Path(self._process_cwd).expanduser().resolve()
+                if self._process_cwd is not None
+                else Path.cwd().resolve()
+            )
+            allowed_cwd = self._resolve_allowed_router_cwd()
+        except OSError:
+            return False
+        return actual_cwd == allowed_cwd
+
+    def _cwd_denied_message(self) -> str:
+        """生成清晰的权限拒绝提示，帮助定位误挂载了全局 MCP 的普通会话。"""
+        actual = (
+            str(Path(self._process_cwd).expanduser())
+            if self._process_cwd is not None
+            else str(Path.cwd())
+        )
+        return (
+            f"codex_router MCP 仅允许在 Codex Router 专属工作目录"
+            f"（{self._resolve_allowed_router_cwd()}）内使用，"
+            f"当前目录（{actual}）属于普通会话或子代理，已拒绝访问。"
+        )
 
     def _default_client_factory(self) -> AppServerClient:
         """按需创建连向本地共享 app-server 的 WebSocket 客户端。"""
@@ -2817,6 +2865,8 @@ class RouterMcpServer:
 
     def dispatch_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         """按工具名路由至具体处理方法。"""
+        if not self._is_cwd_allowed():
+            raise PermissionError(self._cwd_denied_message())
         handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "sessions_list": self._tool_sessions_list,
             "session_detail": self._tool_session_detail,
@@ -2869,6 +2919,18 @@ class RouterMcpServer:
             return
 
         if method == "tools/list":
+            if not self._is_cwd_allowed():
+                if not self._cwd_blocked_logged:
+                    LOGGER.warning("%s（tools/list 返回空列表）", self._cwd_denied_message())
+                    self._cwd_blocked_logged = True
+                self._send_msg(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"tools": []},
+                    }
+                )
+                return
             self._send_msg(
                 {
                     "jsonrpc": "2.0",

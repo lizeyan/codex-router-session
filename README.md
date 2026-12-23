@@ -114,13 +114,13 @@
 pip install --no-build-isolation -e .
 ```
 
-### 2. 一键创建置顶的 `Codex Router` 会话
+### 2. 一键安装隔离配置并创建置顶的 `Codex Router` 会话
 
 ```bash
-codex-router init-router
+codex-router install
 ```
 
-执行后，在 Codex 侧边栏置顶分组中就会出现唯一的 **Codex Router** 会话（不修改你的全局配置文件）。
+该命令会自动维护 Router 专属目录隔离配置，把所有 Router 控制工具（定时任务、跨会话派发、告警管理等）严格限定在 **Codex Router** 会话内可见，不向其他普通会话或子代理暴露；同时在 Codex 侧边栏置顶分组中创建并绑定唯一的 **Codex Router** 会话（重复执行幂等，也可用于后续升级或修复配置）。
 
 ### 3. 启动后台守护进程
 

@@ -848,6 +848,63 @@ class RouterMcpServerTest(unittest.TestCase):
         )
         self.assertEqual(bare_item["thread_url"], "codex://threads/target-busy-0001")
 
+    def test_enforce_router_cwd_blocks_ordinary_sessions_and_allows_router_dir(self) -> None:
+        """开启 cwd 守卫时，普通业务目录会话看到的工具列表为空且调用被拒；Router 专属目录正常放行。"""
+        router_dir = self.tmp_root / "router_only_dir"
+        router_dir.mkdir(parents=True, exist_ok=True)
+        other_dir = self.tmp_root / "ordinary_worktree"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        symlink_router = self.tmp_root / "router_symlink"
+        symlink_router.symlink_to(router_dir)
+
+        cfg = RouterConfig(
+            db_path=self.db_path,
+            router_cwd=router_dir,
+            enable_interactive_cards=False,
+        )
+
+        # 场景 1：普通会话目录 -> tools/list 返回空列表，tools/call 与 dispatch_tool 均拒绝
+        blocked_out = io.StringIO()
+        blocked_server = RouterMcpServer(
+            cfg,
+            store=self.store,
+            output_stream=blocked_out,
+            enforce_router_cwd=True,
+            process_cwd=other_dir,
+        )
+        blocked_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        blocked_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "schedules_control", "arguments": {"action": "list"}},
+            }
+        )
+        blocked_msgs = [json.loads(line) for line in blocked_out.getvalue().splitlines() if line.strip()]
+        self.assertEqual(blocked_msgs[0]["result"]["tools"], [])
+        self.assertTrue(blocked_msgs[1]["result"]["isError"])
+        self.assertIn("Codex Router", blocked_msgs[1]["result"]["content"][0]["text"])
+        with self.assertRaises(PermissionError):
+            blocked_server.dispatch_tool("schedules_control", {"action": "list"})
+
+        # 场景 2：Router 专属目录（含软链接路径） -> 正常暴露全部 6 个工具并允许调用
+        allowed_out = io.StringIO()
+        allowed_server = RouterMcpServer(
+            cfg,
+            store=self.store,
+            output_stream=allowed_out,
+            enforce_router_cwd=True,
+            process_cwd=symlink_router,
+        )
+        allowed_server.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+        allowed_msgs = [json.loads(line) for line in allowed_out.getvalue().splitlines() if line.strip()]
+        tool_names = [t["name"] for t in allowed_msgs[0]["result"]["tools"]]
+        self.assertIn("schedules_control", tool_names)
+        self.assertEqual(len(tool_names), 6)
+        list_res = allowed_server.dispatch_tool("schedules_control", {"action": "list"})
+        self.assertEqual(list_res["count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,13 +11,24 @@ import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from codex_router.app_server import AppServerClient
-from codex_router.config import RouterConfig, default_db_path, default_sock_path
+from codex_router.app_server import AppServerClient, RpcError
+from codex_router.config import (
+    RouterConfig,
+    default_codex_user_config_path,
+    default_db_path,
+    default_sock_path,
+    sync_thread_link_host_id,
+)
 from codex_router.daemon import RouterDaemon
 from codex_router.extractor import format_duration, short_cwd
 from codex_router.mcp_server import RouterMcpServer
 from codex_router.pusher import ProactivePusher
-from codex_router.router_session import RouterSessionManager
+from codex_router.router_session import (
+    RouterSessionManager,
+    install_router_workspace_config,
+    router_project_config_path,
+    router_project_trust_paths,
+)
 from codex_router.scheduler import describe_schedule, format_local_time
 from codex_router.store import RouterStore
 
@@ -197,6 +208,66 @@ def build_parser() -> argparse.ArgumentParser:
 
     mcp_cmd = subparsers.add_parser("mcp", help="以 stdio 模式运行 MCP 2025-11-25 服务端")
     _add_shared_args(mcp_cmd, suppress_defaults=True)
+    mcp_cmd.add_argument(
+        "--allow-any-cwd",
+        action="store_true",
+        help="关闭 Router 专属目录校验（仅用于调试；默认拒绝普通会话目录访问）",
+    )
+
+    install_cmd = subparsers.add_parser(
+        "install",
+        help="一键安装并维护 Router 专属目录隔离配置（项目级 MCP、信任目录、清理全局残留并初始化 Router 会话）",
+    )
+    _add_shared_args(install_cmd, suppress_defaults=True)
+    install_cmd.add_argument(
+        "--cwd",
+        type=Path,
+        default=None,
+        help="Router 会话专属工作目录（默认 ~/.codex/router）",
+    )
+    install_cmd.add_argument(
+        "--codex-config",
+        type=Path,
+        default=None,
+        help="用户全局 Codex config.toml 路径（默认 $CODEX_HOME/config.toml 或 ~/.codex/config.toml）",
+    )
+    install_cmd.add_argument(
+        "--name",
+        type=str,
+        default="Codex Router",
+        help="Router 会话与置顶分组展示名（默认 Codex Router）",
+    )
+    install_cmd.add_argument(
+        "--config-only",
+        action="store_true",
+        help="仅写入/同步隔离配置并按需刷新 MCP，不创建或修改 Router 会话",
+    )
+    install_cmd.add_argument(
+        "--no-prune-global-mcp",
+        action="store_true",
+        help="保留全局 config.toml 中可能已有的 [mcp_servers.codex_router]（不推荐）",
+    )
+    install_cmd.add_argument(
+        "--no-pin",
+        action="store_true",
+        help="跳过创建/移入独立侧边栏分组（threadSection）",
+    )
+    install_cmd.add_argument(
+        "--force-recreate",
+        action="store_true",
+        help="强制新建并重新绑定 Router 会话（保留 SQLite 全部历史受管摘要）",
+    )
+    install_cmd.add_argument(
+        "--no-reload",
+        action="store_true",
+        help="跳过向运行中的 app-server 发送 config/mcpServer/reload",
+    )
+    install_cmd.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以纯 JSON 输出安装与初始化结果",
+    )
 
     init_cmd = subparsers.add_parser(
         "init-router",
@@ -216,7 +287,18 @@ def build_parser() -> argparse.ArgumentParser:
     init_cmd.add_argument(
         "--no-attach-mcp",
         action="store_true",
-        help="不在线程级 config 中注入 codex_router MCP（改用全局 ~/.codex/config.toml 或插件）",
+        help="配合 --no-manage-config 使用：不在线程级 config 中注入 codex_router MCP",
+    )
+    init_cmd.add_argument(
+        "--no-manage-config",
+        action="store_true",
+        help="不自动维护 <router_cwd>/.codex/config.toml 与全局 config.toml 隔离项",
+    )
+    init_cmd.add_argument(
+        "--codex-config",
+        type=Path,
+        default=None,
+        help="用户全局 Codex config.toml 路径（默认 $CODEX_HOME/config.toml 或 ~/.codex/config.toml）",
     )
     init_cmd.add_argument(
         "--cwd",
@@ -362,28 +444,29 @@ def _render_setup_guide(config: RouterConfig, section: str) -> str:
 
     if section in ("all", "toml"):
         host_id = (config.thread_link_host_id or "").strip()
-        host_cli_flag = (
-            f"--env CODEX_ROUTER_THREAD_HOST_ID={host_id} " if host_id else ""
-        )
         host_toml_entry = (
             f', CODEX_ROUTER_THREAD_HOST_ID = "{host_id}"' if host_id else ""
         )
+        router_cwd = config.router_cwd.expanduser()
+        proj_cfg_path = router_project_config_path(router_cwd)
+        trust_blocks = "\n\n".join(
+            f'[projects.{json.dumps(path_str, ensure_ascii=False)}]\ntrust_level = "trusted"'
+            for path_str in router_project_trust_paths(router_cwd)
+        )
         blocks.append(
-            "=== 1. 全局挂载 MCP（可选，二选一：codex mcp add 或追加 ~/.codex/config.toml）===\n"
-            "# 方式 A：一行官方 CLI 写入全局 MCP 配置：\n"
-            f"codex mcp add codex_router --env PYTHONPATH={src_dir} "
-            f"--env CODEX_ROUTER_DB_PATH={config.db_path} "
-            f"--env CODEX_ROUTER_APP_SERVER_SOCK={config.app_server_sock} "
-            f"{host_cli_flag}"
-            f"-- {py_bin} -m codex_router mcp\n\n"
-            "# 方式 B：手动追加到 ~/.codex/config.toml：\n"
+            "=== 1. Router 专属项目级 MCP 隔离配置（推荐直接执行 `codex-router install` 自动维护）===\n"
+            "# 注意：请勿把 [mcp_servers.codex_router] 写入全局 ~/.codex/config.toml，\n"
+            "# 否则本机所有普通会话与子代理都会暴露 schedules_control / session_dispatch 等控制面工具。\n\n"
+            f"# (a) 写入 Router 专属项目配置 {proj_cfg_path}：\n"
             "[mcp_servers.codex_router]\n"
             f'command = "{py_bin}"\n'
             'args = ["-m", "codex_router", "mcp"]\n'
-            f'env = {{ PYTHONPATH = "{src_dir}", CODEX_ROUTER_DB_PATH = "{config.db_path}", CODEX_ROUTER_APP_SERVER_SOCK = "{config.app_server_sock}"{host_toml_entry} }}\n'
-            "# 提示：如果直接运行 `codex-router init-router`（默认开启 --attach-mcp），\n"
-            "# 会通过线程级 config 自动为 Codex Router 会话挂载上述 MCP，无需改动全局 config.toml。\n"
-            "# 若通过 Remote SSH 桌面端连接本机，只需给 daemon/init-router 传 --thread-host-id remote-ssh-discovered:<host> 即可自动持久同步深链。"
+            f'env = {{ PYTHONPATH = "{src_dir}", CODEX_ROUTER_CWD = "{router_cwd.resolve()}", CODEX_ROUTER_DB_PATH = "{config.db_path}", CODEX_ROUTER_APP_SERVER_SOCK = "{config.app_server_sock}"{host_toml_entry} }}\n\n'
+            f"# (b) 在 {default_codex_user_config_path()} 中信任 Router 目录（并确保全局无 [mcp_servers.codex_router]）：\n"
+            f"{trust_blocks}\n\n"
+            "# 一键自动完成上述全部配置并初始化 Router 会话：\n"
+            f"codex-router install"
+            + (f" --thread-host-id {host_id}" if host_id else "")
         )
 
     if section in ("all", "plugin"):
@@ -404,8 +487,8 @@ def _render_setup_guide(config: RouterConfig, section: str) -> str:
         host_arg = f" --thread-host-id {host_id}" if host_id else ""
         blocks.append(
             "=== 3. 初始化单一 Router 会话并启动常驻状态维护 Daemon ===\n"
-            f"# (a) 创建并置顶唯一的 Codex Router 会话（自动锁定 approvalPolicy=on-request + 附挂 MCP）：\n"
-            f"PYTHONPATH={src_dir} {py_bin} -m codex_router init-router{host_arg}\n\n"
+            f"# (a) 安装 Router 专属隔离配置并初始化置顶唯一的 Codex Router 会话：\n"
+            f"PYTHONPATH={src_dir} {py_bin} -m codex_router install{host_arg}\n\n"
             f"# (b) 启动常驻 Daemon（全机广播驱动 + 15s 只读对账 + 轻量摘要 + 空闲主动推送）：\n"
             f"PYTHONPATH={src_dir} {py_bin} -m codex_router daemon --interval 15{host_arg}"
         )
@@ -520,27 +603,153 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "mcp":
-        server = RouterMcpServer(config)
+        enforce_cwd = config.mcp_restrict_to_router_cwd and not bool(args.allow_any_cwd)
+        server = RouterMcpServer(config, enforce_router_cwd=enforce_cwd)
         server.serve_forever()
+        return 0
+
+    if args.command == "install":
+        config.router_session_name = args.name
+        config.router_section_name = args.name
+        router_cwd = (args.cwd or config.router_cwd).expanduser()
+        config.router_cwd = router_cwd
+        store = RouterStore(config.db_path)
+        resolved_host_id = sync_thread_link_host_id(config, store)
+        if resolved_host_id and config.thread_link_host_id is None:
+            # 复用已持久化在 SQLite 中的 Remote SSH hostId，写入项目级 MCP 环境变量
+            config.thread_link_host_id = resolved_host_id
+        store.set_meta("router_cwd", str(router_cwd.resolve()))
+
+        install_res = install_router_workspace_config(
+            config,
+            router_cwd=router_cwd,
+            user_config_path=args.codex_config,
+            prune_global_mcp=not bool(args.no_prune_global_mcp),
+        )
+        reload_info: dict[str, Any] = {"reloaded": False, "skipped": bool(args.no_reload)}
+        router_res: Optional[dict[str, Any]] = None
+
+        need_app_server = (not bool(args.no_reload)) or (not bool(args.config_only))
+        if need_app_server:
+            client = AppServerClient(
+                sock_path=config.app_server_sock,
+                client_name="codex-router-install",
+            )
+            try:
+                client.connect()
+                if not args.no_reload:
+                    try:
+                        client.request("config/mcpServer/reload", None, timeout=20.0)
+                        reload_info = {"reloaded": True, "skipped": False}
+                        store.set_meta(
+                            "mcp_code_fingerprint",
+                            str(install_res["mcp_code_fingerprint"]),
+                        )
+                    except RpcError as exc:
+                        reload_info = {
+                            "reloaded": False,
+                            "skipped": False,
+                            "warning": str(exc),
+                        }
+                if not args.config_only:
+                    manager = RouterSessionManager(client, store, config)
+                    # 已由项目级 .codex/config.toml 接管 MCP，不再叠加线程级 override，保证单一配置真相
+                    router_res = manager.ensure_router_session(
+                        force_recreate=bool(args.force_recreate),
+                        pin_section=not args.no_pin,
+                        attach_mcp=False,
+                        cwd_override=router_cwd,
+                    )
+            except Exception as exc:
+                if args.config_only:
+                    reload_info = {
+                        "reloaded": False,
+                        "skipped": False,
+                        "warning": f"未连接到运行中的 app-server（配置已落盘，重启 Codex 后自动生效）: {exc}",
+                    }
+                else:
+                    raise
+            finally:
+                client.close()
+
+        output_payload: dict[str, Any] = {
+            "install": install_res,
+            "mcp_reload": reload_info,
+            "router": router_res,
+        }
+        if args.as_json:
+            print(json.dumps(output_payload, ensure_ascii=False, indent=2))
+        else:
+            pruned_note = "已清理全局残留 [mcp_servers.codex_router]" if install_res["pruned_global_mcp"] else "全局 config.toml 无需清理"
+            reload_note = (
+                "已刷新 app-server MCP"
+                if reload_info.get("reloaded")
+                else (reload_info.get("warning") or "已跳过 MCP 刷新")
+            )
+            print(
+                f"Router 专属隔离配置已就绪：{install_res['project_config_path']} | "
+                f"{pruned_note} | {reload_note}"
+            )
+            if router_res is not None:
+                state_label = (
+                    "已自愈重建"
+                    if router_res.get("healed")
+                    else ("已创建" if router_res.get("created") else "已复用现有单实例")
+                )
+                pin_label = (
+                    f"已置顶到分组「{router_res['section']['section_name']}」"
+                    if (router_res.get("section") or {}).get("pinned")
+                    else "未置顶分组（仅按名称展示）"
+                )
+                print(
+                    f"Codex Router {state_label}：{router_res['name']} ({router_res['short_id']}) | "
+                    f"thread_id={router_res['thread_id']} | {pin_label}"
+                )
         return 0
 
     if args.command == "init-router":
         config.router_session_name = args.name
         config.router_section_name = args.name
+        router_cwd = (args.cwd or config.router_cwd).expanduser()
+        config.router_cwd = router_cwd
         store = RouterStore(config.db_path)
+        resolved_host_id = sync_thread_link_host_id(config, store)
+        if resolved_host_id and config.thread_link_host_id is None:
+            config.thread_link_host_id = resolved_host_id
+        install_res: Optional[dict[str, Any]] = None
+        if not args.no_manage_config:
+            install_res = install_router_workspace_config(
+                config,
+                router_cwd=router_cwd,
+                user_config_path=args.codex_config,
+                prune_global_mcp=True,
+            )
         client = AppServerClient(
             sock_path=config.app_server_sock,
             client_name="codex-router-init",
         )
         try:
             client.connect()
+            if install_res is not None:
+                try:
+                    client.request("config/mcpServer/reload", None, timeout=20.0)
+                    store.set_meta(
+                        "mcp_code_fingerprint",
+                        str(install_res["mcp_code_fingerprint"]),
+                    )
+                except RpcError as exc:
+                    logging.getLogger(__name__).warning(
+                        "初始化后刷新 app-server MCP 失败，温和忽略: %s", exc
+                    )
             manager = RouterSessionManager(client, store, config)
             result = manager.ensure_router_session(
                 force_recreate=bool(args.force_recreate),
                 pin_section=not args.no_pin,
-                attach_mcp=not args.no_attach_mcp,
-                cwd_override=args.cwd,
+                attach_mcp=False if install_res is not None else (not args.no_attach_mcp),
+                cwd_override=router_cwd,
             )
+            if install_res is not None:
+                result["install"] = install_res
         finally:
             client.close()
         if args.as_json:

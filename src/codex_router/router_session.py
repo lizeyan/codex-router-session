@@ -13,14 +13,25 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 回退
+    tomllib = None
 
 from codex_router.app_server import RpcError
-from codex_router.config import RouterConfig, sync_thread_link_host_id
+from codex_router.config import (
+    RouterConfig,
+    default_codex_user_config_path,
+    sync_thread_link_host_id,
+)
 from codex_router.store import RouterStore
 
 LOGGER = logging.getLogger(__name__)
@@ -131,6 +142,7 @@ DEFAULT_KEEP_PLUGIN_IDS: tuple[str, ...] = (
 # app-server 托管的 MCP 服务名与版本戳环境变量键（仅靠 bare reload 不会重启配置未变的常驻子进程）
 MCP_SERVER_NAME = "codex_router"
 MCP_REV_ENV_KEY = "CODEX_ROUTER_MCP_REV"
+BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def ensure_router_workspace_agents_md(router_cwd: Path) -> Path:
@@ -175,6 +187,421 @@ def mcp_code_fingerprint(package_dir: Optional[Path] = None) -> str:
     return digest.hexdigest()[:16]
 
 
+def _strip_toml_inline_comment(line: str) -> str:
+    """剥离单行 TOML 表头尾部注释，保留引号内部的 `#` 字符。"""
+    in_basic = False
+    in_literal = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_basic:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_basic = False
+            continue
+        if in_literal:
+            if ch == "'":
+                in_literal = False
+            continue
+        if ch == '"':
+            in_basic = True
+        elif ch == "'":
+            in_literal = True
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _split_toml_dotted_keys(expr: str) -> Optional[tuple[str, ...]]:
+    """解析 TOML 表头括号内的点分键路径（支持带双引号/单引号的路径段，如 projects.\"/a/b\"）。"""
+    keys: list[str] = []
+    length = len(expr)
+    pos = 0
+    while pos < length:
+        while pos < length and expr[pos].isspace():
+            pos += 1
+        if pos >= length:
+            return None
+        ch = expr[pos]
+        if ch == '"':
+            end = pos + 1
+            escaped = False
+            while end < length:
+                cur = expr[end]
+                if escaped:
+                    escaped = False
+                elif cur == "\\":
+                    escaped = True
+                elif cur == '"':
+                    break
+                end += 1
+            if end >= length:
+                return None
+            try:
+                keys.append(str(json.loads(expr[pos : end + 1])))
+            except ValueError:
+                return None
+            pos = end + 1
+        elif ch == "'":
+            end = expr.find("'", pos + 1)
+            if end < 0:
+                return None
+            keys.append(expr[pos + 1 : end])
+            pos = end + 1
+        else:
+            start = pos
+            while pos < length and expr[pos] not in ". \t":
+                pos += 1
+            token = expr[start:pos]
+            if not token:
+                return None
+            keys.append(token)
+        while pos < length and expr[pos].isspace():
+            pos += 1
+        if pos < length:
+            if expr[pos] != ".":
+                return None
+            pos += 1
+    return tuple(keys) if keys else None
+
+
+def _parse_toml_table_header(line: str) -> Optional[tuple[bool, tuple[str, ...]]]:
+    """识别 TOML `[table]` 与 `[[array_table]]` 头部行，返回 `(is_array, key_path)`。"""
+    cleaned = _strip_toml_inline_comment(line).strip()
+    if not cleaned.startswith("["):
+        return None
+    if cleaned.startswith("[[") and cleaned.endswith("]]"):
+        keys = _split_toml_dotted_keys(cleaned[2:-2].strip())
+        return (True, keys) if keys is not None else None
+    if cleaned.endswith("]") and not cleaned.startswith("[["):
+        keys = _split_toml_dotted_keys(cleaned[1:-1].strip())
+        return (False, keys) if keys is not None else None
+    return None
+
+
+def _format_toml_key(key: str) -> str:
+    """按 TOML 语法格式化单个键名（合法裸键直接输出，含斜杠或空格时使用基本字符串引号）。"""
+    if BARE_TOML_KEY_RE.match(key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
+def _validate_toml_text(content: str, *, context_label: str) -> None:
+    """落盘前使用标准库 tomllib 校验生成结果合法，杜绝损坏用户 config.toml。"""
+    if tomllib is None or not content.strip():
+        return
+    try:
+        tomllib.loads(content)
+    except Exception as exc:
+        raise ValueError(f"生成的 TOML 配置非法（{context_label}）: {exc}") from exc
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """以同目录临时文件 + 原子替换写入文本，避免并发读取时看到半写文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def remove_toml_table_prefix(
+    content: str, prefix: tuple[str, ...]
+) -> tuple[str, bool]:
+    """从 TOML 文本中精准移除指定前缀表及其子表，完整保留其余节与注释。"""
+    lines = content.splitlines(keepends=True)
+    kept: list[str] = []
+    skipping = False
+    removed = False
+    prefix_len = len(prefix)
+
+    for line in lines:
+        header = _parse_toml_table_header(line)
+        if header is not None:
+            is_array, key_path = header
+            if not is_array and key_path[:prefix_len] == prefix:
+                skipping = True
+                removed = True
+                continue
+            skipping = False
+        if skipping:
+            continue
+        kept.append(line)
+
+    if not removed:
+        return content, False
+
+    # 折叠移除段落后残留的多余连续空行，保持配置文件排版整洁
+    normalized = re.sub(r"\n{3,}", "\n\n", "".join(kept)).lstrip("\n")
+    if normalized and not normalized.endswith("\n"):
+        normalized += "\n"
+    return normalized, True
+
+
+def upsert_trusted_project_paths(
+    content: str, project_paths: Sequence[str]
+) -> tuple[str, list[str]]:
+    """确保指定目录均在 TOML 的 `[projects."<path>"]` 下声明 `trust_level = "trusted"`。"""
+    lines = content.splitlines(keepends=True)
+    added_or_updated: list[str] = []
+    existing_sections: dict[str, tuple[int, int]] = {}
+
+    # 扫描所有顶层 `[projects."<path>"]` 段落的起止行区间
+    section_starts: list[tuple[int, Optional[str]]] = []
+    for idx, line in enumerate(lines):
+        header = _parse_toml_table_header(line)
+        if header is not None:
+            is_array, key_path = header
+            proj_key = (
+                key_path[1]
+                if (not is_array and len(key_path) == 2 and key_path[0] == "projects")
+                else None
+            )
+            section_starts.append((idx, proj_key))
+
+    for pos, (start_idx, proj_key) in enumerate(section_starts):
+        if proj_key is None:
+            continue
+        end_idx = (
+            section_starts[pos + 1][0] if pos + 1 < len(section_starts) else len(lines)
+        )
+        existing_sections[proj_key] = (start_idx, end_idx)
+
+    trust_line_re = re.compile(r"^\s*trust_level\s*=\s*(.+?)\s*(?:#.*)?$")
+    to_append: list[str] = []
+    # 先处理已存在但 trust_level 缺失或非 trusted 的段落（从后向前改，保持行号稳定）
+    in_place_updates: list[tuple[int, int, str]] = []
+    for raw_path in project_paths:
+        path_str = str(raw_path).strip()
+        if not path_str:
+            continue
+        if path_str in existing_sections:
+            start_idx, end_idx = existing_sections[path_str]
+            found_line_idx: Optional[int] = None
+            already_trusted = False
+            for line_idx in range(start_idx + 1, end_idx):
+                matched = trust_line_re.match(lines[line_idx])
+                if matched:
+                    found_line_idx = line_idx
+                    val_token = matched.group(1).strip()
+                    already_trusted = val_token in ('"trusted"', "'trusted'")
+                    break
+            if already_trusted:
+                continue
+            if found_line_idx is not None:
+                in_place_updates.append((found_line_idx, found_line_idx + 1, 'trust_level = "trusted"\n'))
+            else:
+                in_place_updates.append((start_idx + 1, start_idx + 1, 'trust_level = "trusted"\n'))
+            added_or_updated.append(path_str)
+        else:
+            to_append.append(path_str)
+            added_or_updated.append(path_str)
+
+    for start_idx, end_idx, replacement in sorted(in_place_updates, reverse=True):
+        lines[start_idx:end_idx] = [replacement]
+
+    result = "".join(lines)
+    if to_append:
+        if result and not result.endswith("\n"):
+            result += "\n"
+        if result and not result.endswith("\n\n"):
+            result += "\n"
+        blocks = [
+            f'[projects.{json.dumps(path_str, ensure_ascii=False)}]\ntrust_level = "trusted"\n'
+            for path_str in to_append
+        ]
+        result += "\n".join(blocks)
+    return result, added_or_updated
+
+
+def router_project_config_path(router_cwd: Path) -> Path:
+    """返回 Router 专属工作目录下的项目级 Codex 配置文件路径（<router_cwd>/.codex/config.toml）。"""
+    return Path(router_cwd).expanduser() / ".codex" / "config.toml"
+
+
+def router_project_trust_paths(router_cwd: Path) -> list[str]:
+    """返回需要标记为 trusted 的 Router 目录路径列表（自动兼顾软链接路径与规范化真实路径）。"""
+    expanded = Path(router_cwd).expanduser()
+    resolved = expanded.resolve()
+    paths: list[str] = []
+    for candidate in (str(resolved), str(expanded)):
+        if candidate not in paths:
+            paths.append(candidate)
+    return paths
+
+
+def build_router_mcp_server_entry(
+    config: RouterConfig,
+    *,
+    router_cwd: Optional[Path] = None,
+    python_executable: Optional[str] = None,
+    package_src_dir: Optional[Path] = None,
+    code_fingerprint: Optional[str] = None,
+) -> dict[str, Any]:
+    """构造标准的 codex_router stdio MCP 配置字典（同时用于项目级 .codex/config.toml 与线程级配置）。"""
+    py_bin = python_executable or sys.executable
+    src_dir = package_src_dir or Path(__file__).resolve().parents[1]
+    resolved_cwd = Path(router_cwd or config.router_cwd).expanduser().resolve()
+    env_map: dict[str, str] = {
+        "CODEX_ROUTER_APP_SERVER_SOCK": config.app_server_sock,
+        "CODEX_ROUTER_CWD": str(resolved_cwd),
+        "CODEX_ROUTER_DB_PATH": str(config.db_path),
+    }
+    if config.thread_link_host_id and config.thread_link_host_id.strip():
+        env_map["CODEX_ROUTER_THREAD_HOST_ID"] = config.thread_link_host_id.strip()
+    if not config.enable_interactive_cards:
+        env_map["CODEX_ROUTER_ENABLE_CARDS"] = "0"
+    if config.cards_output_dir is not None:
+        env_map["CODEX_ROUTER_CARDS_DIR"] = str(config.cards_output_dir)
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    src_dir_str = str(src_dir)
+    if src_dir.exists():
+        env_map["PYTHONPATH"] = (
+            f"{src_dir_str}:{existing_pythonpath}"
+            if existing_pythonpath
+            else src_dir_str
+        )
+    if code_fingerprint:
+        env_map[MCP_REV_ENV_KEY] = code_fingerprint
+    return {
+        "command": py_bin,
+        "args": ["-m", "codex_router", "mcp"],
+        "env": env_map,
+    }
+
+
+def _render_router_mcp_toml_block(entry: dict[str, Any]) -> str:
+    """将 codex_router MCP 配置字典序列化为规范可读的 TOML 片段。"""
+    args_toml = ", ".join(json.dumps(str(arg), ensure_ascii=False) for arg in entry["args"])
+    lines = [
+        f"[mcp_servers.{MCP_SERVER_NAME}]",
+        f"command = {json.dumps(str(entry['command']), ensure_ascii=False)}",
+        f"args = [{args_toml}]",
+        "",
+        f"[mcp_servers.{MCP_SERVER_NAME}.env]",
+    ]
+    env_map = entry.get("env") or {}
+    for key in sorted(env_map.keys()):
+        lines.append(
+            f"{_format_toml_key(str(key))} = {json.dumps(str(env_map[key]), ensure_ascii=False)}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def ensure_router_workspace_mcp_config(
+    config: RouterConfig,
+    router_cwd: Optional[Path] = None,
+    *,
+    python_executable: Optional[str] = None,
+    package_src_dir: Optional[Path] = None,
+    code_fingerprint: Optional[str] = None,
+) -> Path:
+    """在 <router_cwd>/.codex/config.toml 落盘仅对 Router 生效的 MCP 配置，避免污染普通会话。"""
+    target_cwd = Path(router_cwd or config.router_cwd).expanduser()
+    cfg_path = router_project_config_path(target_cwd)
+    fp = code_fingerprint or mcp_code_fingerprint()
+    entry = build_router_mcp_server_entry(
+        config,
+        router_cwd=target_cwd,
+        python_executable=python_executable,
+        package_src_dir=package_src_dir,
+        code_fingerprint=fp,
+    )
+    _write_router_mcp_entry_to_toml(cfg_path, entry)
+    return cfg_path
+
+
+def _write_router_mcp_entry_to_toml(cfg_path: Path, entry: dict[str, Any]) -> bool:
+    """在指定 TOML 文件中原地幂等更新 `[mcp_servers.codex_router]` 节并保留其余配置与注释。"""
+    rendered_block = _render_router_mcp_toml_block(entry)
+    existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+    base_text, _ = remove_toml_table_prefix(existing, ("mcp_servers", MCP_SERVER_NAME))
+    if base_text.strip():
+        has_non_comment = any(
+            line.strip() and not line.lstrip().startswith("#")
+            for line in base_text.splitlines()
+        )
+        separator = "\n\n" if has_non_comment else "\n"
+        new_text = base_text.rstrip("\n") + separator + rendered_block
+    else:
+        new_text = (
+            "# 由 codex-router install 自动维护：仅对 Codex Router 专属工作目录生效，不对普通会话暴露。\n"
+            + rendered_block
+        )
+
+    _validate_toml_text(new_text, context_label=str(cfg_path))
+    if not cfg_path.exists() or existing != new_text:
+        _atomic_write_text(cfg_path, new_text)
+        return True
+    return False
+
+
+def ensure_router_user_config_isolation(
+    router_cwd: Path,
+    *,
+    user_config_path: Optional[Path] = None,
+    prune_global_mcp: bool = True,
+) -> dict[str, Any]:
+    """在用户全局 config.toml 中信任 Router 目录，并按需移除旧版全局 `[mcp_servers.codex_router]`。"""
+    cfg_path = Path(user_config_path or default_codex_user_config_path()).expanduser()
+    existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+    updated = existing
+    pruned_global = False
+    if prune_global_mcp:
+        updated, pruned_global = remove_toml_table_prefix(
+            updated, ("mcp_servers", MCP_SERVER_NAME)
+        )
+    trust_paths = router_project_trust_paths(router_cwd)
+    updated, added_trusted = upsert_trusted_project_paths(updated, trust_paths)
+    changed = (not cfg_path.exists()) or (updated != existing)
+    if changed:
+        _validate_toml_text(updated, context_label=str(cfg_path))
+        _atomic_write_text(cfg_path, updated)
+    return {
+        "user_config_path": str(cfg_path),
+        "changed": changed,
+        "pruned_global_mcp": pruned_global,
+        "trusted_projects": trust_paths,
+        "added_trusted_projects": added_trusted,
+    }
+
+
+def install_router_workspace_config(
+    config: RouterConfig,
+    *,
+    router_cwd: Optional[Path] = None,
+    user_config_path: Optional[Path] = None,
+    prune_global_mcp: bool = True,
+    python_executable: Optional[str] = None,
+    package_src_dir: Optional[Path] = None,
+    code_fingerprint: Optional[str] = None,
+) -> dict[str, Any]:
+    """一键幂等维护 Router 工作区隔离配置（AGENTS.md + 项目级 MCP + 信任项 + 清理全局残留）。"""
+    target_cwd = Path(router_cwd or config.router_cwd).expanduser()
+    fp = code_fingerprint or mcp_code_fingerprint()
+    agents_path = ensure_router_workspace_agents_md(target_cwd)
+    project_cfg_path = ensure_router_workspace_mcp_config(
+        config,
+        router_cwd=target_cwd,
+        python_executable=python_executable,
+        package_src_dir=package_src_dir,
+        code_fingerprint=fp,
+    )
+    user_res = ensure_router_user_config_isolation(
+        target_cwd,
+        user_config_path=user_config_path,
+        prune_global_mcp=prune_global_mcp,
+    )
+    return {
+        "router_cwd": str(target_cwd.resolve()),
+        "agents_md_path": str(agents_path),
+        "project_config_path": str(project_cfg_path),
+        "mcp_code_fingerprint": fp,
+        **user_res,
+    }
+
+
 def build_router_hot_sync_developer_message() -> str:
     """构造经 thread/inject_items 热注入的 developer 指令，覆盖已加载旧会话的过时提示与历史输出惯性。"""
     return (
@@ -196,30 +623,15 @@ def build_router_mcp_thread_config(
     package_src_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """构造写入 thread/start.config 的线程级 MCP 挂载配置，使新 Router 会话开箱即用。"""
-    py_bin = python_executable or sys.executable
-    src_dir = package_src_dir or Path(__file__).resolve().parents[1]
-    env_map: dict[str, str] = {
-        "CODEX_ROUTER_DB_PATH": str(config.db_path),
-        "CODEX_ROUTER_APP_SERVER_SOCK": config.app_server_sock,
-    }
-    if config.thread_link_host_id and config.thread_link_host_id.strip():
-        env_map["CODEX_ROUTER_THREAD_HOST_ID"] = config.thread_link_host_id.strip()
-    if not config.enable_interactive_cards:
-        env_map["CODEX_ROUTER_ENABLE_CARDS"] = "0"
-    if config.cards_output_dir is not None:
-        env_map["CODEX_ROUTER_CARDS_DIR"] = str(config.cards_output_dir)
-    existing_pythonpath = os.environ.get("PYTHONPATH", "")
-    src_dir_str = str(src_dir)
-    if src_dir.exists():
-        env_map["PYTHONPATH"] = (
-            f"{src_dir_str}:{existing_pythonpath}"
-            if existing_pythonpath
-            else src_dir_str
-        )
+    entry = build_router_mcp_server_entry(
+        config,
+        python_executable=python_executable,
+        package_src_dir=package_src_dir,
+    )
     return {
-        "mcp_servers.codex_router.command": py_bin,
-        "mcp_servers.codex_router.args": ["-m", "codex_router", "mcp"],
-        "mcp_servers.codex_router.env": env_map,
+        "mcp_servers.codex_router.command": entry["command"],
+        "mcp_servers.codex_router.args": entry["args"],
+        "mcp_servers.codex_router.env": entry["env"],
     }
 
 
@@ -393,29 +805,69 @@ class RouterSessionManager:
 
         config_updated = False
         try:
-            cfg_resp = self._client.request("config/read", {}, timeout=10.0)
+            router_cwd_str = str(self._config.router_cwd.expanduser())
+            cfg_resp = self._client.request(
+                "config/read",
+                {"cwd": router_cwd_str, "includeLayers": True},
+                timeout=10.0,
+            )
             mcp_servers = ((cfg_resp or {}).get("config") or {}).get("mcp_servers") or {}
             entry = mcp_servers.get(MCP_SERVER_NAME)
             if isinstance(entry, dict) and entry.get("command"):
+                # 识别 codex_router 所在配置层：app-server 的 config/batchWrite 仅允许写全局用户配置
+                # （写项目层会返回 configLayerReadonly），因此项目级配置必须直接原子写盘再 reload。
+                project_cfg_path: Optional[Path] = None
+                for layer in (cfg_resp or {}).get("layers") or []:
+                    if not isinstance(layer, dict) or layer.get("disabledReason"):
+                        continue
+                    layer_mcp = (
+                        ((layer.get("config") or {}).get("mcp_servers") or {}).get(
+                            MCP_SERVER_NAME
+                        )
+                    )
+                    if isinstance(layer_mcp, dict) and layer_mcp.get("command"):
+                        layer_name = layer.get("name") or {}
+                        if (
+                            layer_name.get("type") == "project"
+                            and layer_name.get("dotCodexFolder")
+                        ):
+                            project_cfg_path = (
+                                Path(str(layer_name["dotCodexFolder"])) / "config.toml"
+                            )
+                        break
                 current_rev = str((entry.get("env") or {}).get(MCP_REV_ENV_KEY) or "")
                 if current_rev != target_fp:
-                    self._client.request(
-                        "config/batchWrite",
-                        {
-                            "edits": [
-                                {
-                                    "keyPath": f"mcp_servers.{MCP_SERVER_NAME}.env.{MCP_REV_ENV_KEY}",
-                                    "value": target_fp,
-                                    "mergeStrategy": "replace",
-                                }
-                            ],
-                            "reloadUserConfig": True,
-                        },
-                        timeout=15.0,
-                    )
+                    if project_cfg_path is not None:
+                        updated_env = {
+                            str(k): str(v)
+                            for k, v in (entry.get("env") or {}).items()
+                            if v is not None
+                        }
+                        updated_env[MCP_REV_ENV_KEY] = target_fp
+                        updated_entry = {
+                            "command": str(entry["command"]),
+                            "args": [str(arg) for arg in (entry.get("args") or [])],
+                            "env": updated_env,
+                        }
+                        _write_router_mcp_entry_to_toml(project_cfg_path, updated_entry)
+                    else:
+                        self._client.request(
+                            "config/batchWrite",
+                            {
+                                "edits": [
+                                    {
+                                        "keyPath": f"mcp_servers.{MCP_SERVER_NAME}.env.{MCP_REV_ENV_KEY}",
+                                        "value": target_fp,
+                                        "mergeStrategy": "replace",
+                                    }
+                                ],
+                                "reloadUserConfig": True,
+                            },
+                            timeout=15.0,
+                        )
                     config_updated = True
             self._client.request("config/mcpServer/reload", None, timeout=20.0)
-        except RpcError as exc:
+        except (RpcError, OSError, ValueError) as exc:
             LOGGER.warning("自动刷新 codex_router MCP 失败，温和降级: %s", exc)
             return {
                 "reloaded": False,
@@ -661,6 +1113,7 @@ class RouterSessionManager:
         sync_thread_link_host_id(self._config, self._store)
         router_cwd = Path(cwd_override or self._config.router_cwd).expanduser()
         agents_md_path = ensure_router_workspace_agents_md(router_cwd)
+        self._store.set_meta("router_cwd", str(router_cwd.resolve()))
 
         current = self.inspect_bound_router()
         if current["exists"] and not force_recreate:

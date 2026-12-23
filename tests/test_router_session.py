@@ -23,11 +23,13 @@ class FakeRouterLifecycleClient:
         section_supported: bool = True,
         inject_supported: bool = True,
         mcp_config_entry: dict[str, Any] | None = None,
+        mcp_config_layers: list[dict[str, Any]] | None = None,
         fail_mcp_reload_rpc: bool = False,
     ) -> None:
         self.section_supported = section_supported
         self.inject_supported = inject_supported
         self.mcp_config_entry = mcp_config_entry
+        self.mcp_config_layers = mcp_config_layers
         self.fail_mcp_reload_rpc = fail_mcp_reload_rpc
         self.threads: dict[str, dict[str, Any]] = {}
         self.sections: list[dict[str, Any]] = []
@@ -107,7 +109,10 @@ class FakeRouterLifecycleClient:
             mcp_servers: dict[str, Any] = {}
             if self.mcp_config_entry is not None:
                 mcp_servers["codex_router"] = dict(self.mcp_config_entry)
-            return {"config": {"mcp_servers": mcp_servers}}
+            resp: dict[str, Any] = {"config": {"mcp_servers": mcp_servers}}
+            if self.mcp_config_layers is not None:
+                resp["layers"] = self.mcp_config_layers
+            return resp
         if method == "config/batchWrite":
             if self.fail_mcp_reload_rpc:
                 raise RpcError(method, {"code": -32601, "message": "Method not found"})
@@ -486,6 +491,177 @@ class RouterSessionManagerTest(unittest.TestCase):
         self.assertFalse(err_res["reloaded"])
         self.assertEqual(err_res["reason"], "rpc_error")
         self.assertEqual(self.store.get_meta("mcp_code_fingerprint"), "fp_plugin_only_01")
+
+    def test_install_router_workspace_config_isolates_project_mcp_and_prunes_global(self) -> None:
+        """安装配置维护应落盘项目级 .codex/config.toml、添加信任项并清理全局残留 codex_router MCP。"""
+        import tomllib
+
+        from codex_router.router_session import install_router_workspace_config
+
+        router_dir = self.tmp_root / "router_ws"
+        user_cfg_path = self.tmp_root / "user_config.toml"
+        user_cfg_path.write_text(
+            '# 用户自定义注释\n'
+            'model = "gpt-6-sol"\n\n'
+            '[projects."/tmp/other"]\n'
+            'trust_level = "trusted"\n\n'
+            '[mcp_servers.botmux]\n'
+            'command = "/usr/local/bin/botmux"\n\n'
+            '[mcp_servers.codex_router]\n'
+            'command = "/old/python"\n'
+            'args = ["-m", "codex_router", "mcp"]\n\n'
+            '[mcp_servers.codex_router.env]\n'
+            'CODEX_ROUTER_DB_PATH = "/old/state.sqlite"\n'
+            'CODEX_ROUTER_MCP_REV = "oldrev"\n\n'
+            '[mcp_servers.faultscout]\n'
+            'url = "https://example.invalid/mcp"\n',
+            encoding="utf-8",
+        )
+        cfg = RouterConfig(
+            db_path=router_dir / "state.sqlite",
+            router_cwd=router_dir,
+            thread_link_host_id="remote-ssh-discovered:devbox",
+        )
+        res1 = install_router_workspace_config(
+            cfg,
+            router_cwd=router_dir,
+            user_config_path=user_cfg_path,
+            prune_global_mcp=True,
+            python_executable="/usr/bin/python3",
+            code_fingerprint="fp_isolated_0001",
+        )
+
+        self.assertTrue(res1["pruned_global_mcp"])
+        self.assertTrue(Path(res1["agents_md_path"]).exists())
+        proj_cfg_path = Path(res1["project_config_path"])
+        self.assertEqual(proj_cfg_path, router_dir / ".codex" / "config.toml")
+        self.assertTrue(proj_cfg_path.exists())
+
+        proj_data = tomllib.loads(proj_cfg_path.read_text(encoding="utf-8"))
+        proj_entry = proj_data["mcp_servers"]["codex_router"]
+        self.assertEqual(proj_entry["command"], "/usr/bin/python3")
+        self.assertEqual(proj_entry["args"], ["-m", "codex_router", "mcp"])
+        self.assertEqual(proj_entry["env"]["CODEX_ROUTER_CWD"], str(router_dir.resolve()))
+        self.assertEqual(proj_entry["env"]["CODEX_ROUTER_MCP_REV"], "fp_isolated_0001")
+        self.assertEqual(
+            proj_entry["env"]["CODEX_ROUTER_THREAD_HOST_ID"],
+            "remote-ssh-discovered:devbox",
+        )
+
+        user_text = user_cfg_path.read_text(encoding="utf-8")
+        self.assertIn("# 用户自定义注释", user_text)
+        user_data = tomllib.loads(user_text)
+        self.assertNotIn("codex_router", user_data.get("mcp_servers", {}))
+        self.assertIn("botmux", user_data.get("mcp_servers", {}))
+        self.assertIn("faultscout", user_data.get("mcp_servers", {}))
+        self.assertEqual(
+            user_data["projects"][str(router_dir.resolve())]["trust_level"],
+            "trusted",
+        )
+
+        # 重复运行必须幂等，不重复追加信任表也不破坏文件
+        res2 = install_router_workspace_config(
+            cfg,
+            router_cwd=router_dir,
+            user_config_path=user_cfg_path,
+            prune_global_mcp=True,
+            python_executable="/usr/bin/python3",
+            code_fingerprint="fp_isolated_0001",
+        )
+        self.assertFalse(res2["pruned_global_mcp"])
+        self.assertEqual(res2["added_trusted_projects"], [])
+        self.assertEqual(user_cfg_path.read_text(encoding="utf-8"), user_text)
+
+    def test_sync_mcp_server_writes_rev_to_project_config_layer_not_global(self) -> None:
+        """codex_router 来自项目级 .codex/config.toml 时，应直接原子写回项目文件而非调 config/batchWrite（app-server 禁止写项目层）。"""
+        import tomllib
+
+        router_dir = self.tmp_root / "router_ws_sync"
+        dot_codex = router_dir / ".codex"
+        dot_codex.mkdir(parents=True, exist_ok=True)
+        proj_cfg_file = dot_codex / "config.toml"
+        proj_cfg_file.write_text(
+            '# 保留项目注释\n'
+            '[custom_section]\n'
+            'flag = true\n\n'
+            '[mcp_servers.codex_router]\ncommand = "/usr/bin/python3"\n',
+            encoding="utf-8",
+        )
+
+        entry = {
+            "command": "/usr/bin/python3",
+            "args": ["-m", "codex_router", "mcp"],
+            "env": {
+                "CODEX_ROUTER_CWD": str(router_dir.resolve()),
+                "CODEX_ROUTER_MCP_REV": "old-rev-project",
+                "CUSTOM_KEEP": "yes",
+            },
+        }
+        fake_client = FakeRouterLifecycleClient(
+            mcp_config_entry=entry,
+            mcp_config_layers=[
+                {
+                    "name": {"type": "project", "dotCodexFolder": str(dot_codex)},
+                    "disabledReason": None,
+                    "config": {"mcp_servers": {"codex_router": entry}},
+                },
+                {
+                    "name": {"type": "user", "file": str(self.tmp_root / "global.toml")},
+                    "disabledReason": None,
+                    "config": {"mcp_servers": {}},
+                },
+            ],
+        )
+        cfg = RouterConfig(db_path=self.db_path, router_cwd=router_dir)
+        manager = RouterSessionManager(fake_client, self.store, cfg)
+        res = manager.sync_mcp_server_if_needed(None, fingerprint="fp_proj_99887766")
+        self.assertTrue(res["reloaded"])
+        self.assertTrue(res["config_updated"])
+
+        read_call = next(p for m, p in fake_client.calls if m == "config/read")
+        self.assertEqual(read_call.get("cwd"), str(router_dir))
+        self.assertTrue(read_call.get("includeLayers"))
+
+        batch_calls = [p for m, p in fake_client.calls if m == "config/batchWrite"]
+        self.assertEqual(batch_calls, [])
+        reload_calls = [m for m, _ in fake_client.calls if m == "config/mcpServer/reload"]
+        self.assertEqual(len(reload_calls), 1)
+
+        updated_data = tomllib.loads(proj_cfg_file.read_text(encoding="utf-8"))
+        self.assertTrue(updated_data["custom_section"]["flag"])
+        self.assertEqual(
+            updated_data["mcp_servers"]["codex_router"]["env"]["CODEX_ROUTER_MCP_REV"],
+            "fp_proj_99887766",
+        )
+        self.assertEqual(
+            updated_data["mcp_servers"]["codex_router"]["env"]["CUSTOM_KEEP"],
+            "yes",
+        )
+
+    def test_cli_install_config_only_maintains_isolated_files(self) -> None:
+        """codex-router install --config-only --no-reload 应可离线独立完成目录配置与全局清理。"""
+        from codex_router.cli import main as cli_main
+
+        router_dir = self.tmp_root / "cli_router_dir"
+        user_cfg = self.tmp_root / "cli_user_config.toml"
+        user_cfg.write_text('[mcp_servers.codex_router]\ncommand = "py"\n', encoding="utf-8")
+        rc = cli_main(
+            [
+                "install",
+                "--config-only",
+                "--no-reload",
+                "--db",
+                str(router_dir / "state.sqlite"),
+                "--cwd",
+                str(router_dir),
+                "--codex-config",
+                str(user_cfg),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue((router_dir / ".codex" / "config.toml").exists())
+        self.assertTrue((router_dir / "AGENTS.md").exists())
+        self.assertNotIn("[mcp_servers.codex_router]", user_cfg.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

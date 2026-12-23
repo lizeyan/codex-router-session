@@ -25,6 +25,29 @@ def default_db_path() -> Path:
     return Path(raw_path).expanduser()
 
 
+def default_router_cwd() -> Path:
+    """返回 Router 会话专属工作目录（支持经 CODEX_ROUTER_CWD 覆盖，默认随状态库父目录）。"""
+    raw_cwd = os.environ.get("CODEX_ROUTER_CWD", "").strip()
+    if raw_cwd:
+        return Path(raw_cwd).expanduser()
+    return default_db_path().parent
+
+
+def default_codex_user_config_path() -> Path:
+    """返回当前用户的 Codex 全局 config.toml 路径（优先遵循 CODEX_HOME）。"""
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    base_dir = Path(codex_home).expanduser() if codex_home else Path("~/.codex").expanduser()
+    return base_dir / "config.toml"
+
+
+def default_mcp_restrict_to_router_cwd() -> bool:
+    """返回 stdio MCP 服务端是否默认限制仅在 Router 专属工作目录运行。"""
+    raw_val = os.environ.get("CODEX_ROUTER_ALLOW_ANY_CWD", "").strip().lower()
+    if raw_val in ("1", "true", "yes", "on"):
+        return False
+    return True
+
+
 def default_thread_link_host_id() -> Optional[str]:
     """返回拼接 codex://threads 深链的客户端 hostId（本地留空，Remote SSH 如 remote-ssh-discovered:devbox）。"""
     raw_host = os.environ.get("CODEX_ROUTER_THREAD_HOST_ID", "").strip()
@@ -73,7 +96,11 @@ class RouterConfig:
     # MVP 2：单一 Router Session 与空闲主动推送配置
     router_session_name: str = "Codex Router"
     router_section_name: str = "Codex Router"
-    router_cwd: Path = field(default_factory=lambda: default_db_path().parent)
+    router_cwd: Path = field(default_factory=default_router_cwd)
+    # 第二道防线：默认仅允许进程 cwd 与 router_cwd 一致时暴露/执行 MCP 工具，防普通会话误调
+    mcp_restrict_to_router_cwd: bool = field(
+        default_factory=default_mcp_restrict_to_router_cwd
+    )
     enable_proactive_push: bool = True
     # v1.6 起默认关闭 30s 无条件完成推送，改由未读滞留/已读未续提醒替代（保留 CLI 开关按需恢复）
     push_milestones: bool = False
