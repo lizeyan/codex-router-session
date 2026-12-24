@@ -3262,6 +3262,295 @@ class PrioritySystemTests(unittest.TestCase):
         self.assertEqual(res_mix_35s["action"], "pushed")
         self.assertEqual(res_mix_35s["pushed_count"], 1)
 
+    def test_force_todo_scan_never_extracts_from_active_session_and_reads_nested_followup(self) -> None:
+        """手动 scan_now（force=True）仍严禁从 active 运行中会话提炼新 TODO；同时正确读取嵌套 followup.completed_at。"""
+        t0 = _ts(2026, 12, 24, 16, 0)
+        focus = self.store.create_priority_focus(
+            name="补丁优化", projects=["checkout-api"], scope="project", now_ts=t0 - 7200
+        )
+        # 1) 真实 DB 行：last_activity_at 较老（1 小时前），但 followup.completed_at 在 5 分钟前
+        _seed_session(
+            self.store,
+            thread_id="tid-nested-fup-0001",
+            name="嵌套完成时间校验",
+            cwd="/workspace/checkout-api",
+            status="idle",
+            last_activity_at=t0 - 3600,
+            completed_at=t0 - 300,
+            completed_turn_id="turn-recent-5m",
+        )
+        nested_row = self.store.get_session("tid-nested-fup-0001")
+        self.assertIsNotNone(nested_row)
+        elig_nested = evaluate_session_todo_eligibility(
+            nested_row,
+            now_ts=t0,
+            settle_seconds=30 * 60,
+            force=False,
+        )
+        self.assertFalse(elig_nested["eligible_for_new_todos"])
+        self.assertTrue(str(elig_nested["hot_reason"]).startswith("recently_finished_"))
+        # 手动 force=True 仅绕过 30m 沉淀窗（对 idle 会话放行）
+        elig_nested_force = evaluate_session_todo_eligibility(
+            nested_row,
+            now_ts=t0,
+            settle_seconds=30 * 60,
+            force=True,
+        )
+        self.assertTrue(elig_nested_force["eligible_for_new_todos"])
+
+        # 2) active 运行中会话：即便 force=True 也必须返回 eligible_for_new_todos=False
+        _seed_session(
+            self.store,
+            thread_id="tid-active-force-0002",
+            name="优化 patch 设计",
+            cwd="/workspace/checkout-api",
+            status="active",
+            last_activity_at=t0 - 10,
+        )
+        active_row = self.store.get_session("tid-active-force-0002")
+        self.assertIsNotNone(active_row)
+        elig_active_force = evaluate_session_todo_eligibility(
+            active_row,
+            now_ts=t0,
+            settle_seconds=30 * 60,
+            force=True,
+        )
+        self.assertFalse(elig_active_force["eligible_for_new_todos"])
+        self.assertEqual(elig_active_force["hot_reason"], "active_running")
+
+        # 3) 端到端 scan_focus_todos(force=True)：模型即便返回 active 会话待办也被后端硬拦截，idle 会话正常通过
+        client = _FakeTodoAppClient(
+            llm_outputs=[
+                {
+                    "new_todos": [
+                        {
+                            "title": "对运行中会话的越权待办",
+                            "action_prompt": "不应被写入",
+                            "evidence": "模型误把 active 会话当遗留",
+                            "source_thread_id": "tid-active-force-0002",
+                            "related_thread_ids": ["tid-active-force-0002"],
+                        },
+                        {
+                            "title": "已空闲会话的合法手动待办",
+                            "action_prompt": "补齐回归验证",
+                            "evidence": "会话已空闲",
+                            "source_thread_id": "tid-nested-fup-0001",
+                            "related_thread_ids": ["tid-nested-fup-0001"],
+                        },
+                    ],
+                    "completed_todo_ids": [],
+                }
+            ]
+        )
+        mgr = PriorityManager(client, self.store, self.config)
+        res = mgr.scan_focus_todos(focus, now_ts=t0, force=True)
+        self.assertEqual(res["created"], 1)
+        todos = self.store.list_priority_todos(focus_id=focus["focus_id"])
+        self.assertEqual([t["source_thread_id"] for t in todos], ["tid-nested-fup-0001"])
+
+    def test_todo_live_state_recheck_blocks_active_and_superseded_at_write_enqueue_and_push(self) -> None:
+        """三道活态门禁：深扫写库前、入队推送前、Pusher 发送前均复核来源会话，拦截 active 或已推进到新回合的过期 TODO。"""
+        t0 = _ts(2026, 12, 24, 16, 30)
+        focus = self.store.create_priority_focus(
+            name="网关优化", projects=["checkout-api"], scope="project", now_ts=t0 - 7200
+        )
+
+        # --- Gate 1: 写库前竞态（扫描启动时 3 条会话均已沉淀 idle，LLM 推理期间 1 条变 active、1 条推进到新回合） ---
+        _seed_session(
+            self.store,
+            thread_id="tid-race-active-0001",
+            name="中途被重启的会话",
+            cwd="/workspace/checkout-api",
+            status="idle",
+            last_activity_at=t0 - 3600,
+            completed_at=t0 - 3600,
+            completed_turn_id="turn-a1",
+        )
+        _seed_session(
+            self.store,
+            thread_id="tid-race-turn-0002",
+            name="中途完成新回合的会话",
+            cwd="/workspace/checkout-api",
+            status="idle",
+            last_activity_at=t0 - 3600,
+            completed_at=t0 - 3600,
+            completed_turn_id="turn-b1",
+        )
+        _seed_session(
+            self.store,
+            thread_id="tid-race-stable-0003",
+            name="持续稳定的会话",
+            cwd="/workspace/checkout-api",
+            status="idle",
+            last_activity_at=t0 - 3600,
+            completed_at=t0 - 3600,
+            completed_turn_id="turn-c1",
+        )
+        mgr = PriorityManager(None, self.store, self.config)
+
+        def _fake_llm_with_midflight_mutations(_payload: dict[str, Any]) -> dict[str, Any]:
+            # 模拟深扫 LLM 推理期间真实并发变化
+            self.store.apply_realtime_status(
+                "tid-race-active-0001", status="active", active_flags=[], now_ts=t0 + 10
+            )
+            _seed_session(
+                self.store,
+                thread_id="tid-race-turn-0002",
+                name="中途完成新回合的会话",
+                cwd="/workspace/checkout-api",
+                status="idle",
+                last_activity_at=t0 + 15,
+                completed_at=t0 + 15,
+                completed_turn_id="turn-b2",
+            )
+            return {
+                "new_todos": [
+                    {
+                        "title": "竞态运行中会话待办",
+                        "action_prompt": "不应入库",
+                        "evidence": "扫描期间已变 active",
+                        "source_thread_id": "tid-race-active-0001",
+                        "related_thread_ids": ["tid-race-active-0001"],
+                    },
+                    {
+                        "title": "竞态已推进新回合待办",
+                        "action_prompt": "不应入库",
+                        "evidence": "扫描期间已进入 turn-b2",
+                        "source_thread_id": "tid-race-turn-0002",
+                        "related_thread_ids": ["tid-race-turn-0002"],
+                    },
+                    {
+                        "title": "稳定会话有效待办",
+                        "action_prompt": "执行稳定待办",
+                        "evidence": "会话状态未变更",
+                        "source_thread_id": "tid-race-stable-0003",
+                        "related_thread_ids": ["tid-race-stable-0003"],
+                    },
+                ],
+                "completed_todo_ids": [],
+            }
+
+        with mock.patch.object(mgr, "_invoke_ephemeral_todo_llm", side_effect=_fake_llm_with_midflight_mutations):
+            scan_res = mgr.scan_focus_todos(focus, now_ts=t0, force=False)
+        self.assertEqual(scan_res["created"], 1)
+        created_todos = self.store.list_priority_todos(focus_id=focus["focus_id"])
+        self.assertEqual([t["source_thread_id"] for t in created_todos], ["tid-race-stable-0003"])
+        updated_cursors = self.store.get_priority_focus(focus["focus_id"])["scan_cursors"]
+        self.assertIn("tid-race-stable-0003", updated_cursors)
+        self.assertNotIn("tid-race-active-0001", updated_cursors)
+        self.assertNotIn("tid-race-turn-0002", updated_cursors)
+
+        # --- Gate 2: 入队推送前（enqueue_due_todo_pushes）跳过来源为 active 或回合已推进的未推 TODO ---
+        todo_active = self.store.create_priority_todo(
+            focus_id=focus["focus_id"],
+            source_thread_id="tid-race-active-0001",
+            related_thread_ids=["tid-race-active-0001"],
+            title="来源正在运行的旧待办",
+            action_prompt="暂不入队",
+            evidence="来源 active",
+            fingerprint=normalize_todo_fingerprint(focus["focus_id"], "来源正在运行的旧待办"),
+            source_turn_id="turn-a1",
+            now_ts=t0 + 20,
+        )
+        todo_stale = self.store.create_priority_todo(
+            focus_id=focus["focus_id"],
+            source_thread_id="tid-race-turn-0002",
+            related_thread_ids=["tid-race-turn-0002"],
+            title="来源已推进回合的旧待办",
+            action_prompt="暂不入队",
+            evidence="来源已进入 turn-b2",
+            fingerprint=normalize_todo_fingerprint(focus["focus_id"], "来源已推进回合的旧待办"),
+            source_turn_id="turn-b1",
+            now_ts=t0 + 20,
+        )
+        enqueued = mgr.enqueue_due_todo_pushes(focus, now_ts=t0 + 30)
+        self.assertEqual(enqueued, 1)
+        pending_evs = self.store.list_pending_events_for_push(limit=10)
+        self.assertEqual(len(pending_evs), 1)
+        self.assertEqual(pending_evs[0]["payload"]["todo_ids"], [created_todos[0]["todo_id"]])
+        self.assertIsNone(self.store.get_priority_todo(todo_active["todo_id"])["prompted_at"])
+        self.assertIsNone(self.store.get_priority_todo(todo_stale["todo_id"])["prompted_at"])
+
+        # --- Gate 3A: 推送前来源变 active -> 整条 priority_todo 事件自动过期 ---
+        self.store.apply_realtime_status(
+            "tid-race-stable-0003", status="active", active_flags=[], now_ts=t0 + 40
+        )
+        refreshed_evs = self.store.list_pending_events_for_push(limit=10)
+        self.assertFalse(
+            is_event_still_valid(refreshed_evs[0], float(t0 + 45), self.config, store=self.store)
+        )
+        push_client = _FakePushRouterClient("router-main-0001")
+        pusher = ProactivePusher(push_client, self.store, self.config)
+        res_exp = pusher.flush_pending_events(now_ts=t0 + 45)
+        self.assertEqual(res_exp["pushed_count"], 0)
+        self.assertEqual(res_exp["expired_count"], 1)
+
+        # --- Gate 3B: 混合批次推送前过滤过期回合 TODO，仅保留仍然有效的 TODO ---
+        _seed_session(
+            self.store,
+            thread_id="tid-keep-ok-0004",
+            name="待办仍有效会话",
+            cwd="/workspace/checkout-api",
+            status="idle",
+            last_activity_at=t0 - 100,
+            completed_at=t0 - 100,
+            completed_turn_id="turn-keep-1",
+        )
+        todo_keep = self.store.create_priority_todo(
+            focus_id=focus["focus_id"],
+            source_thread_id="tid-keep-ok-0004",
+            related_thread_ids=["tid-keep-ok-0004"],
+            title="唯一有效的混合批次待办",
+            action_prompt="推进有效待办",
+            evidence="仍停留在 turn-keep-1",
+            fingerprint=normalize_todo_fingerprint(focus["focus_id"], "唯一有效的混合批次待办"),
+            source_turn_id="turn-keep-1",
+            now_ts=t0 + 50,
+        )
+        self.store.record_event_if_not_cooled_down(
+            thread_id=f"focus:{focus['focus_id']}",
+            severity="P2",
+            event_type="priority_todo",
+            dedup_key=f"focus:{focus['focus_id']}:priority_todo:mixed-gate3",
+            payload={
+                "focus_id": focus["focus_id"],
+                "focus_name": "网关优化",
+                "name": "高优 · 网关优化",
+                "todo_ids": [todo_stale["todo_id"], todo_keep["todo_id"]],
+                "todos": [
+                    {
+                        "todo_id": todo_stale["todo_id"],
+                        "title": todo_stale["title"],
+                        "action_prompt": todo_stale["action_prompt"],
+                        "evidence": todo_stale["evidence"],
+                        "source_thread_id": "tid-race-turn-0002",
+                        "source_short_id": "tid-race",
+                        "source_title": "中途完成新回合的会话",
+                    },
+                    {
+                        "todo_id": todo_keep["todo_id"],
+                        "title": todo_keep["title"],
+                        "action_prompt": todo_keep["action_prompt"],
+                        "evidence": todo_keep["evidence"],
+                        "source_thread_id": "tid-keep-ok-0004",
+                        "source_short_id": "tid-keep",
+                        "source_title": "待办仍有效会话",
+                    },
+                ],
+                "detail": "发现 2 条可能待办",
+            },
+            cooldown_seconds=None,
+            now_ts=t0 + 55,
+        )
+        res_mix = pusher.flush_pending_events(now_ts=t0 + 60)
+        self.assertEqual(res_mix["action"], "pushed")
+        self.assertEqual(res_mix["pushed_count"], 1)
+        self.assertIn("发现 1 条可能待办", res_mix["push_line"])
+        self.assertIn("card_path", res_mix)
+        card_html = Path(res_mix["card_path"]).read_text(encoding="utf-8")
+        self.assertIn("唯一有效的混合批次待办", card_html)
+        self.assertNotIn("来源已推进回合的旧待办", card_html)
+
 
 if __name__ == "__main__":
     unittest.main()

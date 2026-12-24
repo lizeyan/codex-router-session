@@ -44,6 +44,55 @@ LOGGER = logging.getLogger(__name__)
 # 单次语义精判最多送入 15 条候选并逐批落盘：既避免冷启动 35 条单发超时，又保证局部失败时不丢失前批成果
 PRIORITY_MATCH_BATCH_SIZE = 15
 
+
+def _session_completed_at(sess: dict[str, Any]) -> int:
+    """统一读取会话最近完成时间戳（兼容 SQLite 嵌套 followup.completed_at 与扁平字典）。"""
+    followup = sess.get("followup")
+    nested = followup.get("completed_at") if isinstance(followup, dict) else None
+    raw = nested if nested is not None else sess.get("completed_at")
+    try:
+        return int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _session_completed_turn_id(sess: dict[str, Any]) -> str:
+    """统一读取会话最近完成回合 ID（兼容 SQLite 嵌套 followup.completed_turn_id 与扁平字典）。"""
+    followup = sess.get("followup")
+    nested = followup.get("completed_turn_id") if isinstance(followup, dict) else None
+    raw = nested if nested is not None else sess.get("completed_turn_id")
+    return str(raw or "").strip()
+
+
+def is_todo_source_active_or_stale(
+    src_sess: Optional[dict[str, Any]],
+    *,
+    source_turn_id: Optional[str] = None,
+) -> bool:
+    """判断 TODO 来源会话是否正处于运行中，或已推进到新回合导致该待办可能过时。
+
+    用于深扫写库前、入队推送前与 Pusher 发送前三道活态门禁；
+    若来源会话不在受管会话表中（如仅来自 7 天历史未受管会话），返回 False 避免误杀历史待办。
+    """
+    if src_sess is None:
+        return False
+    if str(src_sess.get("status") or "") == "active":
+        return True
+    live_turn_id = _session_completed_turn_id(src_sess)
+    if live_turn_id == "__pending__":
+        return True
+    src_tid = str(source_turn_id or "").strip()
+    if (
+        src_tid
+        and live_turn_id
+        and not (
+            live_turn_id.startswith("baseline:") and not src_tid.startswith("baseline:")
+        )
+        and live_turn_id != src_tid
+    ):
+        return True
+    return False
+
 TODO_SCAN_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -511,7 +560,7 @@ def recall_focus_candidates(
         status = str(sess.get("status") or "")
         last_act = max(
             int(sess.get("last_activity_at") or 0),
-            int(sess.get("completed_at") or 0),
+            _session_completed_at(sess),
         )
         if status == "active":
             signals.append("active")
@@ -530,7 +579,7 @@ def recall_focus_candidates(
         sess = item["session"]
         act = max(
             int(sess.get("last_activity_at") or 0),
-            int(sess.get("completed_at") or 0),
+            _session_completed_at(sess),
         )
         return (0 if has_strong else 1, -act)
 
@@ -755,7 +804,7 @@ def evaluate_focus_fadeout(
         # 仅统计真实会话活跃与回合完成时间，不把后台只读摘要刷新算作用户投入
         sess_ts = max(
             int(sess.get("last_activity_at") or 0),
-            int(sess.get("completed_at") or 0),
+            _session_completed_at(sess),
         )
         if sess_ts > latest_engagement:
             latest_engagement = sess_ts
@@ -787,7 +836,7 @@ def evaluate_focus_fadeout(
     for sess in other_sessions:
         sess_ts = max(
             int(sess.get("last_activity_at") or 0),
-            int(sess.get("completed_at") or 0),
+            _session_completed_at(sess),
         )
         if str(sess.get("status")) == "active" or sess_ts > latest_engagement:
             other_active_sessions.append(sess)
@@ -953,12 +1002,13 @@ def evaluate_session_todo_eligibility(
 
     - 自动扫描（force=False）：active 运行中，或最近活动/完成不满 settle_seconds（默认 30 分钟）
       的会话均标记为不可提炼新 TODO，仅保留为只读上下文用于判断旧 TODO 自动销项。
-    - 手动 scan_now（force=True）：绕过 30 分钟静默窗，允许按需立即深扫。
+    - 手动 scan_now（force=True）：仅绕过空闲会话的 30 分钟静默窗；active 运行中会话无论是否
+      强制扫描均禁止提炼新 TODO，避免模型在任务尚未收尾时误报遗留待办。
     """
     status = str(sess.get("status") or "unknown")
     latest_ts = max(
         int(sess.get("last_activity_at") or 0),
-        int(sess.get("completed_at") or 0),
+        _session_completed_at(sess),
     )
     if latest_ts > 0:
         idle_seconds = max(0.0, float(now_ts) - float(latest_ts))
@@ -966,17 +1016,17 @@ def evaluate_session_todo_eligibility(
         idle_seconds = float(max(0, settle_seconds) + 1)
     idle_minutes = round(idle_seconds / 60.0, 1)
 
-    if force:
-        return {
-            "eligible_for_new_todos": True,
-            "hot_reason": None,
-            "idle_seconds": idle_seconds,
-            "idle_minutes": idle_minutes,
-        }
     if status == "active":
         return {
             "eligible_for_new_todos": False,
             "hot_reason": "active_running",
+            "idle_seconds": idle_seconds,
+            "idle_minutes": idle_minutes,
+        }
+    if force:
+        return {
+            "eligible_for_new_todos": True,
+            "hot_reason": None,
             "idle_seconds": idle_seconds,
             "idle_minutes": idle_minutes,
         }
@@ -1807,8 +1857,9 @@ class PriorityManager:
         tid = str(sess["thread_id"])
         summary = sess.get("summary") or {}
         followup = sess.get("followup") or {}
+        fallback_turn_id = _session_completed_turn_id(sess) or sess.get("active_turn_id")
         snippets: dict[str, Any] = {
-            "latest_turn_id": sess.get("completed_turn_id") or sess.get("active_turn_id"),
+            "latest_turn_id": fallback_turn_id,
             "total_turns": 0,
             "initial_goal_turn": None,
             "recent_turns": [],
@@ -1829,6 +1880,8 @@ class PriorityManager:
                     agent_budget=2500,
                     max_plan_items=25,
                 )
+                if not snippets.get("latest_turn_id") and fallback_turn_id:
+                    snippets["latest_turn_id"] = fallback_turn_id
             except Exception as exc:
                 LOGGER.debug("TODO 扫描读取会话 %s 最近回合失败，降级使用摘要: %s", tid[:8], exc)
 
@@ -2068,7 +2121,7 @@ class PriorityManager:
 
                 prev_cursor = cursors.get(tid) or {}
                 curr_act = int(sess.get("last_activity_at") or 0)
-                curr_turn = str(sess.get("completed_turn_id") or "")
+                curr_turn = _session_completed_turn_id(sess)
                 is_changed = (
                     force
                     or is_initial
@@ -2084,39 +2137,39 @@ class PriorityManager:
 
             # 自动扫描若全部命中热会话且没有待销项旧 TODO，或无任何有效变化，则零 LLM 调用直接推进扫描时间
             # 注意：不推进热会话游标，保证其静默满 30 分钟后能在下一轮定时深扫中被重新纳入
-            if not force:
-                if not eligible_tids and not open_todos:
-                    self._store.update_priority_focus_scan_state(
-                        focus_id,
-                        initial_scan_done=True,
-                        last_todo_scan_at=int(current_ts),
-                        scan_cursors=cursors,
-                    )
-                    return {
-                        "focus_id": focus_id,
-                        "skipped": "hot_only",
-                        "scanned_sessions": len(sessions),
-                        "eligible_sessions": 0,
-                        "hot_sessions": hot_count,
-                        "created": 0,
-                        "auto_done": 0,
-                    }
-                if not changed_eligible and (not changed_hot or not open_todos):
-                    self._store.update_priority_focus_scan_state(
-                        focus_id,
-                        initial_scan_done=True,
-                        last_todo_scan_at=int(current_ts),
-                        scan_cursors=cursors,
-                    )
-                    return {
-                        "focus_id": focus_id,
-                        "skipped": "unchanged",
-                        "scanned_sessions": len(sessions),
-                        "eligible_sessions": len(eligible_tids),
-                        "hot_sessions": hot_count,
-                        "created": 0,
-                        "auto_done": 0,
-                    }
+            # 手动 force=True 且所有命中会话均为 active 且无待销项旧 TODO 时，同样跳过无意义 LLM 调用
+            if not eligible_tids and not open_todos:
+                self._store.update_priority_focus_scan_state(
+                    focus_id,
+                    initial_scan_done=True,
+                    last_todo_scan_at=int(current_ts),
+                    scan_cursors=cursors,
+                )
+                return {
+                    "focus_id": focus_id,
+                    "skipped": "hot_only",
+                    "scanned_sessions": len(sessions),
+                    "eligible_sessions": 0,
+                    "hot_sessions": hot_count,
+                    "created": 0,
+                    "auto_done": 0,
+                }
+            if not force and not changed_eligible and (not changed_hot or not open_todos):
+                self._store.update_priority_focus_scan_state(
+                    focus_id,
+                    initial_scan_done=True,
+                    last_todo_scan_at=int(current_ts),
+                    scan_cursors=cursors,
+                )
+                return {
+                    "focus_id": focus_id,
+                    "skipped": "unchanged",
+                    "scanned_sessions": len(sessions),
+                    "eligible_sessions": len(eligible_tids),
+                    "hot_sessions": hot_count,
+                    "created": 0,
+                    "auto_done": 0,
+                }
 
             # 会话数量较多（>6）时自动收窄至 8 轮，否则取配置上限（默认 10 轮），保持深度与 token 平衡
             per_session_turns = (
@@ -2150,6 +2203,12 @@ class PriorityManager:
                 "existing_open_todos": open_todos,
                 "dismissed_todos": dismissed_todos[:30],
             }
+            sess_snapshot_by_tid = {str(s["thread_id"]): s for s in sessions}
+            managed_before_scan = {
+                tid
+                for tid in sess_snapshot_by_tid
+                if self._store.get_session(tid) is not None
+            }
             scan_result = self._invoke_ephemeral_todo_llm(llm_payload)
             if scan_result is None:
                 return {"focus_id": focus_id, "skipped": "llm_failed", "created": 0, "auto_done": 0}
@@ -2177,6 +2236,31 @@ class PriorityManager:
                             item.get("title"),
                         )
                     continue
+                snap = sess_snapshot_by_tid.get(source_tid) or {}
+                snap_turn_id = _session_completed_turn_id(snap) or str(
+                    ctx_turn_map.get(source_tid) or ""
+                ).strip()
+                live_src = self._store.get_session(source_tid)
+                # 门禁 1（写库前复核）：深扫 LLM 耗时 30~60s，若期间来源会话恢复运行、推进新回合或已移出受管库，直接丢弃过期提案
+                if live_src is None and source_tid in managed_before_scan:
+                    LOGGER.info(
+                        "深扫写库前复核：来源会话 %s 已移出受管列表，跳过新 TODO: %s",
+                        source_tid[:8],
+                        item.get("title"),
+                    )
+                    continue
+                if live_src is not None and (
+                    is_todo_source_active_or_stale(live_src, source_turn_id=snap_turn_id)
+                    or int(live_src.get("last_activity_at") or 0)
+                    > int(snap.get("last_activity_at") or 0)
+                    or _session_completed_at(live_src) > _session_completed_at(snap)
+                ):
+                    LOGGER.info(
+                        "深扫写库前复核：来源会话 %s 在扫描期间已恢复运行或推进新回合，跳过过期 TODO: %s",
+                        source_tid[:8],
+                        item.get("title"),
+                    )
+                    continue
                 fp = normalize_todo_fingerprint(focus_id, item["title"])
                 if fp in known_fingerprints:
                     continue
@@ -2191,20 +2275,36 @@ class PriorityManager:
                     action_prompt=item["action_prompt"],
                     evidence=item["evidence"],
                     fingerprint=fp,
-                    source_turn_id=ctx_turn_map.get(source_tid),
+                    source_turn_id=(
+                        _session_completed_turn_id(snap)
+                        or str(ctx_turn_map.get(source_tid) or "").strip()
+                        or None
+                    ),
                     now_ts=int(current_ts),
                 )
                 known_fingerprints.add(fp)
                 created += 1
 
-            # 仅推进已沉淀（eligible_for_new_todos=True）会话的扫描游标；热会话保持旧游标以便沉淀后下轮补扫
+            # 仅推进已沉淀且扫描期间未发生状态变更的会话游标；热会话或中途恢复运行的会话保持旧游标以便重新沉淀后补扫
             for sess in sessions:
                 tid = str(sess["thread_id"])
                 if tid not in eligible_tids:
                     continue
+                snap_turn_id = _session_completed_turn_id(sess) or str(
+                    ctx_turn_map.get(tid) or ""
+                ).strip()
+                live_src = self._store.get_session(tid)
+                if live_src is not None and (
+                    is_todo_source_active_or_stale(live_src, source_turn_id=snap_turn_id)
+                    or int(live_src.get("last_activity_at") or 0)
+                    > int(sess.get("last_activity_at") or 0)
+                    or _session_completed_at(live_src) > _session_completed_at(sess)
+                ):
+                    continue
                 cursors[tid] = {
                     "last_activity_at": int(sess.get("last_activity_at") or 0),
-                    "last_turn_id": str(sess.get("completed_turn_id") or ctx_turn_map.get(tid) or ""),
+                    "last_turn_id": _session_completed_turn_id(sess)
+                    or str(ctx_turn_map.get(tid) or ""),
                     "scanned_at": int(current_ts),
                 }
             self._store.update_priority_focus_scan_state(
@@ -2235,10 +2335,20 @@ class PriorityManager:
         if is_in_quiet_hours(now_ts, self._config.followup_quiet_hours):
             return 0
 
-        unprompted = self._store.list_unprompted_proposed_todos(
+        max_per_push = max(1, int(self._config.priority_todo_max_per_push))
+        # 门禁 2（入队推送前复核）：跳过来源会话正 active 或已推进到新回合的待办，避免因前面被跳过而饿死其余有效待办
+        candidates = self._store.list_unprompted_proposed_todos(
             focus_id=focus_id,
-            limit=max(1, int(self._config.priority_todo_max_per_push)),
+            limit=max_per_push * 3,
         )
+        unprompted = [
+            item
+            for item in candidates
+            if not is_todo_source_active_or_stale(
+                self._store.get_session(str(item["source_thread_id"])),
+                source_turn_id=item.get("source_turn_id"),
+            )
+        ][:max_per_push]
         if not unprompted:
             return 0
 
@@ -2485,7 +2595,7 @@ class PriorityManager:
                     has_active_matched = True
                 sess_ts = max(
                     int(sess.get("last_activity_at") or 0),
-                    int(sess.get("completed_at") or 0),
+                    _session_completed_at(sess),
                 )
                 if sess_ts > latest_matched_ts:
                     latest_matched_ts = sess_ts
@@ -2517,8 +2627,8 @@ class PriorityManager:
                     or int(s.get("last_activity_at") or 0)
                     > int((cursors.get(str(s["thread_id"])) or {}).get("last_activity_at") or 0)
                     or (
-                        str(s.get("completed_turn_id") or "")
-                        and str(s.get("completed_turn_id") or "")
+                        _session_completed_turn_id(s)
+                        and _session_completed_turn_id(s)
                         != str((cursors.get(str(s["thread_id"])) or {}).get("last_turn_id") or "")
                     )
                     for s in matched

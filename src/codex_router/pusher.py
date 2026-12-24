@@ -27,6 +27,7 @@ from codex_router.cards import (
 from codex_router.config import RouterConfig, resolve_thread_link_host_id
 from codex_router.extractor import format_thread_markdown_link, truncate_text
 from codex_router.followup import is_in_quiet_hours
+from codex_router.priority import is_todo_source_active_or_stale
 from codex_router.router_session import (
     RouterSessionManager,
     collect_disabled_plugin_ids,
@@ -333,8 +334,16 @@ def is_event_still_valid(
             return False
         for tid in todo_ids:
             todo_row = store.get_priority_todo(str(tid))
-            if todo_row is not None and todo_row.get("state") == "proposed":
-                return True
+            if todo_row is None or todo_row.get("state") != "proposed":
+                continue
+            # 门禁 3（Pusher 校验）：来源会话已恢复运行或进入新回合时，该待办视为失效
+            src_sess = store.get_session(str(todo_row["source_thread_id"]))
+            if is_todo_source_active_or_stale(
+                src_sess,
+                source_turn_id=todo_row.get("source_turn_id"),
+            ):
+                continue
+            return True
         return False
 
     if event_type == "priority_fadeout":
@@ -518,6 +527,11 @@ class ProactivePusher:
                     if live_row is None or live_row.get("state") != "proposed":
                         continue
                     src_sess = self._store.get_session(str(live_row["source_thread_id"]))
+                    if is_todo_source_active_or_stale(
+                        src_sess,
+                        source_turn_id=live_row.get("source_turn_id"),
+                    ):
+                        continue
                     src_title = (
                         (src_sess.get("display_title") or src_sess.get("name"))
                         if src_sess
