@@ -1,8 +1,8 @@
-"""完成后滞留提醒引擎（v1.6）：覆盖「未读滞留」与「已读未续」两类跟进场景。
+"""完成后滞留提醒引擎（v1.6+）：聚焦「已读未续」防遗忘跟进场景。
 
 核心规则：
-1. 未读滞留（unread_stale）：回合正常完成后若 has_unread 持续为 True 超过阈值（默认 15 分钟），
-   无条件提醒最多 1 次，避免用户漏看已完成的结果。
+1. 未读会话（has_unread=True）不额外推送未读提醒，避免与 Codex 客户端自带的未读红点与通知重复；
+   待用户点开阅读（has_unread 翻转为 False）后由状态库记录 read_at，自动进入已读未续计时。
 2. 已读未续（read_idle）：用户已读（has_unread=False）且 Layer 2 摘要判定 followup_status=awaiting_user
    （同时排除标题含 HOLD/已完成 标记及人工屏蔽会话）后，超过首次阈值（默认 30 分钟）仍无新回合时提醒，
    同一完成回合最多提醒 5 次，后续按阶梯退避（默认 +1h/+2h/+4h/+8h）递减打扰频率。
@@ -62,17 +62,33 @@ def next_read_idle_due_at(
     reminder_count: int,
     last_reminded_at: Optional[int],
     config: RouterConfig,
+    is_high_priority: bool = False,
 ) -> Optional[float]:
     """计算下一次已读未续提醒的到期时间戳；超过上限时返回 None。
 
     第 1 次从 read_at 起算 read_idle_seconds；第 2~N 次从上次提醒时刻起算阶梯退避间隔，
     确保夜间静默结束后次日早上最多先发 1 条，不会在 09:00 瞬间连爆多条。
     """
-    if reminder_count >= config.read_idle_max_reminders:
+    max_reminders = (
+        config.high_priority_read_idle_max_reminders
+        if is_high_priority
+        else config.read_idle_max_reminders
+    )
+    if reminder_count >= max_reminders:
         return None
+    first_delay = (
+        config.high_priority_read_idle_seconds
+        if is_high_priority
+        else config.read_idle_seconds
+    )
     if reminder_count <= 0:
-        return float(read_at + config.read_idle_seconds)
-    backoffs = config.read_idle_repeat_backoffs or (3600,)
+        return float(read_at + first_delay)
+    raw_backoffs = (
+        config.high_priority_read_idle_repeat_backoffs
+        if is_high_priority
+        else config.read_idle_repeat_backoffs
+    )
+    backoffs = raw_backoffs or (3600,)
     idx = min(reminder_count - 1, len(backoffs) - 1)
     anchor_ts = last_reminded_at if last_reminded_at is not None else read_at
     return float(anchor_ts + int(backoffs[idx]))
@@ -95,8 +111,9 @@ def evaluate_followup_reminders(
     *,
     now_ts: Optional[float] = None,
     exclude_thread_id: Optional[str] = None,
+    high_priority_map: Optional[dict[str, list[dict[str, Any]]]] = None,
 ) -> dict[str, Any]:
-    """扫描已完成的非活跃顶层会话，为满足阈值的「未读滞留 / 已读未续」会话写入 P2 提醒事件。"""
+    """扫描已完成的非活跃顶层会话，为满足阈值的「已读未续」会话写入 P2 提醒事件。"""
     current_ts = time.time() if now_ts is None else float(now_ts)
     if not config.enable_followup_reminders:
         return {
@@ -114,7 +131,15 @@ def evaluate_followup_reminders(
         }
 
     candidates = store.list_followup_candidates(exclude_thread_id=exclude_thread_id)
-    unread_created = 0
+    resolved_priorities: dict[str, list[dict[str, Any]]] = {}
+    if high_priority_map is not None:
+        resolved_priorities = high_priority_map
+    elif config.enable_priority_system:
+        # 延迟导入避免 priority.py <-> followup.py 循环依赖
+        from codex_router.priority import resolve_session_priorities
+
+        active_focuses = store.list_priority_focuses(state="active")
+        resolved_priorities = resolve_session_priorities(candidates, active_focuses)
     read_idle_created = 0
 
     for sess in candidates:
@@ -141,48 +166,11 @@ def evaluate_followup_reminders(
         next_step = "" if next_step_raw in ("无", "-") else truncate_text(next_step_raw, 80)
         display_title = str(sess.get("display_title") or sess.get("name") or thread_id[:8])
 
-        # 分支 1：未读滞留（has_unread=True），无条件提醒最多 1 次
+        # 未读提醒已取消（与 Codex 原生未读提醒重复）；待用户已读后进入下方已读未续计时
         if sess.get("has_unread"):
-            count = int(followup.get("unread_reminder_count") or 0)
-            if count >= config.unread_stale_max_reminders:
-                continue
-            elapsed_s = current_ts - float(completed_at)
-            if elapsed_s < config.unread_stale_seconds:
-                continue
-            step_num = count + 1
-            elapsed_label = _format_elapsed_label(elapsed_s)
-            detail = f"任务已完成 {elapsed_label}仍未查看"
-            if next_step:
-                detail += f"；建议下一步：{next_step}"
-            created = store.record_event_if_not_cooled_down(
-                thread_id=thread_id,
-                severity="P2",
-                event_type="unread_stale",
-                dedup_key=f"{thread_id}:unread_stale:{completed_turn_id}:{step_num}",
-                payload={
-                    "short_id": thread_id[:8],
-                    "name": display_title,
-                    "detail": detail,
-                    "completed_turn_id": completed_turn_id,
-                    "next_step": next_step,
-                    "reminder_index": step_num,
-                    "max_reminders": config.unread_stale_max_reminders,
-                    "elapsed_minutes": max(1, int(elapsed_s // 60)),
-                },
-                cooldown_seconds=None,
-                now_ts=int(current_ts),
-            )
-            if created is not None:
-                store.record_followup_reminder_emitted(
-                    thread_id,
-                    reminder_kind="unread_stale",
-                    reminder_count=step_num,
-                    now_ts=int(current_ts),
-                )
-                unread_created += 1
             continue
 
-        # 分支 2：已读未续（has_unread=False），仅对语义判定为 awaiting_user 且非 HOLD/已完成 的会话提醒
+        # 已读未续（has_unread=False）：仅对语义判定为 awaiting_user 且非 HOLD/已完成 的会话提醒
         if followup.get("status") != "awaiting_user":
             continue
         if title_indicates_hold_or_done(display_title) or title_indicates_hold_or_done(
@@ -193,12 +181,20 @@ def evaluate_followup_reminders(
         if read_at is None:
             continue
 
+        matched_focuses = resolved_priorities.get(thread_id) or []
+        is_high_priority = bool(matched_focuses)
+        max_reminders = (
+            config.high_priority_read_idle_max_reminders
+            if is_high_priority
+            else config.read_idle_max_reminders
+        )
         count = int(followup.get("read_idle_reminder_count") or 0)
         due_at = next_read_idle_due_at(
             read_at=int(read_at),
             reminder_count=count,
             last_reminded_at=followup.get("read_idle_last_reminded_at"),
             config=config,
+            is_high_priority=is_high_priority,
         )
         if due_at is None or current_ts < due_at:
             continue
@@ -206,8 +202,9 @@ def evaluate_followup_reminders(
         step_num = count + 1
         elapsed_s = max(60.0, current_ts - float(read_at))
         elapsed_label = _format_elapsed_label(elapsed_s)
+        prefix = "[高优] " if is_high_priority else ""
         detail = (
-            f"已读 {elapsed_label}尚无下一步（第 {step_num}/{config.read_idle_max_reminders} 次提醒）"
+            f"{prefix}已读 {elapsed_label}尚无下一步（第 {step_num}/{max_reminders} 次提醒）"
         )
         if next_step:
             detail += f"；待跟进：{next_step}"
@@ -224,8 +221,10 @@ def evaluate_followup_reminders(
                 "next_step": next_step,
                 "followup_status": "awaiting_user",
                 "reminder_index": step_num,
-                "max_reminders": config.read_idle_max_reminders,
+                "max_reminders": max_reminders,
                 "elapsed_minutes": max(1, int(elapsed_s // 60)),
+                "is_high_priority": is_high_priority,
+                "priority_focus_names": [str(f["name"]) for f in matched_focuses],
             },
             cooldown_seconds=None,
             now_ts=int(current_ts),
@@ -240,8 +239,8 @@ def evaluate_followup_reminders(
             read_idle_created += 1
 
     return {
-        "events_created": unread_created + read_idle_created,
-        "unread_created": unread_created,
+        "events_created": read_idle_created,
+        "unread_created": 0,
         "read_idle_created": read_idle_created,
         "skipped_reason": None,
     }

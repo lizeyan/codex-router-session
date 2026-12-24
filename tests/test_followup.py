@@ -1,4 +1,4 @@
-"""测试 v1.6 完成后滞留提醒引擎（未读滞留 / 已读未续 / 5 次阶梯退避 / 夜间静默 / 热迁移 / 屏蔽闭环）。"""
+"""测试完成后滞留提醒引擎（取消未读提醒 / 已读未续 5 次阶梯退避 / 夜间静默 / 热迁移 / 屏蔽闭环）。"""
 
 from __future__ import annotations
 
@@ -193,8 +193,10 @@ class FollowupReminderTest(unittest.TestCase):
         self.assertFalse(sess["followup"]["suppressed_forever"])
         self.assertEqual(sess["followup"]["read_idle_reminder_count"], 0)
 
-    def test_cold_start_baseline_suppresses_old_read_idle_but_keeps_recent_unread(self) -> None:
-        """冷启动保护：升级前已读历史空闲会话绝不刷屏；24h 内未读完成会话仍保留 1 次提醒。"""
+    def test_cold_start_baseline_suppresses_old_read_idle_and_tracks_recent_unread_after_read(
+        self,
+    ) -> None:
+        """冷启动保护：升级前已读旧会话绝不刷屏；24h 内未读会话未读时不打扰，用户点开阅读后正常进入已读未续计时。"""
         now_ts = _local_ts(14, 0)
         # 1. 升级前已读空闲会话（2 小时前完成）-> 自动基线屏蔽，不发提醒
         self.store.upsert_session_facts(
@@ -226,7 +228,8 @@ class FollowupReminderTest(unittest.TestCase):
             followup_status="awaiting_user",
         )
 
-        # 2. 升级前 30 分钟前完成但用户一直未读的会话 -> 24h 内，允许发 1 次 unread_stale
+        # 2. 升级前 30 分钟前完成但用户一直未读的会话 -> 未读提醒已取消，未读阶段不发提醒；
+        #    待用户阅读后（has_unread=False）满 30 分钟再进入已读未续提醒
         self.store.upsert_session_facts(
             thread_id="recent-unread-0001",
             parent_thread_id=None,
@@ -245,17 +248,39 @@ class FollowupReminderTest(unittest.TestCase):
             facts={"latest_turn_id": "turn-unread", "latest_turn_status": "completed"},
             now_ts=int(now_ts),
         )
+        self.store.save_session_summary(
+            "recent-unread-0001",
+            mission="待确认任务",
+            progress_short="已完成输出",
+            progress_detail="待用户阅读并拍板",
+            blocker_or_risk="无",
+            next_step="请确认是否发布",
+            glossary={},
+            followup_status="awaiting_user",
+        )
 
         res = evaluate_followup_reminders(self.store, self.config, now_ts=now_ts)
-        self.assertEqual(res["unread_created"], 1)
+        self.assertEqual(res["unread_created"], 0)
         self.assertEqual(res["read_idle_created"], 0)
+        self.assertEqual(self.store.list_events(), [])
+
+        # 用户点开阅读后记录 read_at，30 分钟后正常产生 1 条 read_idle（历史旧会话仍保持零事件）
+        self.store.apply_realtime_status(
+            "recent-unread-0001", has_unread=False, now_ts=int(now_ts + 60)
+        )
+        res_after_read = evaluate_followup_reminders(
+            self.store, self.config, now_ts=now_ts + 31 * 60
+        )
+        self.assertEqual(res_after_read["read_idle_created"], 1)
         events = self.store.list_events()
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["thread_id"], "recent-unread-0001")
-        self.assertEqual(events[0]["event_type"], "unread_stale")
+        self.assertEqual(events[0]["event_type"], "read_idle")
 
-    def test_unread_stale_reminds_once_and_expires_if_user_reads_before_push(self) -> None:
-        """未读滞留 15m 无条件提醒最多 1 次；即使任务已 completed 也提醒；推送前已读则自动失效。"""
+    def test_unread_sessions_do_not_remind_and_legacy_pending_unread_stale_expires(
+        self,
+    ) -> None:
+        """取消未读提醒：未读期间无论多久均不生成 unread_stale；已读后转入已读未续，升级遗留 pending 自动过期。"""
         t0 = _local_ts(10, 0)
         self._seed_active_then_complete(
             "unread-tid-0001",
@@ -263,35 +288,52 @@ class FollowupReminderTest(unittest.TestCase):
             turn_id="turn-u1",
             complete_ts=t0,
             has_unread=True,
-            followup_status="completed",  # 未读滞留不受 completed 过滤
+            followup_status="awaiting_user",
             via_realtime_first=True,
         )
 
-        # 14 分钟未到阈值 -> 不提醒
-        res_early = evaluate_followup_reminders(self.store, self.config, now_ts=t0 + 14 * 60)
-        self.assertEqual(res_early["events_created"], 0)
+        # 未读状态下无论 15m、40m 还是 3h 均绝不生成未读滞留提醒（避免与 Codex 原生未读提醒重复）
+        for delta_min in (15, 40, 180):
+            res = evaluate_followup_reminders(
+                self.store, self.config, now_ts=t0 + delta_min * 60
+            )
+            self.assertEqual(res["events_created"], 0)
+            self.assertEqual(res["unread_created"], 0)
+            self.assertEqual(res["read_idle_created"], 0)
+        self.assertEqual(self.store.list_events(), [])
 
-        # 15 分钟到达阈值 -> 生成第 1 条 unread_stale
-        res_due = evaluate_followup_reminders(self.store, self.config, now_ts=t0 + 15 * 60)
-        self.assertEqual(res_due["unread_created"], 1)
-
-        # 40 分钟再次评估 -> 上限为 1 次，绝不重复生成第 2 条
-        res_again = evaluate_followup_reminders(self.store, self.config, now_ts=t0 + 40 * 60)
-        self.assertEqual(res_again["events_created"], 0)
-
-        # 推送前用户已点开阅读（WebSocket has_unread: True -> False）-> 推送器二次校验自动过期，不打扰
-        self.store.apply_realtime_status(
-            "unread-tid-0001", has_unread=False, now_ts=int(t0 + 16 * 60)
+        # 模拟升级前遗留在 SQLite 中的 pending unread_stale 事件 -> 推送前校验必须直接过期不推送
+        self.store.record_event_if_not_cooled_down(
+            thread_id="unread-tid-0001",
+            severity="P2",
+            event_type="unread_stale",
+            dedup_key="unread-tid-0001:unread_stale:turn-u1:1",
+            payload={
+                "short_id": "unread-t",
+                "name": "交付文档编写",
+                "detail": "任务已完成 15 分钟仍未查看",
+                "completed_turn_id": "turn-u1",
+            },
+            cooldown_seconds=None,
+            now_ts=int(t0 + 15 * 60),
         )
         self.store.set_meta("router_thread_id", "router-main-0001")
         pusher = ProactivePusher(FakeFollowupPushClient(), self.store, self.config)
-        push_res = pusher.flush_pending_events(now_ts=t0 + 16 * 60 + 5)
+        push_res = pusher.flush_pending_events(now_ts=t0 + 16 * 60)
         self.assertEqual(push_res["action"], "noop")
         self.assertEqual(push_res["expired_count"], 1)
-        # 同时验证已读时刻已被精确记录
+
+        # 用户点开阅读（has_unread: True -> False）-> 精确记录 read_at，30 分钟后正常进入已读未续
+        self.store.apply_realtime_status(
+            "unread-tid-0001", has_unread=False, now_ts=int(t0 + 16 * 60)
+        )
         sess = self.store.get_session("unread-tid-0001")
         assert sess is not None
         self.assertEqual(sess["followup"]["read_at"], int(t0 + 16 * 60))
+        res_read_idle = evaluate_followup_reminders(
+            self.store, self.config, now_ts=t0 + 46 * 60
+        )
+        self.assertEqual(res_read_idle["read_idle_created"], 1)
 
     def test_read_idle_semantic_filter_title_guards_and_five_step_backoff(self) -> None:
         """已读未续仅对 awaiting_user 生效、过滤 HOLD/已完成标题，并严格按 30m/+1h/+2h/+4h/+8h 最多提醒 5 次。"""

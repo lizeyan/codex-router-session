@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Codex Session Router — 产品与架构设计文档（v1.8 · 桌面端离线保活、原生交互卡片、滞留提醒与定时调度版）</title>
+  <title>Codex Session Router — 产品与架构设计文档（v1.9 · 两档高优跟进、主动 TODO 发现与行为消退版）</title>
   <style>
     :root {
       --bg: #f6f7fb;
@@ -888,7 +888,7 @@
       </nav>
 
       <div class="sidebar-meta">
-        <div><strong>文档版本：</strong>v1.8（桌面端离线保活 + 原生交互卡片 + 滞留跟进 + 定时调度）</div>
+        <div><strong>文档版本：</strong>v1.9（两档高优跟进 + 主动 TODO 发现 + 行为消退 + 离线保活 + 交互卡片）</div>
         <div><strong>协议基线：</strong><code>codex-cli 0.174.0</code></div>
         <div><strong>主用客户端：</strong>Codex Desktop（兼容 CLI / VSCode）</div>
         <div><strong>交付形态：</strong>本地常驻 Daemon + Codex 插件壳</div>
@@ -937,7 +937,7 @@
           <strong>核心设计判断：</strong>在 Codex 现有扩展体系中，<strong>Codex 插件（Plugin）并非独立常驻进程</strong>，而是封装 <code>skills</code>、<code>hooks</code>、<code>mcpServers</code> 与定时任务的配置与分发壳。因此「插件」与「独立服务」并非二选一，最优落地形态是<strong>以本地常驻守护进程（Daemon）承担状态监听、增量摘要、异常判定与推送调度，用 Codex 插件打包 MCP 工具、Router Skill 和保活 Hook</strong>，让用户安装一次即可在原生 Codex 客户端中无缝使用。
         </div>
 
-        <h3>已锁定的 14 项关键产品与架构决策</h3>
+        <h3>已锁定的 15 项关键产品与架构决策</h3>
         <div class="decision-grid">
           <div class="decision-item">
             <div class="d-key"><span>D1 · 被管会话范围</span><span class="badge ok">已确认</span></div>
@@ -985,7 +985,7 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D12 · 完成后滞留跟进提醒（v1.6）</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">以<strong>「未读滞留 + 已读未续」</strong>替代默认 30s 无条件完成推送（<code>push_milestones=False</code>，保留 <code>--push-milestones</code> 开关）：① 回合完成后 <code>has_unread=True</code> 满 <strong>15 分钟</strong>无条件提醒最多 <strong>1 次</strong>；② 已读后复用 Layer 2 摘要新增的 <code>followup_status</code>（仅 <code>awaiting_user</code> 生效，排除 <code>HOLD/已完成</code> 标题与已屏蔽会话），从 <code>read_at</code> 起满 <strong>30 分钟</strong>首次提醒并附 <code>next_step</code>，随后按 <code>+1h/+2h/+4h/+8h</code> 阶梯退避最多提醒 <strong>5 次</strong>；内置升级冷启动基线防刷屏、<code>23:00–09:00</code> 夜间静默（不影响 P0/P1）与 <code>alerts_control</code> 本轮/永久快捷屏蔽。</div>
+            <div class="d-val">以<strong>「已读未续」</strong>替代默认 30s 无条件完成推送（<code>push_milestones=False</code>，保留 <code>--push-milestones</code> 开关；已取消 <code>unread_stale</code> 未读提醒，避免与 Codex 客户端原生未读红点/通知重复）：用户点开阅读（<code>has_unread=False</code>）后复用 Layer 2 摘要新增的 <code>followup_status</code>（仅 <code>awaiting_user</code> 生效，排除 <code>HOLD/已完成</code> 标题与已屏蔽会话），从 <code>read_at</code> 起满 <strong>30 分钟</strong>首次提醒并附 <code>next_step</code>，随后按 <code>+1h/+2h/+4h/+8h</code> 阶梯退避最多提醒 <strong>5 次</strong>；内置升级冷启动基线防刷屏、<code>23:00–09:00</code> 夜间静默（不影响 P0/P1）与 <code>alerts_control</code> 本轮/永久快捷屏蔽。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D13 · 全通知与统一派发交互卡片（v1.7）</span><span class="badge ok">已确认</span></div>
@@ -994,6 +994,10 @@
           <div class="decision-item">
             <div class="d-key"><span>D14 · 桌面端离线/休眠保活与实时在途工具透出（v1.8）</span><span class="badge ok">已确认</span></div>
             <div class="d-val">解决笔记本休眠、Remote SSH 断连或子代理无人订阅导致远端会话干等桌面动态工具（<code>codex_app.*</code>）卡死的问题：① <strong>覆盖范围</strong>：同时保活处于 <code>active</code> 的<strong>顶层业务会话与活跃子代理</strong>，离场即 <code>thread/unsubscribe</code> 释放（永不退订 Router）；② <strong>零抢占宽限期</strong>：顶层心跳 <code>codex_app.update_running_summary</code> 宽限 <strong>5s</strong>（桌面在线时 20–70ms 即完成并自动撤回定时器）、子代理心跳宽限 <strong>1s</strong>、其余 <code>codex_app.*</code> 工具宽限 <strong>15s</strong>；③ <strong>语义诚实的正常响应</strong>：宽限期满桌面无更新时统一返回 <code>success: true</code> 与按工具定制的如实说明（如 <code>"Running summary updated."</code> / 空附件列表 / 桌面离线无终端更新），避免返回错误码诱发模型反复重试；④ <strong>绝对安全边界 + 卡滞工具透出</strong>：严格绝不代答审批、用户输入、确认卡片与非 <code>codex_app</code> 工具，并借已订阅连接实时追踪 <code>item/started</code> / <code>item/tool/call</code>，使真实 <code>silent_hang</code> 告警直接显示具体卡住的工具名（<code>--no-keepalive</code> 可显式关闭）。</div>
+          </div>
+          <div class="decision-item">
+            <div class="d-key"><span>D15 · 两档高优跟进、行为消退与主动 TODO 发现（v1.9）</span><span class="badge ok">已确认</span></div>
+            <div class="d-val">采用极简<strong>两档优先级（默认「普通」/ 标记「高优」）</strong>，通过新增第 7 个 MCP 工具 <code>priorities_control</code>（<code>readOnlyHint: true</code>）管理「高优关注项」：① <strong>组合匹配与自动继承</strong>：支持目标项目/目录 + 主题关键词 + 显式绑定/排除会话（优先级 <code>excluded &gt; pinned &gt; project &gt; keyword</code>），新开或分叉会话自动继承高优；② <strong>即时生效 + 无显式有效期 + 行为消退</strong>：用户在对话中提及某事项高优时直接生效并回传「高优关注确认卡」纠偏；不要求用户预先设过期日，以 7 天为内部默认基线，按用户真实精力流向判定消退（条件 A：高优无推进 <code>&ge;3 天</code> 且精力转向其他项目 <code>&ge;2</code> 个会话或活跃分 <code>&ge;3</code>；条件 B：无推进 <code>&ge;7 天</code> 且关联会话均完结/为空或有其他项目活动；周末休假不误判），叠加 <strong>12h 连续消抖</strong>后推确认卡（「降回普通」/「继续保持高优」带 7 天冷却）；③ <strong>高优全面提速</strong>：已读未续缩至 <code>10m</code> + <code>+20m/+40m/+1h/+2h</code>（上限 5 次）、正常回合完成（<code>30s</code> 稳定窗后）推精简进展卡（<code>priority_milestone</code>）、审批超时提前至 <code>2m</code>、静默卡滞提前至 <code>5m</code>、摘要心跳缩至 <code>90s</code>，总览自动置顶标 <code>[高优]</code>，且严格遵守 <code>23:00–09:00</code> 夜间静默（仅 P0/P1 放行）；④ <strong>会话级 TODO 主动扫描与安全派发闭环</strong>：仅扫高优相关会话的对话与计划上下文（绝不扫代码仓 <code>// TODO:</code>），初扫覆盖受管会话 + 近 7 天未归档顶层会话，稳态按事件驱动 + <code>60m</code> 巡检，持久化去重（<code>proposed / accepted / snoozed / dismissed / done</code>，点过「不用做」永不再提、原会话完成后自动销项），按关注项批量推卡（每次最多 5 条），点「去做」经 <code>session_dispatch</code> 统一派发确认卡确认后再执行（零静默越权下发）。</div>
           </div>
         </div>
       </section>
@@ -1199,7 +1203,7 @@
             <rect x="38" y="190" width="215" height="80" rx="9" fill="#eff6ff" stroke="#60a5fa" />
             <text x="145" y="211" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e3a8a">Router Session（单实例）</text>
             <text x="145" y="229" text-anchor="middle" font-size="11" fill="#334155">普通 Thread + Router Skill</text>
-            <text x="145" y="246" text-anchor="middle" font-size="10.5" fill="#475569">调用 6 个 MCP 工具 + 弹确认卡片</text>
+            <text x="145" y="246" text-anchor="middle" font-size="10.5" fill="#475569">调用 7 个 MCP 工具 + 弹确认卡片</text>
             <text x="145" y="261" text-anchor="middle" font-size="10.5" fill="#2563eb">Codex 原生压缩 · 原生置顶（Pinned）</text>
 
             <rect x="274" y="190" width="268" height="80" rx="9" fill="#f8fafc" stroke="#94a3b8" />
@@ -1220,7 +1224,7 @@
 
             <rect x="722" y="190" width="110" height="78" rx="8" fill="#ffffff" stroke="#5eead4" />
             <text x="777" y="212" text-anchor="middle" font-size="12" font-weight="700" fill="#115e59">MCP 入口</text>
-            <text x="777" y="230" text-anchor="middle" font-size="10.5" fill="#475569">6 个通用工具</text>
+            <text x="777" y="230" text-anchor="middle" font-size="10.5" fill="#475569">7 个通用工具</text>
             <text x="777" y="245" text-anchor="middle" font-size="10.5" fill="#475569">支持 Elicitation</text>
             <text x="777" y="260" text-anchor="middle" font-size="10.5" fill="#475569">桥接 Daemon</text>
 
@@ -1300,10 +1304,10 @@
           <li><strong>② 本地共享 <code>codex app-server</code></strong>：作为唯一事实来源（Source of Truth）托管全部会话的运行态、对话历史与权限流。它通过本机 Unix Domain Socket（<code>app-server-control.sock</code>，WebSocket + JSON-RPC 2.0）同时服务于桌面端、CLI 与 Router Daemon。</li>
           <li><strong>③ Codex 插件壳（<code>.codex-plugin</code>）</strong>：负责“安装即生效”的集成胶水，包含三项静态声明：
             (a) <strong>Router Skill</strong>（约束 <code>router session</code> 的汇报风格、忙态分析方法与播报格式）；
-            (b) <strong>MCP Server</strong>（以轻量 stdio 桥接进程将 Router Daemon 的 6 个通用工具暴露给 <code>router session</code>，支持原生的 <code>elicitation/create</code> 表单请求）；
+            (b) <strong>MCP Server</strong>（以轻量 stdio 桥接进程将 Router Daemon 的 7 个通用工具暴露给 <code>router session</code>，支持原生的 <code>elicitation/create</code> 表单请求）；
             (c) <strong>Async Hooks</strong>（随插件 <code>hooks/hooks.json</code> 分发，原生以 <code>source: "plugin"</code> / <code>trusted</code> 跨目录生效，同时监听互斥的 <code>Stop</code> 与 <code>Interrupt</code> 以及 <code>SessionStart</code>、<code>PermissionRequest</code>、<code>PostToolUse</code>，补充工具级细粒度遥测并自动拉起保活 Daemon）。</li>
-          <li><strong>④ Router Daemon（本地常驻服务）</strong>：独立运行在用户态后台进程中（通过 PID 文件锁保证单实例），内部包含 8 个职责清晰的模块：
-            <code>AppServer Client</code>（长连接、RPC 重试与反向 <code>ServerRequest</code> 分发/回包）、<code>State &amp; Ingest Engine</code>（事实状态同步与增量游标）、<code>Incremental Summarizer</code>（轻量 LLM 摘要与 <code>followup_status</code> 分流）、<code>Dispatch Coordinator</code>（跨会话任务派发、worktree 隔离与 <code>dispatch_proposals</code> 防重放）、<code>Anomaly, Follow-up &amp; Push Engine</code>（异常判定、四级自动修复、滞留跟进、去重冷却与空闲推送）、<code>Task Scheduler</code>（v1.5 通用定时与延迟任务调度引擎）、<code>Interactive Card Renderer</code>（v1.7 <code>cards.py</code>，零 LLM 成本确定性渲染全通知卡片与统一派发卡片并自动滚动清理）以及 <code>Desktop Keep-Alive Manager</code>（v1.8 <code>keepalive.py</code>，按零抢占宽限期保活桌面离线期间的活跃顶层会话与子代理并透出实时在途工具）。</li>
+          <li><strong>④ Router Daemon（本地常驻服务）</strong>：独立运行在用户态后台进程中（通过 PID 文件锁保证单实例），内部包含 9 个职责清晰的模块：
+            <code>AppServer Client</code>（长连接、RPC 重试与反向 <code>ServerRequest</code> 分发/回包）、<code>State &amp; Ingest Engine</code>（事实状态同步与增量游标）、<code>Incremental Summarizer</code>（轻量 LLM 摘要与 <code>followup_status</code> 分流）、<code>Dispatch Coordinator</code>（跨会话任务派发、worktree 隔离与 <code>dispatch_proposals</code> 防重放）、<code>Anomaly, Follow-up &amp; Push Engine</code>（异常判定、四级自动修复、滞留跟进、去重冷却与空闲推送）、<code>Task Scheduler</code>（v1.5 通用定时与延迟任务调度引擎）、<code>Interactive Card Renderer</code>（v1.7 <code>cards.py</code>，零 LLM 成本确定性渲染全通知卡片、统一派发卡片及 v1.9 高优确认/TODO/消退卡片并自动滚动清理）、<code>Desktop Keep-Alive Manager</code>（v1.8 <code>keepalive.py</code>，按零抢占宽限期保活桌面离线期间的活跃顶层会话与子代理并透出实时在途工具）以及 <code>Priority &amp; TODO Manager</code>（v1.9 <code>priority.py</code>，负责高优关注项组合匹配、跟进与预警提速、行为消退消抖判定以及会话上下文增量 TODO 扫描与自动销项）。</li>
           <li><strong>⑤ 本地持久存储（SQLite）</strong>：独立于 Codex 自身数据库存放于 <code>~/.codex/router/state.sqlite</code>（启用 WAL 模式），保存单实例绑定 ID、被管会话最新摘要、告警去重窗口与派发审计日志。即使 <code>router session</code> 被删除或上下文被 Codex 压缩，全局状态依然完整可恢复。</li>
           <li><strong>⑥ 安全与故障隔离边界</strong>：所有通信严格限制在本机回环/Unix Socket（权限 <code>0600</code>），不监听公网端口；<strong>Router Daemon 任何异常退出或重启均不会中断任何正在运行的业务 session</strong>，重连后自动通过 <code>thread/list</code> 与增量游标补齐状态。</li>
         </ul>
@@ -1679,7 +1683,7 @@
             <ul>
               <li><span class="badge p0">P0 紧急</span> Tier 4 不可恢复硬异常，或 Tier 1–3 自动修复耗尽 2 次后仍失败（及压缩超时/续跑失败合成 P0）→ <strong>立即调度推送</strong>（按 <code>latest_turn_id</code> 永久去重），同时支持触发可选桌面通知 / IM 副通道。</li>
               <li><span class="badge p1">P1 需介入</span> 人工阻塞超时、死循环、静默卡死 → <strong>短窗口聚合（15s）后推送</strong>，避免多个并发异常刷屏。</li>
-              <li><span class="badge p2">P2 滞留跟进（v1.6 主推）</span> 默认关闭 30s 无条件 <code>milestone</code> 推送（<code>push_milestones=False</code>，可由 <code>--push-milestones</code> 恢复），改推<strong>未读滞留（<code>unread_stale</code>，完成 15m 未看，最多 1 次）</strong>与<strong>已读未续（<code>read_idle</code>，<code>awaiting_user</code> 会话已读 30m 无下一步，阶梯退避最多 5 次）</strong>；受夜间静默窗口 <code>23:00–09:00</code> 约束。</li>
+              <li><span class="badge p2">P2 滞留跟进（v1.6+ 主推）</span> 默认关闭 30s 无条件 <code>milestone</code> 推送（<code>push_milestones=False</code>，可由 <code>--push-milestones</code> 恢复），且不重复发送未读提醒（交给 Codex 原生未读通知），聚焦推送<strong>已读未续（<code>read_idle</code>，<code>awaiting_user</code> 会话已读 30m 无下一步，阶梯退避最多 5 次）</strong>；受夜间静默窗口 <code>23:00–09:00</code> 约束。</li>
               <li><span class="badge p3">P3 过程态</span> 普通工具调用、文件改动、中间推理 → <strong>仅更新 SQLite 事实态，永不主动推送</strong>。</li>
             </ul>
           </div>
@@ -1689,7 +1693,7 @@
               <li><strong>空闲直推与未读驱动（Spike 3 已实测验证）</strong>：检测到 <code>router session</code> 处于 <code>idle</code> 时，Daemon 在独立连接上可直接调用 <code>turn/start(turnTrigger="router_proactive_push", effort="low")</code>（若为 <code>notLoaded</code> 则以完整 Router 瘦身配置 <code>thread/resume(excludeTurns: true)</code>）。Turn 结束后 <code>app-server</code> 自动广播 <code>thread/readState/changed</code>，将 <code>firstUnread</code> 从 <code>null</code> 翻转为本次推送 <code>turnId</code>，稳定驱动侧边栏未读标记。</li>
               <li><strong>方案 2A 零工具直出卡片与隐形深链注入（v1.3–v1.4 校准）</strong>：由于 <code>turn/start</code> 会产生一次真实 LLM 回合与上方单行灰气泡，v1.3 将强约束固化进持久化 <code>baseInstructions</code> 与 <code>&lt;router_cwd&gt;/AGENTS.md</code>：Router 识别 <code>🔔 [Router 推送</code> 前缀后<strong>严禁调用任何工具、严禁使用“收到 / 好的 / 我查一下”等应答口吻</strong>，以 <code>effort="low"</code> 在 1–2 秒内直接输出极简分点通知卡片。同时实测发现把原始 Markdown URL 塞进用户灰气泡既不美观，又容易被轻量模型在数十轮无链接历史惯性下剥离；因此推送引擎在 <code>turn/start</code> 前优先通过 UI 不可见的 <code>thread/inject_items(role="developer")</code> 注入本次推送的完整 <code>[会话标题](codex://threads/&lt;thread_id&gt;[?hostId=...])</code> 与严格卡片模板，保持可见用户气泡为极简纯文本（≤<code>420</code> 字符），由 <code>turn/start</code> 负责渲染与点亮未读；若服务端不支持 <code>thread/inject_items</code>，则自动降级为 <code>format_push_user_line(..., include_links=True)</code>（单行预算 <code>1400</code> 字符，截断时绝不腰斩 URL）。</li>
               <li><strong>忙时排队聚合</strong>：若用户正在 <code>router session</code> 对话（<code>active</code>），待推事件暂存本地缓冲队列并按 <code>threadId</code> 合并去重；待当前回合结束后静默等待 2 秒再统一发送，绝不抢占用户对话。</li>
-              <li><strong>稳态观察窗 + 推送前二次状态复核（Self-Heal Cancel）</strong>：P1 异常入队后须等待 <code>push_settle_seconds = 30s</code> 稳定观察窗（已经历 15m/30m 滞留阈值的 <code>unread_stale</code>/<code>read_idle</code> 免重复等待）；真正调用 <code>turn/start</code> 前再次按 SQLite 最新状态复核——已自愈的 <code>retry_loop</code>、已解除的审批阻塞、推送前已被用户点开的 <code>unread_stale</code>、已屏蔽/开启新回合/被更高次提醒覆盖的 <code>read_idle</code> 自动标为 <code>expired</code> 并跳过推送。</li>
+              <li><strong>稳态观察窗 + 推送前二次状态复核（Self-Heal Cancel）</strong>：P1 异常入队后须等待 <code>push_settle_seconds = 30s</code> 稳定观察窗（已经历 30m 滞留阈值的 <code>read_idle</code> 免重复等待）；真正调用 <code>turn/start</code> 前再次按 SQLite 最新状态复核——已自愈的 <code>retry_loop</code>、已解除的审批阻塞、历史遗留 <code>unread_stale</code>，以及已屏蔽/开启新回合/被更高次提醒覆盖的 <code>read_idle</code> 自动标为 <code>expired</code> 并跳过推送。</li>
             </ul>
           </div>
         </div>
@@ -1747,9 +1751,9 @@
           </ul>
         </div>
 
-        <h3>7.5 完成后滞留跟进提醒引擎与交互屏蔽机制（v1.6 新增）</h3>
+        <h3>7.5 完成后滞留跟进提醒引擎与交互屏蔽机制（v1.6+）</h3>
         <p>
-          在多会话并行工作流中，除了「Agent 报错/卡死」外，另一类高频遗漏场景是<strong>Agent 已经正常完成了一轮工作，但用户一直没点开看，或者点开看完后被突发事务打断而忘记给出下一步指令</strong>。v1.6 引入独立的 <code>followup.py</code> 滞留跟进提醒引擎，以精准催办替代原本 30 秒无条件完成推送（<code>push_milestones=False</code>，可用 <code>--push-milestones</code> 恢复）：
+          在多会话并行工作流中，除了「Agent 报错/卡死」外，另一类高频遗漏场景是<strong>Agent 已经正常完成了一轮工作，用户点开看完后被突发事务打断而忘记给出下一步指令</strong>（未读场景由 Codex 客户端原生未读红点与通知承接，Router 不重复推送未读提醒）。<code>followup.py</code> 滞留跟进提醒引擎以精准「已读未续」催办替代原本 30 秒无条件完成推送（<code>push_milestones=False</code>，可用 <code>--push-milestones</code> 恢复）：
         </p>
         <div class="table-wrap">
           <table>
@@ -1763,15 +1767,15 @@
             </thead>
             <tbody>
               <tr>
-                <td><span class="badge p2">未读滞留</span><br/><code>unread_stale</code></td>
-                <td>顶层会话正常完成并转入 <code>idle</code> / <code>notLoaded</code> 后，<code>has_unread == True</code> 持续满 <strong>15 分钟</strong>（从 <code>completed_at</code> 起算）。</td>
-                <td>同一完成回合最多提醒 <strong>1 次</strong>（按 <code>thread_id:unread_stale:turn_id:1</code> 永久去重）。</td>
-                <td><strong>无条件触发</strong>（即便 Layer 2 判定任务已 <code>completed</code>，用户至少还没查看最终结果）；若真正推送前用户已打开阅读（<code>thread/readState/changed</code> 翻转为 <code>has_unread=False</code>），推送器二次复核直接将事件过期为 <code>expired</code>。</td>
+                <td><span class="badge">未读会话（已取消提醒）</span><br/><code>has_unread == True</code></td>
+                <td>跳过推送，交给 Codex 原生未读标记与桌面通知处理。</td>
+                <td><strong>0 次</strong>（升级前若存在遗留 pending <code>unread_stale</code>，推送前二次校验自动过期）。</td>
+                <td>避免与 Codex 客户端自带提醒重复；当用户后续点开阅读（<code>has_unread: True → False</code>）时，状态库立即记下 <code>read_at</code> 并无缝转入下方「已读未续」计时。</td>
               </tr>
               <tr>
                 <td><span class="badge p2">已读未续</span><br/><code>read_idle</code></td>
-                <td><code>has_unread == False</code> 且持续无新回合满 <strong>30 分钟</strong>（从 <code>read_at</code> 起算；若完成时用户正好停留在原窗口而从未亮红点，则从 <code>completed_at</code> 起算）。</td>
-                <td>同一完成回合最多提醒 <strong>5 次</strong>：首次 <code>30m</code>，后续按 <strong><code>+1h / +2h / +4h / +8h</code></strong> 阶梯退避（均从 <code>last_reminded_at</code> 起算）。</td>
+                <td><code>has_unread == False</code> 且持续无新回合：普通会话满 <strong>30 分钟</strong>、高优会话（v1.9）提速至满 <strong>10 分钟</strong>（从 <code>read_at</code> 起算；若完成时用户正好停留在原窗口而从未亮红点，则从 <code>completed_at</code> 起算）。</td>
+                <td>同一完成回合最多提醒 <strong>5 次</strong>：普通会话首次 <code>30m</code> 后按 <strong><code>+1h / +2h / +4h / +8h</code></strong> 退避；高优会话首次 <code>10m</code> 后按 <strong><code>+20m / +40m / +1h / +2h</code></strong> 退避（均从 <code>last_reminded_at</code> 起算）。</td>
                 <td><strong>精准语义过滤</strong>：复用 Layer 2 轻量摘要器新增的 <code>followup_status</code>，仅对 <code>awaiting_user</code> 触发（自动跳过 <code>completed</code> / <code>waiting_external</code> / <code>on_hold</code>）；额外排除标题含 <code>【HOLD】</code>/<code>[HOLD]</code>/<code>【已完成】</code>/<code>[DONE]</code>/<code>【已结束】</code>/<code>【归档】</code>/<code>【暂缓】</code>、当前有未处理 P0/P1 告警或已被屏蔽的会话；文案直出 <code>next_step</code> 提示待办动作。</td>
               </tr>
             </tbody>
@@ -1781,7 +1785,7 @@
           <div class="card white">
             <div class="card-title">冷启动保护、夜间静默与跨夜防连爆</div>
             <ul>
-              <li><strong>升级冷启动零刷屏</strong>：当 v1.5 升级到 v1.6 或 Daemon 首次扫描到历史上早已处于已读空闲态的旧会话时，自动将当前旧回合记为已基线静默，绝不在重启瞬间把几十个历史旧会话全部推一遍；仅对最近 24 小时内仍处于 <code>has_unread=True</code> 的完成会话保留 1 次未读提醒。</li>
+              <li><strong>升级冷启动零刷屏</strong>：当 Daemon 首次扫描到历史上早已处于已读空闲态的旧会话时，自动将当前旧回合记为已基线静默，绝不在重启瞬间把几十个历史旧会话全部推一遍；对最近 24 小时内尚未阅读（<code>has_unread=True</code>）的完成会话保持未屏蔽，待用户后续点开阅读后再自然进入已读未续计时。</li>
               <li><strong>精确阅读时刻与 WS 竞态收敛</strong>：全局广播 <code>thread/readState/changed</code> 在 <code>has_unread: True → False</code> 时实时写下 <code>read_at</code>；若 WS 先收到 <code>active → idle</code> 而尚未拿到最终 <code>completed_turn_id</code>，先占位 <code>__pending__</code> 并在随后的只读对账中补齐真实回合 ID 且保留原始 <code>completed_at</code>。</li>
               <li><strong>夜间静默窗口（<code>23:00–09:00</code>）</strong>：按本机时区屏蔽 P2 滞留提醒生成与推送（可用 <code>--no-quiet-hours</code> 关闭），<strong>永不阻塞 P0/P1 异常告警</strong>；因退避锚点为 <code>last_reminded_at</code> 且推送器自动过期已被更高次提醒取代的旧待推事件，次日 09:00 醒来至多只推最新 1 条，不会连爆。</li>
             </ul>
@@ -1792,10 +1796,12 @@
               <li><strong>通用快捷屏蔽（全端兜底）</strong>：扩展现有 <code>alerts_control</code> 工具（不新增碎片化工具），提供 <code>suppress_followup</code>（<code>scope="current_turn"</code> 仅静默当前完成回合，下次发新指令后自动恢复；<code>scope="session"</code> 永久静默该会话滞留提醒）与 <code>unsuppress_followup</code>，并立刻使该会话在队列中的 pending 滞留事件失效。</li>
               <li><strong>v1.7 全面接入 Codex Desktop 原生交互通知卡片</strong>：由 <code>src/codex_router/cards.py</code> 用确定性 HTML 模板将通知卡片直接写入 Router 线程可视化目录（<code>~/.codex/visualizations/&lt;YYYY&gt;/&lt;MM&gt;/&lt;DD&gt;/&lt;router_thread_id&gt;/</code>，按修改时间自动保留最近 <code>80</code> 个文件），通过官方 <code>visualize</code> 插件校验（<code>render.py --check</code>），<strong>零 LLM 生成 token 且样式 100% 稳定</strong>。</li>
               <li><strong>完整会话进展展示、原生深链跳转与差异化控制按钮</strong>：每条通知卡片不再只写单行告警，而是完整呈现目标会话的 <code>project</code>、<code>git_branch</code>、<strong>大方向（<code>mission</code>）</strong>、<strong>当前进展（<code>progress_short</code>）</strong>、非空阻塞风险、剥离冗余尾段后的事件详情与 <code>next_step</code>；同批多条事件收敛为一张 <code>.card</code>（以 <code>&lt;hr&gt;</code> 分隔）。卡片标题与<code>前往会话</code>均渲染为原生 <code>&lt;a href="codex://threads/..."&gt;</code> 深链直接跳转对应会话（不消耗额外 LLM 回合）；控制类按钮在点击事件同步调用栈内直接调 <code>window.openai.sendFollowUpMessage</code>（满足浏览器 <code>userActivation</code> 约束）发出 <code>[Router卡片操作]</code> 结构化指令并用 <code>setWidgetState</code> 持久化状态，按事件类型提供精准动作：
-                (a) <code>unread_stale</code> / <code>read_idle</code>：<code>屏蔽本轮提醒</code>、<code>永久屏蔽此会话</code>、<code>前往会话</code>（深链）；
+                (a) <code>read_idle</code>：<code>屏蔽本轮提醒</code>、<code>永久屏蔽此会话</code>、<code>前往会话</code>（深链）；
                 (b) <code>hard_error</code>：<code>前往会话</code>（深链）、<code>发起分叉续接</code>、<code>确认已知晓</code>；
                 (c) <code>human_block_timeout</code> / <code>silent_hang</code> / <code>retry_loop</code>：<code>前往会话</code>（深链）、<code>静默 1 小时</code>、<code>确认已知晓</code>；
-                (d) <code>milestone</code>：<code>前往会话</code>（深链）、<code>屏蔽本轮后续提醒</code>。</li>
+                (d) <code>milestone</code> / <code>priority_milestone</code>：<code>前往会话</code>（深链）、<code>屏蔽本轮后续提醒</code>；
+                (e) <code>priority_fadeout</code>（v1.9 高优消退确认卡）：<code>降回普通</code>、<code>继续保持高优</code>（重设 7 天冷却）；
+                (f) <code>priority_todo</code>（v1.9 高优 TODO 发现卡，<code>write_priority_todo_card</code>）：展示所属高优关注项、来源会话原生 <code>codex://</code> 深链、发现依据与建议事项，逐条提供 <code>去做</code>（跳转 <code>session_dispatch</code> 统一派发确认卡）、<code>暂缓 24h</code>、<code>不用做</code>（永久忽略）；另在设定/更新高优关注项时即时回传「高优关注确认卡」（<code>write_priority_focus_card</code>）用于核对已命中会话并一键排除或降回普通。</li>
               <li><strong>正文与卡片零重复 + 无卡文本兜底</strong>：当已生成交互通知卡片时，隐形 <code>developer</code> 上下文强制要求助手在卡片上方<strong>仅输出每条 1 行原生 Markdown 可点击直达链接</strong>（绝不重复卡片内已有的进展/现象/建议动作/屏蔽提示，且兼作宿主 iframe 屏蔽自定义 <code>codex://</code> 协议时的 1-click 直达保底），紧接末行原样透传内联卡片引用；同时同步剥离灰色用户气泡中冗余的<code>建议下一步</code>。在 CLI/VSCode 或启用 <code>--no-cards</code> 无卡片时自动回退完整分点文本与自然语言操作；插件白名单自动放行 <code>visualize@openai-curated-remote</code> 与 <code>visualize@openai-bundled</code>。</li>
             </ul>
           </div>
@@ -2122,9 +2128,9 @@
           </ul>
         </div>
 
-        <h3>9.2 极简通用 MCP 工具集（6 个长期稳定契约）</h3>
+        <h3>9.2 极简通用 MCP 工具集（7 个长期稳定契约）</h3>
         <p>
-          遵循“不为单一案例设计 ad-hoc 专用字段或碎片工具”的设计原则，Router Daemon 仅向 <code>router session</code> 暴露 <strong>6 个语义清晰、高内聚的通用 MCP 工具</strong>；复杂的自然语言理解、归因与交互语气统一交给 Router Skill 约束：
+          遵循“不为单一案例设计 ad-hoc 专用字段或碎片工具”的设计原则，Router Daemon 仅向 <code>router session</code> 暴露 <strong>7 个语义清晰、高内聚的通用 MCP 工具</strong>；复杂的自然语言理解、归因与交互语气统一交给 Router Skill 约束：
         </p>
         <div class="table-wrap">
           <table>
@@ -2141,13 +2147,13 @@
                 <td><code>sessions_list</code></td>
                 <td><span class="badge ok">只读</span></td>
                 <td><code>scope?: "active" | "recent" | "search"</code><br/><code>query?: string</code>, <code>cwd?: string</code></td>
-                <td>默认返回经压缩瘦身（<code>~4–5KB</code>）的被管顶层 session 总览：含预聚合的 <code>projects_summary</code>（每项均附 <code>total</code> / <code>active</code> 及最近活跃会话工作目录 <code>cwd</code>，供新建会话直接复用，免二次调 <code>session_detail</code>）与单条 <code>project</code> 归属、实时事实态、<code>display_title</code>、可点击深链 <code>thread_url</code>、总览档摘要（<code>mission</code> + ≤50 字 <code>progress_short</code> + <code>blocker</code> + <code>next_step</code>）与 <code>subagents_summary</code> 折叠计数；<code>scope="search"</code> 透传 <code>thread/list</code> 检索历史归档会话并同样附带 <code>thread_url</code>。</td>
+                <td>默认返回经压缩瘦身（<code>~4–5KB</code>）的被管顶层 session 总览：v1.9 起高优会话自动置顶排序并透出 <code>priority: "high" | "normal"</code>、<code>priority_focuses</code> 与顶层 <code>high_priority_focuses</code> 摘要；同时包含预聚合的 <code>projects_summary</code>（附 <code>total</code> / <code>active</code> 及最近活跃 <code>cwd</code>，供新建会话直接复用）、单条 <code>project</code> 归属、实时事实态、<code>display_title</code>、可点击深链 <code>thread_url</code>、总览档摘要（<code>mission</code> + ≤50 字 <code>progress_short</code> + <code>blocker</code> + <code>next_step</code>）与 <code>subagents_summary</code> 折叠计数；<code>scope="search"</code> 透传 <code>thread/list</code> 检索历史归档会话并同样附带 <code>thread_url</code>。</td>
               </tr>
               <tr>
                 <td><code>session_detail</code></td>
                 <td><span class="badge ok">只读</span></td>
                 <td><code>thread_id: string</code><br/><code>recent_turns?: number</code></td>
-                <td>返回目标 session 的完整深链 <code>thread_url</code>、详版摘要（<code>progress_detail</code> + <code>session_glossary</code>）、近期时间正序 turns/items 轨迹、排队任务列表（<code>thread/queue/list</code>）、Git 分支与工作区脏状态（供忙态研判）、<code>auto_recovery</code> 自动修复状态与尝试轨迹以及子代理/异常诊断详情。</td>
+                <td>返回目标 session 的完整深链 <code>thread_url</code>、v1.9 高优归属（<code>priority</code>、<code>priority_focuses</code> 及该会话关联的未处置 <code>priority_todos</code>）、详版摘要（<code>progress_detail</code> + <code>session_glossary</code>）、近期时间正序 turns/items 轨迹、排队任务列表（<code>thread/queue/list</code>）、Git 分支与工作区脏状态（供忙态研判）、<code>auto_recovery</code> 自动修复状态与尝试轨迹以及子代理/异常诊断详情。</td>
               </tr>
               <tr>
                 <td><code>session_dispatch</code></td>
@@ -2172,6 +2178,12 @@
                 <td><span class="badge p2">调度</span></td>
                 <td><code>action: "list" | "create" | "update" | "pause" | "resume" | "delete" | "trigger_now"</code><br/><code>schedule_id?: string</code>, <code>name?: string</code>, <code>prompt?: string</code><br/><code>schedule_kind?: "once" | "interval" | "daily"</code><br/><code>delay_minutes?: number</code>, <code>run_at?: string</code>, <code>interval_minutes?: number</code>, <code>align_to_clock?: boolean</code>, <code>daily_time?: string</code>, <code>weekdays?: string[]</code>, <code>only_if_active?: boolean</code></td>
                 <td>按需管理 Router 的通用定时（scheduled）与延迟（delayed）任务（<strong>默认零任务</strong>，声明 <code>annotations.readOnlyHint: true</code> 以满足 Spike 2 硬约束）。支持一次性延迟/定时、固定间隔循环（含本地时钟刻度对齐）、每日/按星期固定时刻，以及 <code>only_if_active</code> 静默跳过与 <code>trigger_now</code> 手动立即试跑（不扰动周期计划）；每次响应均回传 <code>now_local</code> 与人类可读调度描述，便于 Router 准确回告下次触发时刻。</td>
+              </tr>
+              <tr>
+                <td><code>priorities_control</code></td>
+                <td><span class="badge p2">优先级</span></td>
+                <td><code>action: "list" | "set" | "update" | "downgrade" | "keep_high" | "list_todos" | "act_todo" | "scan_now"</code><br/><code>focus_id?: string</code>, <code>name?: string</code>, <code>description?: string</code><br/><code>projects?: string[]</code>, <code>keywords?: string[]</code><br/><code>pinned_thread_ids?: string[]</code>, <code>excluded_thread_ids?: string[]</code><br/><code>add_*/remove_*</code>（增量调整字段）<br/><code>todo_id?: string</code>, <code>todo_action?: "accept" | "snooze" | "dismiss" | "done"</code>, <code>snooze_hours?: number</code></td>
+                <td>管理两档优先级（「普通」/「高优」）高优关注项与相关会话 TODO 发现（声明 <code>annotations.readOnlyHint: true</code>）：<code>set</code>/<code>update</code> 即时落盘组合匹配规则并返回可交互「高优关注确认卡」（<code>card_reference</code>）及已命中会话深链；<code>downgrade</code>/<code>keep_high</code> 分别降回普通或确认继续保持高优（重设 7 天消退冷却）；<code>scan_now</code> 手动触发增量会话级 TODO 扫描；<code>list_todos</code> 与 <code>act_todo</code> 负责待办查询与处置，其中 <code>todo_action="accept"</code> 返回 <code>dispatch_hint</code> 引导 Router 立刻调 <code>session_dispatch</code> 弹出统一派发确认卡（绝不绕过确认静默派发）。</td>
               </tr>
             </tbody>
           </table>
@@ -2231,6 +2243,82 @@
               <li><strong>绝不越权代答人工决策</strong>：<code>DesktopKeepAliveManager.handle_server_request()</code> 运行在 <code>AppServerClient</code> 读线程中（永不发起同步 RPC 避免死锁），且在入口硬编码禁止列表，严格忽略 <code>item/commandExecution/requestApproval</code>、<code>item/fileChange/requestApproval</code>、<code>item/tool/requestUserInput</code>、<code>mcpServer/elicitation/request</code> 以及任何非 <code>codex_app</code> 命名空间的动态工具。用户的人工审批、选项输入与交互确认请求 100% 留给人类处理。</li>
               <li><strong>补齐 <code>silent_hang</code> 真实卡滞工具名</strong>：过去 <code>thread/items/list</code> 只读已落盘历史条目，某些卡在未落盘在途调用的会话在触发 <code>silent_hang</code> 时会显示「无进行中工具且无新输出」。v1.8 顺手利用活跃订阅流实时追踪 <code>item/started</code>、<code>item/tool/call</code> 与 <code>item/completed</code>（覆盖 <code>commandExecution</code>、<code>mcpToolCall</code>、<code>dynamicToolCall</code>、<code>collabAgentToolCall</code>、<code>webSearch</code>、<code>fileChange</code>、<code>sleep</code> 等），在 <code>inspect_thread_facts()</code> 中按启动最早原则透出真实卡住的工具名（如 <code>mcpToolCall(faultscout.query_logs)</code>）。</li>
               <li><strong>防误刷静默计时与运维开关</strong>：仅当服务端在 <code>item/started</code> 中明确下发真实 <code>startedAtMs</code> 时才参与活跃时间校准，对 <code>thread/resume</code> 瞬间重放的 <code>item/tool/call</code> 保持 <code>started_at=None</code>，防止重放事件掩盖真实久卡会话；Daemon 对账日志新增 <code>keepalive_sub</code> 与 <code>keepalive_ans</code> 指标，且提供 <code>codex-router daemon --no-keepalive</code> 开关按需关闭。</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>9.5 高优项目跟进、行为消退与主动 TODO 发现机制（v1.9）</h3>
+        <p>
+          在多条并行任务同时推进时，不同事项的紧急程度差异显著：常规任务只需兜底异常与低频防遗忘，而用户近期重点攻坚的项目需要<strong>更快的推进可见度、更早的阻塞预警、更紧的跟进节律，以及对相关会话遗漏待办的主动挖掘</strong>。v1.9 在 Router Daemon 中引入 <code>PriorityManager</code>（<code>src/codex_router/priority.py</code>）与第 7 个 MCP 工具 <code>priorities_control</code>，建立极简且可自退场的两档优先级体系（可用 <code>codex-router daemon --no-priority</code> 显式关闭，CLI 提供 <code>codex-router priorities</code> 只读查看）。
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 190px;">跟进与守护维度</th>
+                <th style="width: 240px;">普通会话（默认 <code>normal</code>）</th>
+                <th style="width: 260px;">高优会话（标记 <code>high</code>）</th>
+                <th>设计意图与夜间底线</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>已读未续催办</strong>（<code>read_idle</code>）</td>
+                <td>首次 <strong>30m</strong>，退避 <code>+1h / +2h / +4h / +8h</code>（最多 5 次）</td>
+                <td>首次 <strong>10m</strong>，退避 <code>+20m / +40m / +1h / +2h</code>（最多 5 次）</td>
+                <td>高优线看完被打断后更快拉回，仍保留 5 次上限防刷屏；仅作用于 <code>awaiting_user</code> 会话。</td>
+              </tr>
+              <tr>
+                <td><strong>回合完成阶段播报</strong></td>
+                <td>默认关闭（<code>push_milestones=False</code>）</td>
+                <td>开启（<code>priority_milestone</code>，<code>30s</code> 稳定窗后推精简进展卡）</td>
+                <td>第一时间感知高优线的推进成果，同时保持普通会话零干扰。</td>
+              </tr>
+              <tr>
+                <td><strong>人工阻塞超时预警</strong>（P1）</td>
+                <td>等待审批/用户输入满 <strong>5m</strong></td>
+                <td>提前至满 <strong>2m</strong></td>
+                <td>更早暴露卡在审批或选项输入的阻塞，缩短高优任务停摆时间。</td>
+              </tr>
+              <tr>
+                <td><strong>静默卡滞预警</strong>（P1）</td>
+                <td><code>active</code> 无新输出满 <strong>10m</strong></td>
+                <td>提前至满 <strong>5m</strong></td>
+                <td>结合 v1.8 实时在途工具名，更快发现挂起命令或超时工具调用。</td>
+              </tr>
+              <tr>
+                <td><strong>长任务运行摘要心跳</strong></td>
+                <td>每 <strong>180s</strong>（3 分钟）增量刷新</td>
+                <td>缩短至每 <strong>90s</strong> 增量刷新</td>
+                <td>随时查询总览或收到推送时，高优会话进展保持更高新鲜度。</td>
+              </tr>
+              <tr>
+                <td><strong>看板展示与夜间静默</strong></td>
+                <td>常规时间排序；<code>23:00–09:00</code> 静默所有 P2</td>
+                <td>总览自动置顶并标 <code>[高优]</code>；同样严守 <code>23:00–09:00</code> 静默 P2</td>
+                <td>夜间仅放行 P0/P1 紧急异常，高优的 P2 阶段播报、已读未续、TODO 与消退确认统一推迟至次日。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="grid-2" style="margin-top: 12px;">
+          <div class="card white">
+            <div class="card-title">组合匹配、即时生效与行为驱动消退（无显式有效期）</div>
+            <ul>
+              <li><strong>两档模型与四级匹配优先级</strong>：每条「高优关注项（<code>priority_focuses</code>）」支持组合配置：<code>projects</code>（仓库/目录名或路径）、<code>keywords</code>（匹配会话标题、<code>mission</code>、<code>progress</code> 与 <code>git_branch</code>）、<code>pinned_thread_ids</code>（显式绑定）与 <code>excluded_thread_ids</code>（显式排除）。匹配优先级严格为 <strong><code>excluded &gt; pinned &gt; project &gt; keyword</code></strong>；高优项目下后续新开或分叉（<code>fork</code>）的会话自动命中进入高优跟进，无需重复标注。</li>
+              <li><strong>即时生效 + 交互确认卡纠偏</strong>：用户在 Router 对话中自然提及「最近某项目是高优」时，Router 直接调用 <code>priorities_control(action="set")</code> 落盘生效并回传「高优关注确认卡」，列出当前已命中的全部会话及原生深链，支持一键排除误命中会话或立即降回普通，省去多问一轮的往返。</li>
+              <li><strong>行为驱动消退 + 12h 连续消抖（不设显式到期日）</strong>：由于用户难以在启动时预判完成日期，系统不设硬过期日，而是把 <strong>7 天</strong>作为内部默认基线，依据真实会话活跃与派发流向评估消退（绝不把后台只读摘要刷新算作用户投入）：
+                (a) <strong>条件 A（精力转移）</strong>：高优关注项已持续 <code>&ge;3 天</code> 无新活跃或派发，且期间用户在其他非高优项目上有明确推进（<code>&ge;2</code> 个其他活跃/近期会话，或「其他活跃会话数 + 其他派发次数」活跃分 <code>&ge;3</code>），天然避免把周末或短假误判为消退；
+                (b) <strong>条件 B（7 天内部基线）</strong>：高优关注项持续 <code>&ge;7 天</code> 无新推进，且关联会话均已标记 <code>completed/on_hold/HOLD/已完成</code>、已无匹配会话，或期间存在其他项目活动；
+                (c) <strong>12h 连续消抖与 7 天冷却</strong>：首次命中条件时仅写入 <code>fadeout_candidate_since</code> 观测，须连续满 <strong>12 小时</strong> 仍无新投入（一旦高优会话重回 <code>active</code> 或收到新派发立刻清零重算）才推送 <code>priority_fadeout</code> 确认卡；用户点「降回普通」则归档为 <code>normal</code>，点「继续保持高优」则写入 <strong>7 天</strong> <code>fadeout_cooldown_until</code> 冷却期内不再重复打扰。</li>
+            </ul>
+          </div>
+          <div class="card white">
+            <div class="card-title">会话级 TODO 主动扫描、去重销项与确认派发闭环</div>
+            <ul>
+              <li><strong>严格限定扫描范围与触发节奏</strong>：仅扫描高优关注项关联会话的<strong>对话历史与未完成计划上下文</strong>（如会话收尾遗留项、模型提出的待核验点、未收口 plan items、阻塞风险与 <code>next_step</code>），<strong>绝不 grep 代码仓库里的 <code>// TODO:</code> 注释</strong>。新设高优时执行一次初始扫描（通过 <code>thread/list(archived=False)</code> 覆盖当前受管会话 + 最近 <strong>7 天</strong>内未归档的顶层相关会话）；稳态运行期以<strong>事件驱动为主</strong>（关联会话回合完成/内容推进且游标 <code>scan_cursors_json</code> 变化）+ <strong>60 分钟低频巡检兜底</strong>，避免高频空转消耗 token。</li>
+              <li><strong>准入门槛、语义去重与自动销项</strong>：调用轻量模型在 <code>ephemeral=True</code> 临时线程中提取严格可执行的待办（剔除正在执行中的动作、宽泛口号或已被后续回合完成的事项），落盘 SQLite <code>priority_todos</code> 并结合指纹去重与 LLM 语义去重；支持五种持久状态（<code>proposed / accepted / snoozed / dismissed / done</code>）：用户点过「不用做（<code>dismissed</code>）」的同义事项永久不再重提；当原会话后续回合自行完成了对应事项，增量扫描直接识别并自动标记为 <code>done</code> 销项。</li>
+              <li><strong>批量推送与确认门禁（零越权派发）</strong>：待推 TODO 按所属高优关注项聚合推送（每批最多 <strong>5 条</strong>，受 <code>23:00–09:00</code> 夜间静默约束），在 Codex Desktop 渲染可交互 TODO 卡片（无卡客户端降级为编号文本），展示高优项目、来源会话原生 <code>codex://</code> 深链、发现依据与建议事项，逐条提供「<code>去做</code> / <code>暂缓 24h</code> / <code>不用做</code>」。点击「<code>去做</code>」后调用 <code>priorities_control(action="act_todo", todo_action="accept")</code> 获取预填的 <code>dispatch_hint</code>（含任务描述与来源会话 ID），Router 随即调用 <code>session_dispatch</code> 弹出统一派发确认卡，由用户最终确认是在原会话继续、分叉独立 Worktree 还是新建会话后再下发。</li>
             </ul>
           </div>
         </div>
@@ -2340,11 +2428,18 @@
                 <td><span class="badge ok">Stable</span></td>
                 <td>首轮尚未落盘 rollout 的新线程（<code>no rollout found</code>）温和跳过待下轮重试；桌面在线时 <code>item/completed</code> / <code>serverRequest/resolved</code> 立刻撤回定时器零抢占；严格绝不响应任何审批/输入/确认卡片；支持 <code>--no-keepalive</code> 全局关闭。</td>
               </tr>
+              <tr>
+                <td>高优初扫发现与会话级 TODO 提取（v1.9）</td>
+                <td><code>thread/list</code>（<code>archived: false</code>）<br/><code>thread/read</code> / <code>thread/items/list</code><br/><code>thread/start</code>（<code>ephemeral: true</code>）</td>
+                <td>初扫补全近 7 天未归档顶层相关会话；增量 TODO 提取复用轻量模型临时线程并按 <code>scan_cursors_json</code> 仅处理新增回合</td>
+                <td><span class="badge ok">Stable</span></td>
+                <td>若单次扫描会话无新增内容直接零 token 跳过；临时线程调用失败时保留旧游标待下轮重试，不影响主对账与异常监控；支持 <code>--no-priority</code> 全局关闭。</td>
+              </tr>
             </tbody>
           </table>
         </div>
 
-        <h3>10.2 本地 SQLite 核心表结构（7 张表，<code>SCHEMA_VERSION = "1.7"</code>）</h3>
+        <h3>10.2 本地 SQLite 核心表结构（9 张表，<code>SCHEMA_VERSION = "1.9"</code>）</h3>
         <pre><code>-- 1. 系统元数据与单实例绑定
 CREATE TABLE router_meta (
   key                TEXT PRIMARY KEY,          -- 如 'router_thread_id', 'router_section_id', 'schema_version'
@@ -2396,7 +2491,7 @@ CREATE TABLE session_events (
   event_id           TEXT PRIMARY KEY,
   thread_id          TEXT NOT NULL,
   severity           TEXT NOT NULL,             -- P0 / P1 / P2
-  event_type         TEXT NOT NULL,             -- hard_error / retry_loop / human_block_timeout / silent_hang / milestone / unread_stale / read_idle
+  event_type         TEXT NOT NULL,             -- hard_error / retry_loop / human_block_timeout / silent_hang / milestone / read_idle / priority_milestone / priority_todo / priority_fadeout
   dedup_key          TEXT NOT NULL,             -- thread_id + event_type + error_signature
   payload_json       TEXT NOT NULL,
   state              TEXT NOT NULL,             -- pending / pushed / cancelled / acked
@@ -2477,11 +2572,53 @@ CREATE TABLE dispatch_proposals (
   expires_at             INTEGER NOT NULL,
   consumed_at            INTEGER
 );
-CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_at);</code></pre>
+CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_at);
+
+-- 8. 高优关注项配置与行为消退状态表（v1.9 新增：两档优先级组合匹配与 12h 消抖观测）
+CREATE TABLE priority_focuses (
+  focus_id                   TEXT PRIMARY KEY,      -- 如 pri_a1b2c3d4e5f6
+  name                       TEXT NOT NULL,         -- 高优关注项名称（如 “checkout-api 发布”）
+  description                TEXT NOT NULL DEFAULT '',
+  projects_json              TEXT NOT NULL DEFAULT '[]', -- 目标项目/目录匹配规则
+  keywords_json              TEXT NOT NULL DEFAULT '[]', -- 标题/大方向/进展/分支关键词规则
+  pinned_thread_ids_json     TEXT NOT NULL DEFAULT '[]', -- 显式绑定会话列表
+  excluded_thread_ids_json   TEXT NOT NULL DEFAULT '[]', -- 显式排除会话列表（最高优先级）
+  state                      TEXT NOT NULL DEFAULT 'active', -- active / normal
+  last_user_engagement_at    INTEGER NOT NULL,      -- 最近一次真实用户投入/派发/会话活跃时间
+  initial_scan_done          INTEGER NOT NULL DEFAULT 0, -- 是否已完成近 7 天初扫
+  last_todo_scan_at          INTEGER,               -- 最近一次 TODO 扫描时间戳（60m 巡检基准）
+  scan_cursors_json          TEXT NOT NULL DEFAULT '{}', -- 各关联会话的已扫游标映射
+  fadeout_candidate_since    INTEGER,               -- 首次命中行为消退条件的观测起点（12h 消抖）
+  fadeout_prompted_at        INTEGER,               -- 最近一次推送消退确认卡时间戳
+  fadeout_cooldown_until     INTEGER,               -- 用户点「继续保持高优」后的 7 天冷却截止时间
+  created_at                 INTEGER NOT NULL,
+  updated_at                 INTEGER NOT NULL
+);
+CREATE INDEX idx_priority_focuses_state ON priority_focuses(state, updated_at DESC);
+
+-- 9. 高优会话级 TODO 候选与去重销项表（v1.9 新增）
+CREATE TABLE priority_todos (
+  todo_id                    TEXT PRIMARY KEY,      -- 如 todo_a1b2c3d4e5f6
+  focus_id                   TEXT NOT NULL,         -- 归属高优关注项 ID
+  source_thread_id           TEXT NOT NULL,         -- 发现该待办的来源会话 ID
+  related_thread_ids_json    TEXT NOT NULL DEFAULT '[]', -- 跨会话综合待办关联的多个会话 ID
+  title                      TEXT NOT NULL,         -- 精简待办标题
+  action_prompt              TEXT NOT NULL,         -- 点「去做」时预填给 session_dispatch 的执行描述
+  evidence                   TEXT NOT NULL DEFAULT '', -- 来源会话依据摘录
+  fingerprint                TEXT NOT NULL,         -- focus_id + 归一化标题指纹（确定性去重）
+  state                      TEXT NOT NULL DEFAULT 'proposed', -- proposed / accepted / snoozed / dismissed / done
+  snoozed_until              INTEGER,               -- 暂缓截止时间戳（默认 +24h）
+  prompted_at                INTEGER,               -- 最近推送给用户确认的时间戳
+  resolved_at                INTEGER,               -- 接受/忽略/自动销项完成时间戳
+  source_turn_id             TEXT,                  -- 提取该待办对应的来源回合 ID
+  created_at                 INTEGER NOT NULL,
+  updated_at                 INTEGER NOT NULL
+);
+CREATE INDEX idx_priority_todos_focus_state ON priority_todos(focus_id, state, created_at DESC);</code></pre>
 
         <h3>10.3 真机 Spike 实测验证结果与设计校准记录（codex-cli 0.174.0）</h3>
         <div class="callout green">
-          <strong>全部 7 项真机验证及 v1.5 通用定时调度、v1.6 完成后滞留跟进提醒、v1.7 原生交互卡片、v1.8 桌面端离线/休眠保活、原生内置 <code>Pinned</code> 自动置顶与跨会话参考链接全链路验证（含真机 devbox 上线观测 3 个卡死子代理 1.00s 自动解卡恢复命令执行、在线桌面端零抢占以及 <code>waitingOnUserInput</code> 人工等待会话 100% 未受影响）均已完成，所有发现与校准规则均已固化进本 v1.8 文档与仓库代码（101/101 单元测试通过）。</strong>
+          <strong>全部 7 项真机验证及 v1.5 通用定时调度、v1.6+ 完成后滞留跟进提醒（已取消重复未读提醒）、v1.7 原生交互卡片、v1.8 桌面端离线/休眠保活、原生内置 <code>Pinned</code> 自动置顶与跨会话参考链接、以及 v1.9 两档高优项目跟进/行为消退/会话级 TODO 主动发现全链路验证均已完成，所有发现与校准规则均已固化进本 v1.9 文档与仓库代码（120/120 单元测试通过）。</strong>
         </div>
         <div class="table-wrap">
           <table>
@@ -2566,6 +2703,12 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
                 <td>新增 14 项单元测试（总计 <strong>101/101</strong> 通过，含官方 <code>visualize</code> <code>render.py --check</code> 校验）：① 验证 <code>ensure_router_session</code> 固定定位内置 <code>Pinned</code> 分区（<code>01984de2-8f74-7c91-a3b2-5c5e937cf318</code>）并置顶至首位、已有置顶会话保持原排序、自动清理空旧自定义分区且绝不新建独立分区；② 验证派发卡片可勾选「附带参考会话链接」面板（全选/清空、选项 A 新建默认勾选、派往已有会话自动排除自身）严格隔离 <code>supplement_recent</code> 补位会话；③ 验证后端确定性拼接去重后的 Markdown <code>codex://threads/...</code> 深链与 <code>thread/inject_items(role="developer")</code> 注入 <code>cwd</code> + <code>rollout_path</code>（不支持时温和降级）以及 <code>referenced_sessions</code> 回执透出。</td>
                 <td><strong>体验完善（v1.8）</strong>：取消多余的独立 Router 自定义分区改用 Codex 原生置顶区；打通多会话汇总/派生新任务时的可勾选上游参考会话深链附带与隐形路径索引，避免新会话盲搜日志或丢失上游上下文。</td>
               </tr>
+              <tr>
+                <td><strong>v1.9 取消未读提醒、两档高优跟进与主动 TODO 发现验证</strong><br/><code>priority.py</code> + <code>followup.py</code> + <code>cards.py</code> + <code>mcp_server.py</code></td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>新增 17 项单元测试并同步更新滞留、交互卡片与工具契约回归（总计 <strong>120/120</strong> 通过，含官方 <code>visualize</code> <code>render.py --check</code> 校验与真机 <code>ephemeral</code> 线程通知流取数修复）：① 验证 <code>unread_stale</code> 彻底停推且历史 pending 未读事件在推送前自动过期，阅读后无缝转入 <code>read_idle</code>；② 验证 <code>priority_focuses</code> 四级组合匹配优先级（<code>excluded &gt; pinned &gt; project &gt; keyword</code>）及新开/分叉自动继承；③ 验证高优全套提速参数（<code>10m/+20m/+40m/+1h/+2h</code>、<code>priority_milestone</code>、审批 <code>2m</code>、卡滞 <code>5m</code>、心跳 <code>90s</code>、<code>sessions_list</code> 置顶与夜间静默 <code>23:00–09:00</code>）；④ 验证行为消退条件 A/B、周末不误判、12h 连续消抖与 <code>keep_high</code> 7 天冷却；⑤ 验证会话级 TODO 初扫/增量扫（经 <code>item/completed</code> + <code>turn/completed</code> 通知流读回，规避 <code>ephemeral threads do not support includeTurns</code>）、指纹+语义去重、<code>dismissed</code> 永不重提、自动销项 <code>done</code>、<code>act_todo(accept)</code> 回传 <code>dispatch_hint</code> 衔接 <code>session_dispatch</code> 确认流，以及高优确认卡/TODO 卡/消退卡渲染校验。</td>
+                <td><strong>新增能力（v1.9）</strong>：取消与 Codex 原生重复的未读提醒；扩展至 7 个稳定 MCP 工具（新增 <code>priorities_control</code>，<code>readOnlyHint=True</code>）与 SQLite 9 张表（<code>priority_focuses</code>、<code>priority_todos</code>，<code>SCHEMA_VERSION="1.9"</code>）；上线 <code>PriorityManager</code>、<code>--no-priority</code> 开关、<code>codex-router priorities</code> CLI 命令及三类高优交互卡片，并随指令指纹自动热同步至在线 Router 会话。</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -2586,7 +2729,7 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
               <li>完成状态采集底座：全局 WebSocket 广播主总线 + 插件 Async Hooks（<code>Stop</code>/<code>Interrupt</code>/<code>PermissionRequest</code>）+ 增量分页对账 + SQLite 状态库。</li>
               <li>实现关键节点轻量 LLM 增量摘要器（复用 Codex 既有 provider）。</li>
               <li>完成单实例 <code>Codex Router</code> 会话初始化（锁定 <code>approvalPolicy: "on-request"</code>）、侧边栏原生置顶（<code>Pinned</code>）与误删自愈。</li>
-              <li>交付 6 个稳定 MCP 工具（含 v1.5 <code>schedules_control</code>）与 Router Harness 物理瘦身（持久化 <code>baseInstructions</code>、关闭无关内置特性、<code>effort="low"</code> 与 <code>~4KB</code> 精简总览）。</li>
+              <li>交付 7 个稳定 MCP 工具（含 v1.5 <code>schedules_control</code> 与 v1.9 <code>priorities_control</code>）与 Router Harness 物理瘦身（持久化 <code>baseInstructions</code>、关闭无关内置特性、<code>effort="low"</code> 与 <code>~4KB</code> 精简总览）。</li>
             </ul>
           </div>
 
@@ -2600,10 +2743,11 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
               <li>落地空闲与忙态全量派发确认及新建会话明确项目名与 <code>cwd</code> 确认：单字段 MCP Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮可点击卡片（兼容 Desktop「完全访问」）、双向 TOCTOU 校验与文本兜底。</li>
               <li>打通 <code>thread/fork(beforeTurnId)</code> + Git worktree 自动隔离与 <code>alerts_control</code> 静默控制。</li>
               <li>上线 <strong>v1.5 通用定时与延迟任务调度</strong>（<code>schedules_control</code> + <code>TaskScheduler</code> + <code>scheduled_tasks</code>，默认零任务按需创建，支持 <code>once</code>/<code>interval</code>/<code>daily</code>、<code>only_if_active</code>、槽位去重、漏跑收敛、推送互斥与 3 次退避重试）。</li>
-              <li>上线 <strong>v1.6 完成后滞留跟进提醒</strong>（<code>followup.py</code> + Layer 2 <code>followup_status</code> + <code>alerts_control</code> 本轮/永久屏蔽，替代默认 30s 无条件完成推送，覆盖 15m 未读滞留限 1 次、30m 已读未续 5 次阶梯退避、冷启动零刷屏与 <code>23:00–09:00</code> 夜间静默）。</li>
+              <li>上线 <strong>v1.6+ 完成后滞留跟进提醒</strong>（<code>followup.py</code> + Layer 2 <code>followup_status</code> + <code>alerts_control</code> 本轮/永久屏蔽，替代默认 30s 无条件完成推送，取消与 Codex 原生重复的未读提醒，聚焦 30m 已读未续 5 次阶梯退避、冷启动零刷屏与 <code>23:00–09:00</code> 夜间静默）。</li>
               <li>上线 <strong>v1.7 全通知与统一派发原生交互卡片</strong>（<code>cards.py</code> 确定性 HTML 卡片、<code>dispatch_proposals</code> SQLite 持久化防双击、全 7 类通知完整进展展示 + 差异化快捷按钮、多候选与同卡新建会话一卡确认、<code>visualize</code> 插件白名单放行与文本/<code>--no-cards</code> 无损兜底）。</li>
               <li>上线 <strong>v1.8 桌面端离线/休眠保活与实时在途工具透出</strong>（<code>keepalive.py</code> 动态按需订阅活跃顶层会话与子代理、5s/1s/15s 零抢占宽限期、<code>codex_app.*</code> 语义诚实 <code>success=True</code> 放行、绝不代答审批/用户输入边界与 <code>silent_hang</code> 精准卡滞工具名透出）。</li>
               <li>完善 <strong>原生 <code>Pinned</code> 置顶与跨会话参考会话链接</strong>（直接置顶至内置 <code>Pinned</code> 顶部并清理空旧分区；统一派发卡片支持可勾选「附带参考会话链接」+ 选项 A 默认勾选 + 严格隔离 <code>supplement_recent</code> + 后端确定性深链拼接与 <code>developer</code> <code>cwd</code>/<code>rollout_path</code> 静默注入）。</li>
+              <li>上线 <strong>v1.9 取消重复未读提醒、两档高优跟进与主动 TODO 发现</strong>（停推 <code>unread_stale</code> 交由 Codex 原生承接；上线 <code>priority.py</code> + <code>priorities_control</code> + <code>priority_focuses</code>/<code>priority_todos</code> 表，落地组合匹配与自动继承、高优节奏提速、无显式有效期行为消退 + 12h 连续消抖、会话级增量 TODO 扫描/去重/自动销项及「高优确认卡 / TODO 发现卡 / 消退确认卡」闭环）。</li>
             </ul>
           </div>
 
@@ -2651,7 +2795,7 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
               </tr>
               <tr>
                 <td><strong>完成后滞留跟进提醒精准度（v1.6）</strong></td>
-                <td>默认不发 30s 无条件完成推送；未读满 15 分钟提醒最多 1 次，推送前已读自动撤销；已读未续仅针对 <code>awaiting_user</code> 且非 <code>HOLD/已完成</code> 会话，从已读起 30 分钟首推并按 <code>+1h/+2h/+4h/+8h</code> 最多提醒 5 次；升级重启对历史已读会话零刷屏；夜间 <code>23:00–09:00</code> 仅推迟 P2 不阻塞 P0/P1 且次日不连爆；通过 <code>alerts_control</code> 屏蔽后立即生效并过期在途事件。</td>
+                <td>默认不发 30s 无条件完成推送且不发送与 Codex 原生重复的未读提醒（升级遗留 pending <code>unread_stale</code> 自动过期）；已读未续仅针对 <code>awaiting_user</code> 且非 <code>HOLD/已完成</code> 会话，从已读起 30 分钟首推并按 <code>+1h/+2h/+4h/+8h</code> 最多提醒 5 次；升级重启对历史已读会话零刷屏；夜间 <code>23:00–09:00</code> 仅推迟 P2 不阻塞 P0/P1 且次日不连爆；通过 <code>alerts_control</code> 屏蔽后立即生效并过期在途事件。</td>
               </tr>
               <tr>
                 <td><strong>原生交互卡片体验与防重放可靠性（v1.7）</strong></td>
@@ -2661,13 +2805,17 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
                 <td><strong>桌面端离线/休眠保活与安全边界（v1.8）</strong></td>
                 <td>MacBook 休眠或 SSH 断连期间，活跃顶层会话（5s）与活跃子代理（1s）的 <code>codex_app.update_running_summary</code> 及其他桌面工具（15s）均能自动以语义诚实的 <code>success: true</code> 放行不中断远端任务；桌面端在线时 <code>item/completed</code> 立即取消定时器零抢占；会话离开 <code>active</code> 后立即 <code>thread/unsubscribe</code> 不留内存泄漏且永不退订 Router；审批、用户输入、确认卡片与非 <code>codex_app</code> 工具 100% 绝不代答；真实 <code>silent_hang</code> 告警直接透出卡住的工具名；<code>--no-keepalive</code> 与 <code>sync-once</code> 保持零保活订阅。</td>
               </tr>
+              <tr>
+                <td><strong>两档高优跟进、行为消退与主动 TODO 发现（v1.9）</strong></td>
+                <td>通过 <code>priorities_control</code> 设定高优后即时生效并回传确认卡（组合匹配严格遵循 <code>excluded &gt; pinned &gt; project &gt; keyword</code>，新开/分叉自动继承）；高优会话自动置顶总览、启用 <code>10m/+20m/+40m/+1h/+2h</code> 已读未续、<code>priority_milestone</code> 阶段播报、<code>2m</code> 审批超时、<code>5m</code> 静默卡滞与 <code>90s</code> 摘要心跳，且严守 <code>23:00–09:00</code> 夜间静默；不设显式到期日，按精力转移（<code>&ge;3 天</code>）或 7 天基线叠加 <code>12h</code> 连续消抖推消退确认卡（周末休假不误判，点「继续保持高优」进入 7 天冷却）；TODO 仅扫高优会话对话/计划上下文（绝不扫代码仓 <code>// TODO:</code>），持久化去重、<code>dismissed</code> 永不重提、原会话完成后自动销项，点「去做」100% 经 <code>session_dispatch</code> 统一派发确认卡确认后执行。</td>
+              </tr>
             </tbody>
           </table>
         </div>
       </section>
 
       <div class="footer-note">
-        Codex Session Router 产品与架构设计文档 v1.8 · 已完成 <code>codex-cli 0.174.0</code> 全量真机验证、桌面端离线/休眠保活与实时在途工具透出、原生内置 <code>Pinned</code> 置顶与跨会话参考会话链接、原生交互通知与统一派发卡片、完成后滞留跟进提醒、通用定时/延迟调度、四级自动修复状态机与隔夜稳定性根治 · 自包含离线单页 HTML
+        Codex Session Router 产品与架构设计文档 v1.9 · 已完成 <code>codex-cli 0.174.0</code> 全量真机验证、两档高优跟进/行为消退/会话级 TODO 主动发现、桌面端离线/休眠保活与实时在途工具透出、原生内置 <code>Pinned</code> 置顶与跨会话参考会话链接、原生交互通知与统一派发卡片、完成后已读未续跟进提醒（取消重复未读提醒）、通用定时/延迟调度、四级自动修复状态机与隔夜稳定性根治 · 自包含离线单页 HTML
       </div>
     </main>
   </div>

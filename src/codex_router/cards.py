@@ -5,7 +5,7 @@
    绝不硬编码浅色/深色字面量，不嵌套 .card，不在 .card 内使用 .text-muted。
 2. 通知卡片（单条或合并批量）展示会话完整进展上下文（项目、大方向、当前进展、风险、现象与建议下一步），
    每个按钮在点击事件处理器内同步调用 window.openai.sendFollowUpMessage（满足 userActivation 校验），
-   同时乐观更新局部状态并经 setWidgetState 持久化。
+   同时乐观更新局部状态并经 setWidgetState 的 privateContent 持久化（modelContent 置 null，避免向模型堆积历史 visualization_state_* 快照）。
 3. 统一派发确认卡片支持单候选、多候选（Top 5）与「新建会话（项目目录/自定义路径/Worktree/标题）」同卡一站式确认，
    采用「先在卡内调整选项，再点击确认派发」交互；「取消派发」在本地零 token 生效。
 """
@@ -98,6 +98,18 @@ EVENT_TYPE_META: dict[str, dict[str, str]] = {
         "state_label": "本轮完成",
         "tone": "info",
         "detail_label": "完成状态",
+    },
+    "priority_milestone": {
+        "badge": "高优进展",
+        "state_label": "本轮完成",
+        "tone": "info",
+        "detail_label": "进展状态",
+    },
+    "priority_fadeout": {
+        "badge": "高优消退确认",
+        "state_label": "待你确认",
+        "tone": "warning",
+        "detail_label": "判定依据",
     },
 }
 
@@ -260,11 +272,13 @@ def _build_notification_actions(
     short_id: str,
     title: str,
     thread_url: str,
+    payload: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, str]]:
     """按事件类型生成分层快捷动作列表：跳转会话使用原生 <a> 深链直达，控制动作通过 follow-up 回传。"""
     safe_title = truncate_text(title, 40) or short_id
     quoted_tid = json.dumps(thread_id, ensure_ascii=False)
     quoted_eid = json.dumps(event_id, ensure_ascii=False)
+    extra = payload or {}
 
     def _open_session_action(variant: str) -> Optional[dict[str, str]]:
         if not thread_url:
@@ -376,6 +390,52 @@ def _build_notification_actions(
             ]
         )
 
+    if event_type == "priority_fadeout":
+        focus_id = str(extra.get("focus_id") or "")
+        focus_name = truncate_text(str(extra.get("focus_name") or safe_title), 36)
+        quoted_fid = json.dumps(focus_id, ensure_ascii=False)
+        return _compact(
+            [
+                {
+                    "id": "priority_downgrade",
+                    "kind": "followup",
+                    "label": "降回普通",
+                    "variant": "primary",
+                    "done_label": "已降回普通",
+                    "done_tone": "done",
+                    "title": f"将「{focus_name}」降回普通优先级",
+                    "prompt": (
+                        f"[Router卡片操作] action=priority_downgrade focus_id={focus_id}\n"
+                        f"请立即调用 priorities_control(action=\"downgrade\", focus_id={quoted_fid}) "
+                        f"将高优关注项「{focus_name}」降回普通优先级并回报结果。"
+                    ),
+                },
+                {
+                    "id": "priority_keep_high",
+                    "kind": "followup",
+                    "label": "继续保持高优（7天内不再问）",
+                    "variant": "secondary",
+                    "done_label": "已保持高优",
+                    "done_tone": "info",
+                    "title": f"保持「{focus_name}」为高优",
+                    "prompt": (
+                        f"[Router卡片操作] action=priority_keep_high focus_id={focus_id}\n"
+                        f"请立即调用 priorities_control(action=\"keep_high\", focus_id={quoted_fid}) "
+                        f"继续保持「{focus_name}」为高优优先级（7 天内不再重复询问消退）。"
+                    ),
+                },
+            ]
+        )
+
+    if event_type == "priority_milestone":
+        return _compact(
+            [
+                _open_session_action("primary"),
+                ack_action,
+                {**suppress_turn_action, "label": "屏蔽本轮后续提醒", "variant": "ghost"},
+            ]
+        )
+
     # P2 milestone 及兜底类型
     return _compact(
         [
@@ -393,11 +453,20 @@ def _normalize_notification_item(
     """将待推事件与 session_context 归一化为卡片条目模型，确保每条通知自带会话进展上下文。"""
     event_id = str(event_item.get("event_id") or f"evt_{uuid.uuid4().hex[:8]}")
     thread_id = str(event_item.get("thread_id") or "")
-    short_id = thread_id[:8] if thread_id else "unknown"
-    thread_url = build_thread_url(thread_id, host_id=host_id) if thread_id else ""
     severity = str(event_item.get("severity") or "P2")
     event_type = str(event_item.get("event_type") or "milestone")
     payload = event_item.get("payload") or {}
+    is_focus_event = thread_id.startswith("focus:")
+    short_id = (
+        str(payload.get("focus_id") or thread_id.split(":", 1)[-1])
+        if is_focus_event
+        else (thread_id[:8] if thread_id else "unknown")
+    )
+    thread_url = (
+        ""
+        if is_focus_event or not thread_id
+        else build_thread_url(thread_id, host_id=host_id)
+    )
     ctx = event_item.get("session_context") or {}
     live = event_item.get("session_live") or {}
     meta = EVENT_TYPE_META.get(event_type, EVENT_TYPE_META["milestone"])
@@ -433,7 +502,24 @@ def _normalize_notification_item(
         short_id=short_id,
         title=title,
         thread_url=thread_url,
+        payload=payload,
     )
+    is_high_priority = bool(payload.get("is_high_priority")) or event_type in (
+        "priority_milestone",
+        "priority_fadeout",
+    )
+    focus_names = [
+        str(n).strip()
+        for n in (payload.get("priority_focus_names") or [])
+        if str(n or "").strip()
+    ]
+    if not focus_names and payload.get("focus_name"):
+        focus_names = [str(payload["focus_name"]).strip()]
+    priority_badge = ""
+    if is_high_priority:
+        priority_badge = (
+            f"高优 · {truncate_text(focus_names[0], 18)}" if focus_names else "高优"
+        )
     return {
         "event_id": event_id,
         "thread_id": thread_id,
@@ -443,6 +529,7 @@ def _normalize_notification_item(
         "severity": severity,
         "event_type": event_type,
         "badge_text": f"{severity} · {meta['badge']}",
+        "priority_badge": priority_badge,
         "reminder_badge": reminder_badge,
         "default_state_label": meta["state_label"],
         "default_tone": meta["tone"],
@@ -538,6 +625,10 @@ def render_notification_card_html(
   #{root_id} .cr-pill[data-tone="done"] {{
     background: color-mix(in srgb, var(--green) 16%, var(--card));
   }}
+  #{root_id} .cr-pill[data-tone="priority"] {{
+    background: color-mix(in srgb, var(--orange) 24%, var(--card));
+    font-weight: 600;
+  }}
   #{root_id} .cr-meta {{
     display: grid;
     grid-template-columns: auto 1fr;
@@ -603,6 +694,10 @@ def render_notification_card_html(
     item_blocks: list[str] = []
     for idx, item in enumerate(items):
         badges: list[str] = [f'<span class="viz-badge">{_escape_html(item["badge_text"])}</span>']
+        if item.get("priority_badge"):
+            badges.append(
+                f'<span class="cr-pill" data-tone="priority">{_escape_html(item["priority_badge"])}</span>'
+            )
         if item["reminder_badge"]:
             badges.append(
                 f'<span class="viz-badge tabular-nums">{_escape_html(item["reminder_badge"])}</span>'
@@ -713,8 +808,10 @@ def render_notification_card_html(
 
   function persist() {{
     if (window.openai && typeof window.openai.setWidgetState === "function") {{
+      // 动作已通过 sendFollowUpMessage 显式回传，仅将按钮态写入 privateContent，
+      // 置空 modelContent 以防长会话积累历史 visualization_state_* 覆盖真实点击输入。
       window.openai.setWidgetState({{
-        modelContent: {{ notificationActions: itemStates }},
+        modelContent: null,
         privateContent: {{ itemStates }},
       }}).catch(() => {{}});
     }}
@@ -874,6 +971,653 @@ def write_notification_card(
         events, host_id=host_id, card_id=effective_card_id
     )
     file_path = (cards_dir / f"router-notify-{unique_suffix}.html").resolve()
+    file_path.write_text(fragment_html, encoding="utf-8")
+    prune_old_card_files(cards_dir, max_files=config.cards_retention_max_files)
+    return {
+        "card_id": effective_card_id,
+        "card_path": str(file_path),
+        "card_reference": format_visualize_reference(file_path),
+    }
+
+
+def render_priority_focus_card_html(
+    focus: dict[str, Any],
+    matched_sessions: list[dict[str, Any]],
+    *,
+    host_id: Optional[str] = None,
+    card_id: Optional[str] = None,
+) -> str:
+    """渲染高优关注确认卡：展示匹配规则、提速参数与命中会话列表，支持一键排除误命中、立即扫 TODO 或降回普通。"""
+    focus_id = str(focus.get("focus_id") or "")
+    focus_name = truncate_text(str(focus.get("name") or focus_id), 40)
+    root_id = _sanitize_dom_id(card_id or f"cr-pri-focus-{focus_id or uuid.uuid4().hex[:8]}")
+    quoted_fid = json.dumps(focus_id, ensure_ascii=False)
+
+    rules_parts: list[str] = []
+    if focus.get("projects"):
+        rules_parts.append("项目：" + "、".join(str(p) for p in focus["projects"]))
+    if focus.get("keywords"):
+        rules_parts.append("关键词：" + "、".join(str(k) for k in focus["keywords"]))
+    if focus.get("pinned_thread_ids"):
+        rules_parts.append(f"显式绑定 {len(focus['pinned_thread_ids'])} 个会话")
+    if focus.get("excluded_thread_ids"):
+        rules_parts.append(f"已排除 {len(focus['excluded_thread_ids'])} 个会话")
+    rules_text = "；".join(rules_parts) or "按显式会话规则匹配"
+
+    action_map: dict[str, dict[str, str]] = {
+        "scan_now": {
+            "label": "立即扫描 TODO",
+            "done_label": "已发起 TODO 扫描",
+            "title": f"立即扫描「{focus_name}」相关会话 TODO",
+            "prompt": (
+                f"[Router卡片操作] action=priority_scan_now focus_id={focus_id}\n"
+                f"请立即调用 priorities_control(action=\"scan_now\", focus_id={quoted_fid}) "
+                f"扫描高优项「{focus_name}」的相关会话并回报发现的待办。"
+            ),
+        },
+        "downgrade": {
+            "label": "降回普通（撤销）",
+            "done_label": "已降回普通",
+            "title": f"将「{focus_name}」降回普通优先级",
+            "prompt": (
+                f"[Router卡片操作] action=priority_downgrade focus_id={focus_id}\n"
+                f"请立即调用 priorities_control(action=\"downgrade\", focus_id={quoted_fid}) "
+                f"将「{focus_name}」降回普通优先级并确认结果。"
+            ),
+        },
+    }
+
+    session_rows_html: list[str] = []
+    for idx, sess in enumerate(matched_sessions[:12]):
+        tid = str(sess.get("thread_id") or "")
+        short_id = tid[:8]
+        stitle = truncate_text(
+            str(sess.get("display_title") or sess.get("name") or short_id), 36
+        )
+        surl = build_thread_url(tid, host_id=host_id) if tid else ""
+        status_raw = str(sess.get("status") or "unknown")
+        status_lbl = SESSION_STATUS_LABELS.get(status_raw, status_raw)
+        reason = str(sess.get("match_reason") or "")
+        act_id = f"exclude_{idx}"
+        action_map[act_id] = {
+            "label": "移出高优",
+            "done_label": f"已申请移出 {short_id}",
+            "title": f"将「{stitle}」移出高优关注",
+            "prompt": (
+                f"[Router卡片操作] action=priority_exclude_thread focus_id={focus_id} thread_id={tid}\n"
+                f"请立即调用 priorities_control(action=\"update\", focus_id={quoted_fid}, "
+                f"add_excluded_thread_ids=[{json.dumps(tid, ensure_ascii=False)}]) "
+                f"将会话「{stitle}」（{short_id}）移出高优关注项「{focus_name}」。"
+            ),
+        }
+        link_html = (
+            f'<a class="cpf-link" href="{_escape_html(surl)}">{_escape_html(stitle)}</a>'
+            if surl
+            else _escape_html(stitle)
+        )
+        reason_badge = (
+            f'<span class="viz-badge">{_escape_html(reason)}</span>' if reason else ""
+        )
+        session_rows_html.append(
+            f'<div class="cpf-sess-row" data-sess-id="{_escape_html(tid)}">'
+            f'  <div class="cpf-sess-main">'
+            f'    <div class="cpf-sess-title">{link_html} <span class="cpf-code">{_escape_html(short_id)}</span></div>'
+            f'    <div class="cpf-sess-meta"><span class="viz-badge">{_escape_html(status_lbl)}</span>{reason_badge}</div>'
+            f"  </div>"
+            f'  <button type="button" class="btn btn-ghost cpf-mini-btn" data-action-id="{_escape_html(act_id)}">移出高优</button>'
+            f"</div>"
+        )
+
+    if not session_rows_html:
+        session_rows_html.append(
+            '<div class="cpf-empty">当前暂未命中已加载/近期会话；后续在该项目下新建或分叉的会话将自动纳入高优跟进。</div>'
+        )
+
+    data_script_id = f"{root_id}-data"
+    css = f"""<style>
+  #{root_id} {{
+    width: 100%;
+    box-sizing: border-box;
+    font-family: inherit;
+  }}
+  #{root_id} .cpf-card {{
+    position: relative;
+  }}
+  #{root_id} .cpf-head {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-right: 40px;
+    margin-bottom: 8px;
+  }}
+  #{root_id} .cpf-pill {{
+    display: inline-flex;
+    align-items: center;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--orange) 22%, var(--card));
+    color: var(--card-foreground);
+  }}
+  #{root_id} .cpf-meta {{
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 6px 12px;
+    margin: 8px 0 12px 0;
+    font-size: 13px;
+    line-height: 1.5;
+  }}
+  #{root_id} .cpf-label {{
+    color: color-mix(in srgb, var(--card-foreground) 70%, var(--card));
+    white-space: nowrap;
+  }}
+  #{root_id} .cpf-value {{
+    margin: 0;
+    overflow-wrap: anywhere;
+  }}
+  #{root_id} .cpf-sess-list {{
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 10px 0 14px 0;
+  }}
+  #{root_id} .cpf-sess-row {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--card-foreground) 5%, var(--card));
+  }}
+  #{root_id} .cpf-sess-main {{
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }}
+  #{root_id} .cpf-sess-title {{
+    font-size: 13px;
+    font-weight: 500;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }}
+  #{root_id} .cpf-sess-meta {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }}
+  #{root_id} .cpf-link {{
+    color: inherit;
+    text-decoration: none;
+  }}
+  #{root_id} .cpf-link:hover {{
+    text-decoration: underline;
+  }}
+  #{root_id} .cpf-code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--card-foreground) 10%, var(--card));
+  }}
+  #{root_id} .cpf-mini-btn {{
+    flex-shrink: 0;
+    font-size: 12px;
+    padding: 4px 10px;
+  }}
+  #{root_id} .cpf-empty {{
+    font-size: 13px;
+    color: color-mix(in srgb, var(--card-foreground) 72%, var(--card));
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--card-foreground) 4%, var(--card));
+  }}
+  #{root_id} .cpf-feedback {{
+    margin-top: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--card-foreground) 6%, var(--card));
+    font-size: 12px;
+  }}
+</style>"""
+
+    js = f"""<script type="application/json" id="{data_script_id}">{_safe_json_for_script(action_map)}</script>
+<script>
+(() => {{
+  const root = document.getElementById({json.dumps(root_id)});
+  const dataEl = document.getElementById({json.dumps(data_script_id)});
+  if (!root || !dataEl) return;
+  const actions = JSON.parse(dataEl.textContent || "{{}}");
+  const feedback = root.querySelector('[data-role="feedback"]');
+  root.addEventListener("click", (ev) => {{
+    const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-action-id]") : null;
+    if (!btn || !root.contains(btn)) return;
+    const aid = btn.getAttribute("data-action-id");
+    const act = actions[aid];
+    if (!act) return;
+    if (window.openai && typeof window.openai.sendFollowUpMessage === "function") {{
+      const p = window.openai.sendFollowUpMessage({{ prompt: act.prompt, title: act.title }});
+      if (feedback) {{
+        feedback.hidden = false;
+        feedback.textContent = "已发送「" + act.label + "」指令…";
+      }}
+      if (p && typeof p.then === "function") {{
+        p.then(() => {{
+          if (feedback) {{
+            feedback.hidden = false;
+            feedback.textContent = "已完成回传：「" + act.done_label + "」。";
+          }}
+        }}).catch(() => {{}});
+      }}
+    }}
+  }});
+}})();
+</script>"""
+
+    return (
+        f"{css}\n"
+        f'<div id="{root_id}">\n'
+        f'  <div class="viz-card cpf-card">\n'
+        f'    <div class="cpf-head">\n'
+        f'      <span class="cpf-pill">高优关注已生效</span>\n'
+        f'      <span class="viz-badge">{_escape_html(focus_id)}</span>\n'
+        f'      <span class="viz-badge tabular-nums">已命中 {len(matched_sessions)} 个会话</span>\n'
+        f"    </div>\n"
+        f'    <h3>{_escape_html(focus_name)}</h3>\n'
+        f'    <dl class="cpf-meta">\n'
+        f'      <dt class="cpf-label">匹配规则</dt><dd class="cpf-value">{_escape_html(rules_text)}</dd>\n'
+        f'      <dt class="cpf-label">高优提速</dt><dd class="cpf-value">已读未续 10m 起（+20m/+40m/+1h/+2h）；回合完成主动播报；审批 2m / 卡滞 5m 预警；自动扫描会话 TODO；行为消退前先确认（仍守 23:00–09:00 夜间静默）</dd>\n'
+        f"    </dl>\n"
+        f'    <div class="cpf-sess-list">{"".join(session_rows_html)}</div>\n'
+        f'    <div class="viz-row" role="group" aria-label="高优管理操作">\n'
+        f'      <button type="button" class="btn btn-primary" data-action-id="scan_now">立即扫描 TODO</button>\n'
+        f'      <button type="button" class="btn btn-ghost" data-action-id="downgrade">降回普通（撤销）</button>\n'
+        f"    </div>\n"
+        f'    <div class="cpf-feedback" data-role="feedback" aria-live="polite" hidden></div>\n'
+        f"  </div>\n"
+        f"</div>\n"
+        f"{js}\n"
+    )
+
+
+def write_priority_focus_card(
+    focus: dict[str, Any],
+    matched_sessions: list[dict[str, Any]],
+    *,
+    config: RouterConfig,
+    store: Optional[RouterStore] = None,
+    host_id: Optional[str] = None,
+    router_thread_id: Optional[str] = None,
+    router_created_at: Optional[float] = None,
+) -> Optional[dict[str, str]]:
+    """生成并落盘高优关注确认卡，返回绝对路径与原生 visualize 引用行；不可用时返回 None。"""
+    if not config.enable_interactive_cards:
+        return None
+    cards_dir = resolve_router_cards_dir(
+        config,
+        store,
+        router_thread_id=router_thread_id,
+        router_created_at=router_created_at,
+    )
+    if cards_dir is None:
+        return None
+    slug = _sanitize_dom_id(f"{focus.get('focus_id') or 'focus'}-{int(time.time())}")
+    effective_card_id = _sanitize_dom_id(f"cr-pri-focus-{slug}")
+    fragment_html = render_priority_focus_card_html(
+        focus,
+        matched_sessions,
+        host_id=host_id,
+        card_id=effective_card_id,
+    )
+    file_path = (cards_dir / f"router-priority-focus-{slug}.html").resolve()
+    file_path.write_text(fragment_html, encoding="utf-8")
+    prune_old_card_files(cards_dir, max_files=config.cards_retention_max_files)
+    return {
+        "card_id": effective_card_id,
+        "card_path": str(file_path),
+        "card_reference": format_visualize_reference(file_path),
+    }
+
+
+def render_priority_todo_card_html(
+    *,
+    focus_id: str,
+    focus_name: str,
+    todos: list[dict[str, Any]],
+    host_id: Optional[str] = None,
+    card_id: Optional[str] = None,
+) -> str:
+    """渲染高优项目候选 TODO 建议卡片：逐条展示来源会话直达链接、发现依据与「去做 / 暂缓 24h / 不用做」按钮。"""
+    root_id = _sanitize_dom_id(card_id or f"cr-pri-todo-{uuid.uuid4().hex[:8]}")
+    safe_focus = truncate_text(focus_name or focus_id, 36)
+    embedded_items: list[dict[str, Any]] = []
+    blocks: list[str] = []
+
+    for idx, item in enumerate(todos):
+        todo_id = str(item.get("todo_id") or f"todo_{idx}")
+        title = truncate_text(str(item.get("title") or "待确认待办"), 48)
+        evidence = truncate_text(str(item.get("evidence") or ""), 120)
+        action_prompt = truncate_text(str(item.get("action_prompt") or ""), 180)
+        src_tid = str(item.get("source_thread_id") or "")
+        src_short = str(item.get("source_short_id") or src_tid[:8])
+        src_title = truncate_text(str(item.get("source_title") or src_short), 32)
+        src_url = build_thread_url(src_tid, host_id=host_id) if src_tid else ""
+        quoted_todo_id = json.dumps(todo_id, ensure_ascii=False)
+
+        item_actions = [
+            {
+                "id": "accept",
+                "label": "去做",
+                "variant": "primary",
+                "done_label": "已进入派发确认",
+                "done_tone": "info",
+                "title": f"准备派发待办：{title}",
+                "prompt": (
+                    f"[Router卡片操作] action=todo_accept todo_id={todo_id}\n"
+                    f"请立即调用 priorities_control(action=\"act_todo\", todo_id={quoted_todo_id}, todo_action=\"accept\") "
+                    f"获取该待办的预填任务内容与参考会话链接，并紧接着调用 session_dispatch "
+                    f"为我弹出统一派发确认卡片（严禁未确认直接下发）。"
+                ),
+            },
+            {
+                "id": "snooze",
+                "label": "暂缓 24h",
+                "variant": "secondary",
+                "done_label": "已暂缓 24 小时",
+                "done_tone": "done",
+                "title": f"暂缓待办 24 小时：{title}",
+                "prompt": (
+                    f"[Router卡片操作] action=todo_snooze todo_id={todo_id} snooze_hours=24\n"
+                    f"请立即调用 priorities_control(action=\"act_todo\", todo_id={quoted_todo_id}, "
+                    f"todo_action=\"snooze\", snooze_hours=24) 暂缓该待办 24 小时。"
+                ),
+            },
+            {
+                "id": "dismiss",
+                "label": "不用做",
+                "variant": "ghost",
+                "done_label": "已忽略不再提醒",
+                "done_tone": "done",
+                "title": f"忽略待办：{title}",
+                "prompt": (
+                    f"[Router卡片操作] action=todo_dismiss todo_id={todo_id}\n"
+                    f"请立即调用 priorities_control(action=\"act_todo\", todo_id={quoted_todo_id}, todo_action=\"dismiss\") "
+                    f"忽略该待办，后续扫描不再重复提起。"
+                ),
+            },
+        ]
+        embedded_items.append(
+            {
+                "todo_id": todo_id,
+                "default_state_label": "待你决定",
+                "default_tone": "warning",
+                "actions": item_actions,
+            }
+        )
+
+        src_html = (
+            f'<a class="cpt-link" href="{_escape_html(src_url)}">{_escape_html(src_title)}</a> '
+            f'<span class="cpt-code">{_escape_html(src_short)}</span>'
+            if src_url
+            else f'{_escape_html(src_title)} <span class="cpt-code">{_escape_html(src_short)}</span>'
+        )
+        btns_html = "".join(
+            f'<button type="button" class="{"btn btn-primary" if a["variant"] == "primary" else ("btn btn-ghost" if a["variant"] == "ghost" else "btn")}" '
+            f'data-action-id="{_escape_html(a["id"])}" aria-pressed="false">{_escape_html(a["label"])}</button>'
+            for a in item_actions
+        )
+        sep = '<hr class="cpt-sep">' if idx > 0 else ""
+        blocks.append(
+            f"{sep}"
+            f'<section class="cpt-item" data-item-index="{idx}" data-todo-id="{_escape_html(todo_id)}">'
+            f'  <div class="cpt-item-head">'
+            f'    <span class="cpt-idx tabular-nums">#{idx + 1}</span>'
+            f'    <h4 class="cpt-title">{_escape_html(title)}</h4>'
+            f'    <span class="cpt-pill" data-role="pill" data-tone="warning"><span data-role="pill-text">待你决定</span></span>'
+            f"  </div>"
+            f'  <dl class="cpt-meta">'
+            f'    <dt class="cpt-label">来源会话</dt><dd class="cpt-value">{src_html}</dd>'
+            f'    <dt class="cpt-label">发现依据</dt><dd class="cpt-value">{_escape_html(evidence)}</dd>'
+            f'    <dt class="cpt-label">建议执行</dt><dd class="cpt-value">{_escape_html(action_prompt)}</dd>'
+            f"  </dl>"
+            f'  <div class="viz-row" role="group" aria-label="待办处理操作">{btns_html}</div>'
+            f'  <div class="cpt-feedback" data-role="feedback" aria-live="polite" hidden></div>'
+            f"</section>"
+        )
+
+    data_script_id = f"{root_id}-data"
+    css = f"""<style>
+  #{root_id} {{
+    width: 100%;
+    box-sizing: border-box;
+    font-family: inherit;
+  }}
+  #{root_id} .cpt-top {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-right: 40px;
+    margin-bottom: 6px;
+  }}
+  #{root_id} .cpt-pri-badge {{
+    display: inline-flex;
+    align-items: center;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--orange) 24%, var(--card));
+    color: var(--card-foreground);
+  }}
+  #{root_id} .cpt-sep {{
+    margin: 14px 0;
+  }}
+  #{root_id} .cpt-item-head {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }}
+  #{root_id} .cpt-idx {{
+    font-size: 12px;
+    font-weight: 600;
+    opacity: 0.7;
+  }}
+  #{root_id} .cpt-title {{
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
+  }}
+  #{root_id} .cpt-pill {{
+    display: inline-flex;
+    align-items: center;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--orange) 16%, var(--card));
+  }}
+  #{root_id} .cpt-pill[data-tone="info"] {{
+    background: color-mix(in srgb, var(--blue) 16%, var(--card));
+  }}
+  #{root_id} .cpt-pill[data-tone="done"] {{
+    background: color-mix(in srgb, var(--green) 16%, var(--card));
+  }}
+  #{root_id} .cpt-meta {{
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 5px 12px;
+    margin: 0 0 10px 0;
+    font-size: 13px;
+    line-height: 1.5;
+  }}
+  #{root_id} .cpt-label {{
+    color: color-mix(in srgb, var(--card-foreground) 70%, var(--card));
+    white-space: nowrap;
+  }}
+  #{root_id} .cpt-value {{
+    margin: 0;
+    overflow-wrap: anywhere;
+  }}
+  #{root_id} .cpt-link {{
+    color: inherit;
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }}
+  #{root_id} .cpt-code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--card-foreground) 9%, var(--card));
+  }}
+  #{root_id} .cpt-feedback {{
+    margin-top: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--card-foreground) 6%, var(--card));
+    font-size: 12px;
+  }}
+</style>"""
+
+    js = f"""<script type="application/json" id="{data_script_id}">{_safe_json_for_script({"items": embedded_items})}</script>
+<script>
+(() => {{
+  const root = document.getElementById({json.dumps(root_id)});
+  const dataEl = document.getElementById({json.dumps(data_script_id)});
+  if (!root || !dataEl) return;
+  const payload = JSON.parse(dataEl.textContent || "{{}}");
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  let itemStates = {{}};
+
+  function persist() {{
+    if (window.openai && typeof window.openai.setWidgetState === "function") {{
+      // 置空 modelContent，避免历史待办卡快照在后续点击回合被追加到真实指令之后。
+      window.openai.setWidgetState({{
+        modelContent: null,
+        privateContent: {{ itemStates }},
+      }}).catch(() => {{}});
+    }}
+  }}
+
+  function renderItem(idx) {{
+    const item = items[idx];
+    const section = root.querySelector('[data-item-index="' + idx + '"]');
+    if (!item || !section) return;
+    const st = itemStates[item.todo_id] || null;
+    const pill = section.querySelector('[data-role="pill"]');
+    const pillText = section.querySelector('[data-role="pill-text"]');
+    const feedback = section.querySelector('[data-role="feedback"]');
+    if (pill && pillText) {{
+      pill.dataset.tone = st ? (st.tone || "done") : item.default_tone;
+      pillText.textContent = st ? st.label : item.default_state_label;
+    }}
+    section.querySelectorAll("button[data-action-id]").forEach((btn) => {{
+      const aid = btn.getAttribute("data-action-id");
+      btn.setAttribute("aria-pressed", String(Boolean(st && st.actionId === aid)));
+    }});
+    if (feedback) {{
+      feedback.hidden = !(st && st.message);
+      feedback.textContent = st && st.message ? st.message : "";
+    }}
+  }}
+
+  root.addEventListener("click", (ev) => {{
+    const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-action-id]") : null;
+    if (!btn || !root.contains(btn)) return;
+    const section = btn.closest("[data-item-index]");
+    if (!section) return;
+    const idx = Number(section.getAttribute("data-item-index"));
+    const item = items[idx];
+    if (!item) return;
+    const aid = btn.getAttribute("data-action-id");
+    const act = (item.actions || []).find((a) => a.id === aid);
+    if (!act) return;
+    if (window.openai && typeof window.openai.sendFollowUpMessage === "function") {{
+      const p = window.openai.sendFollowUpMessage({{ prompt: act.prompt, title: act.title }});
+      itemStates[item.todo_id] = {{
+        actionId: act.id,
+        label: act.done_label,
+        tone: act.done_tone || "done",
+        message: "已向 Codex Router 发送「" + act.label + "」指令…",
+      }};
+      renderItem(idx);
+      persist();
+      if (p && typeof p.then === "function") {{
+        p.then(() => {{
+          itemStates[item.todo_id] = {{
+            actionId: act.id,
+            label: act.done_label,
+            tone: act.done_tone || "done",
+            message: "已完成回传：「" + act.label + "」。",
+          }};
+          renderItem(idx);
+          persist();
+        }}).catch(() => {{}});
+      }}
+    }}
+  }});
+}})();
+</script>"""
+
+    return (
+        f"{css}\n"
+        f'<div id="{root_id}">\n'
+        f'  <div class="viz-card">\n'
+        f'    <div class="cpt-top">\n'
+        f'      <span class="cpt-pri-badge">高优 · {_escape_html(safe_focus)}</span>\n'
+        f'      <span class="viz-badge tabular-nums">发现 {len(todos)} 条可能 TODO</span>\n'
+        f"    </div>\n"
+        f'    <h3>以下遗留事项要不要安排执行？</h3>\n'
+        f"    <hr>\n"
+        f'    {"".join(blocks)}\n'
+        f"  </div>\n"
+        f"</div>\n"
+        f"{js}\n"
+    )
+
+
+def write_priority_todo_card(
+    *,
+    focus_id: str,
+    focus_name: str,
+    todos: list[dict[str, Any]],
+    config: RouterConfig,
+    store: Optional[RouterStore] = None,
+    host_id: Optional[str] = None,
+    router_thread_id: Optional[str] = None,
+    router_created_at: Optional[float] = None,
+) -> Optional[dict[str, str]]:
+    """生成并落盘高优项目候选 TODO 建议卡片，返回绝对路径与原生 visualize 引用行；不可用时返回 None。"""
+    if not config.enable_interactive_cards or not todos:
+        return None
+    cards_dir = resolve_router_cards_dir(
+        config,
+        store,
+        router_thread_id=router_thread_id,
+        router_created_at=router_created_at,
+    )
+    if cards_dir is None:
+        return None
+    slug = _sanitize_dom_id(f"{focus_id}-{int(time.time())}-{uuid.uuid4().hex[:6]}")
+    effective_card_id = _sanitize_dom_id(f"cr-pri-todo-{slug}")
+    fragment_html = render_priority_todo_card_html(
+        focus_id=focus_id,
+        focus_name=focus_name,
+        todos=todos,
+        host_id=host_id,
+        card_id=effective_card_id,
+    )
+    file_path = (cards_dir / f"router-priority-todo-{slug}.html").resolve()
     file_path.write_text(fragment_html, encoding="utf-8")
     prune_old_card_files(cards_dir, max_files=config.cards_retention_max_files)
     return {
@@ -1464,12 +2208,9 @@ def render_dispatch_card_html(
 
   function persist() {{
     if (window.openai && typeof window.openai.setWidgetState === "function") {{
+      // 派发确认参数已由 sendFollowUpMessage 完整回传，置空 modelContent 避免历史快照干扰模型。
       window.openai.setWidgetState({{
-        modelContent: {{
-          token: cfg.token,
-          status: state.status,
-          target: state.target,
-        }},
+        modelContent: null,
         privateContent: state,
       }}).catch(() => {{}});
     }}

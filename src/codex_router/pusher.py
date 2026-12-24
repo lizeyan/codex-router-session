@@ -19,7 +19,11 @@ import time
 from typing import Any, Optional
 
 from codex_router.app_server import RpcError
-from codex_router.cards import strip_redundant_next_step, write_notification_card
+from codex_router.cards import (
+    strip_redundant_next_step,
+    write_notification_card,
+    write_priority_todo_card,
+)
 from codex_router.config import RouterConfig, resolve_thread_link_host_id
 from codex_router.extractor import format_thread_markdown_link, truncate_text
 from codex_router.followup import is_in_quiet_hours
@@ -30,6 +34,20 @@ from codex_router.router_session import (
 from codex_router.store import RouterStore
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _is_focus_event(event_item: dict[str, Any]) -> bool:
+    """判断事件是否属于高优关注项级（focus:*），此类事件无单会话深链。"""
+    return str(event_item.get("thread_id") or "").startswith("focus:")
+
+
+def _event_short_id(event_item: dict[str, Any]) -> str:
+    """提取用于单行气泡与卡片标题的短标识（高优项取 focus_id，会话取 8 位短 ID）。"""
+    thread_id = str(event_item.get("thread_id") or "")
+    payload = event_item.get("payload") or {}
+    if thread_id.startswith("focus:"):
+        return str(payload.get("focus_id") or thread_id.split(":", 1)[-1])
+    return thread_id[:8]
 
 
 def format_push_user_line(
@@ -46,7 +64,7 @@ def format_push_user_line(
         clauses: list[str] = []
         for event_item in events:
             severity = str(event_item.get("severity") or "P2")
-            short_id = str(event_item["thread_id"])[:8]
+            short_id = _event_short_id(event_item)
             title = truncate_text(
                 str(event_item.get("display_title") or short_id), 24
             )
@@ -70,17 +88,20 @@ def format_push_user_line(
     for event_item in events:
         severity = str(event_item.get("severity") or "P2")
         thread_id = str(event_item["thread_id"])
-        short_id = thread_id[:8]
+        short_id = _event_short_id(event_item)
         title = truncate_text(
             str(event_item.get("display_title") or short_id), 24
         )
-        link_md = format_thread_markdown_link(title, thread_id, host_id=host_id)
         payload = event_item.get("payload") or {}
         detail = truncate_text(
             str(payload.get("detail") or event_item.get("event_type") or "状态更新"),
             100,
         )
-        prefix = f"{severity} {link_md} ({short_id})"
+        if _is_focus_event(event_item):
+            prefix = f"{severity} {title}({short_id})"
+        else:
+            link_md = format_thread_markdown_link(title, thread_id, host_id=host_id)
+            prefix = f"{severity} {link_md} ({short_id})"
         entries.append((prefix, detail))
 
     header = f"🔔 [Router 推送 · {len(events)} 条] "
@@ -128,16 +149,24 @@ def format_push_developer_context(
     *,
     host_id: Optional[str] = None,
     card_reference: Optional[str] = None,
+    card_references: Optional[list[str]] = None,
 ) -> str:
     """构造 UI 不可见的 developer 推送上下文，为下一条推送回合提供精确可点击深链并打破历史无链接惯性。"""
-    if card_reference:
+    effective_refs: list[str] = []
+    for ref in (card_references or []):
+        if ref and ref not in effective_refs:
+            effective_refs.append(ref)
+    if card_reference and card_reference not in effective_refs:
+        effective_refs.append(card_reference)
+
+    if effective_refs:
         # 已渲染包含完整会话进展与快捷按钮的交互卡片时，正文仅保留 1 行直达链接，彻底杜绝与卡片内容重复
         lines = [
             "【本回合主动推送（已附交互式通知卡片 · 严禁正文重复卡片内容）】",
             "即将收到一条 `🔔 [Router 推送` 触发消息。下方交互式卡片已完整展示每个会话的任务大方向、当前进展、风险阻塞、状态详情、建议下一步与快捷操作按钮。",
             "请严格遵守以下 3 条规则（禁止调用任何工具、禁止寒暄、禁止输出“进展/现象/建议动作/屏蔽提示”等任何重复正文）：",
             "1. 仅按下方清单原样输出每条 1 行可点击直达链接（绝不剥离 `codex://threads/...` URL）；",
-            "2. 紧接其后另起独立一行**一字不差原样输出**卡片引用行（严禁放进代码块、行内反引号或修改任何字符，不要提及 HTML/脚本/文件路径）；",
+            "2. 紧接其后将下方每条卡片引用行分别另起独立一行**一字不差原样输出**（严禁放进代码块、行内反引号或修改任何字符，不要提及 HTML/脚本/文件路径）；",
             "3. 除此之外不要补充任何额外说明、分点或总结。",
             "",
             "请直接按以下内容输出：",
@@ -145,14 +174,18 @@ def format_push_developer_context(
         for event_item in events:
             severity = str(event_item.get("severity") or "P2")
             thread_id = str(event_item["thread_id"])
-            short_id = thread_id[:8]
+            short_id = _event_short_id(event_item)
             title = truncate_text(
                 str(event_item.get("display_title") or short_id), 32
             )
-            link_md = format_thread_markdown_link(title, thread_id, host_id=host_id)
-            lines.append(f"- **[{severity}]** {link_md} (`{short_id}`)")
+            if _is_focus_event(event_item):
+                lines.append(f"- **[{severity}]** {title} (`{short_id}`)")
+            else:
+                link_md = format_thread_markdown_link(title, thread_id, host_id=host_id)
+                lines.append(f"- **[{severity}]** {link_md} (`{short_id}`)")
         lines.append("")
-        lines.append(card_reference)
+        for ref in effective_refs:
+            lines.append(ref)
         return "\n".join(lines)
 
     lines = [
@@ -170,16 +203,48 @@ def format_push_developer_context(
         severity = str(event_item.get("severity") or "P2")
         event_type = str(event_item.get("event_type") or "")
         thread_id = str(event_item["thread_id"])
-        short_id = thread_id[:8]
+        short_id = _event_short_id(event_item)
         title = truncate_text(
             str(event_item.get("display_title") or short_id), 32
         )
-        link_md = format_thread_markdown_link(title, thread_id, host_id=host_id)
         payload = event_item.get("payload") or {}
+        if event_type == "priority_todo":
+            focus_name = str(payload.get("focus_name") or title)
+            todo_items = list(payload.get("todos") or [])
+            lines.append(
+                f"- **[{severity}]** [高优 TODO] {focus_name} (`{short_id}`) | "
+                f"共发现 {len(todo_items)} 条遗留/衍生待办，请逐条列出并询问用户要不要做（可回复“去做 #N / 暂缓 24h #N / 不用做 #N”）："
+            )
+            for idx, todo in enumerate(todo_items, start=1):
+                src_tid = str(todo.get("source_thread_id") or "")
+                src_short = str(todo.get("source_short_id") or src_tid[:8])
+                src_title = truncate_text(str(todo.get("source_title") or src_short), 28)
+                src_link = (
+                    format_thread_markdown_link(src_title, src_tid, host_id=host_id)
+                    if src_tid
+                    else src_title
+                )
+                lines.append(
+                    f"  - #{idx} **{todo.get('title')}** (`{todo.get('todo_id')}`) | "
+                    f"来源：{src_link} (`{src_short}`) | 依据：{todo.get('evidence')} | "
+                    f"建议执行：{truncate_text(str(todo.get('action_prompt') or ''), 120)}"
+                )
+            continue
+        if event_type == "priority_fadeout":
+            focus_name = str(payload.get("focus_name") or title)
+            detail = truncate_text(str(payload.get("detail") or "长时间无推进"), 220)
+            lines.append(
+                f"- **[{severity}]** [高优消退确认] {focus_name} (`{short_id}`) | 现象：{detail} | "
+                f"建议动作：询问用户是否将「{focus_name}」降回普通优先级，或回复“继续保持高优”（7 天内不再询问）"
+            )
+            continue
+
+        link_md = format_thread_markdown_link(title, thread_id, host_id=host_id)
         detail = truncate_text(
             str(payload.get("detail") or event_item.get("event_type") or "状态更新"),
             180,
         )
+        priority_tag = "[高优] " if payload.get("is_high_priority") else ""
         session_ctx = event_item.get("session_context") or {}
         mission = truncate_text(str(session_ctx.get("mission") or ""), 70)
         progress_short = truncate_text(str(session_ctx.get("progress_short") or ""), 90)
@@ -199,7 +264,7 @@ def format_push_developer_context(
                 f"“屏蔽 {short_id} 本轮提醒”或“永久屏蔽 {short_id} 滞留提醒”"
             )
         lines.append(
-            f"- **[{severity}]** {link_md} (`{short_id}`) | 现象：{detail}{ctx_suffix}{extra_hint}"
+            f"- **[{severity}]** {priority_tag}{link_md} (`{short_id}`) | 现象：{detail}{ctx_suffix}{extra_hint}"
         )
     return "\n".join(lines)
 
@@ -208,12 +273,44 @@ def is_event_still_valid(
     event_item: dict[str, Any],
     now_ts: float,
     config: RouterConfig,
+    store: Optional[RouterStore] = None,
 ) -> bool:
     """推送前按 SQLite 最新事实态二次校验事件是否仍成立，防止已自愈瞬态抖动误推送。"""
     severity = str(event_item.get("severity") or "P2")
     event_type = str(event_item.get("event_type") or "")
     if severity == "P0" or event_type == "hard_error":
         return True
+
+    payload = event_item.get("payload") or {}
+    if event_type == "priority_todo":
+        focus_id = str(payload.get("focus_id") or "")
+        todo_ids = list(payload.get("todo_ids") or [])
+        if not focus_id or not todo_ids:
+            return False
+        if store is None:
+            return bool(payload.get("todos") or todo_ids)
+        focus = store.get_priority_focus(focus_id)
+        if focus is None or focus.get("state") != "active":
+            return False
+        for tid in todo_ids:
+            todo_row = store.get_priority_todo(str(tid))
+            if todo_row is not None and todo_row.get("state") == "proposed":
+                return True
+        return False
+
+    if event_type == "priority_fadeout":
+        focus_id = str(payload.get("focus_id") or "")
+        if not focus_id:
+            return False
+        if store is None:
+            return True
+        focus = store.get_priority_focus(focus_id)
+        if focus is None or focus.get("state") != "active":
+            return False
+        cooldown_until = focus.get("fadeout_cooldown_until")
+        if cooldown_until is not None and int(cooldown_until) > now_ts:
+            return False
+        return focus.get("fadeout_candidate_since") is not None
 
     live_state = event_item.get("session_live")
     if not isinstance(live_state, dict):
@@ -235,11 +332,19 @@ def is_event_still_valid(
             for flag in live_flags
         )
     if event_type == "silent_hang":
+        hang_threshold = (
+            config.high_priority_silent_hang_seconds
+            if payload.get("is_high_priority")
+            else config.silent_hang_seconds
+        )
         return (
             live_status == "active"
-            and (now_ts - live_last_activity) >= config.silent_hang_seconds
+            and (now_ts - live_last_activity) >= hang_threshold
         )
-    if event_type == "milestone":
+    if event_type in ("milestone", "priority_milestone"):
+        muted_until = live_state.get("muted_until")
+        if muted_until is not None and int(muted_until) > now_ts:
+            return False
         return live_status != "active"
     if event_type in ("unread_stale", "read_idle"):
         if live_status in ("active", "systemError"):
@@ -260,7 +365,8 @@ def is_event_still_valid(
         ):
             return False
         if event_type == "unread_stale":
-            return bool(live_state.get("has_unread"))
+            # 未读提醒已取消（与 Codex 原生未读提醒重复），升级前遗留的 pending 事件自动过期不再推送
+            return False
         # 若已有更新次数的已读未续提醒生成，旧次数待推事件自动过期，避免跨夜或忙后重复推送
         reminder_index = payload.get("reminder_index")
         latest_count = int(live_state.get("read_idle_reminder_count") or 0)
@@ -317,24 +423,69 @@ class ProactivePusher:
         ready_events: list[dict[str, Any]] = []
         in_quiet_hours = is_in_quiet_hours(current_ts, self._config.followup_quiet_hours)
         for event_item in candidates:
-            if not is_event_still_valid(event_item, current_ts, self._config):
+            if not is_event_still_valid(
+                event_item, current_ts, self._config, store=self._store
+            ):
                 expired_ids.append(str(event_item["event_id"]))
                 continue
             severity = str(event_item.get("severity") or "P2")
             event_type = str(event_item.get("event_type") or "")
-            # 夜间静默窗口仅推迟滞留提醒（保留 pending 等次日复核推送），绝不影响 P0/P1 告警
-            if event_type in ("unread_stale", "read_idle") and in_quiet_hours:
+            # 夜间静默窗口推迟全部 P2 提醒（滞留、高优进展、TODO、消退确认），绝不影响 P0/P1 告警
+            if (
+                severity == "P2"
+                or event_type
+                in (
+                    "unread_stale",
+                    "read_idle",
+                    "priority_milestone",
+                    "priority_todo",
+                    "priority_fadeout",
+                )
+            ) and in_quiet_hours:
                 quiet_deferred_events.append(event_item)
                 continue
             age_s = max(0.0, current_ts - float(event_item.get("created_at") or 0))
-            # P0 硬异常与已经历 15m/30m 滞留阈值的跟进提醒立即推送；其余 P1/P2 需度过稳定观察窗口
+            # P0 硬异常、滞留提醒以及已通过扫描/消抖门禁的高优 TODO/消退确认立即推送；
+            # 其余 P1/P2（含高优回合完成 priority_milestone）需度过 30s 稳定观察窗口
             if (
                 severity != "P0"
-                and event_type not in ("unread_stale", "read_idle")
+                and event_type
+                not in ("unread_stale", "read_idle", "priority_todo", "priority_fadeout")
                 and age_s < self._config.push_settle_seconds
             ):
                 settling_events.append(event_item)
                 continue
+            if event_type == "priority_todo":
+                # 仅保留当前仍处于 proposed 状态的待办，防止推送前已被处理/自动销项的旧待办出现在卡片上
+                payload_copy = dict(event_item.get("payload") or {})
+                live_todos: list[dict[str, Any]] = []
+                for todo_entry in payload_copy.get("todos") or []:
+                    tid = str(todo_entry.get("todo_id") or "")
+                    live_row = self._store.get_priority_todo(tid) if tid else None
+                    if live_row is None or live_row.get("state") != "proposed":
+                        continue
+                    src_sess = self._store.get_session(str(live_row["source_thread_id"]))
+                    src_title = (
+                        (src_sess.get("display_title") or src_sess.get("name"))
+                        if src_sess
+                        else str(todo_entry.get("source_title") or live_row["source_thread_id"][:8])
+                    )
+                    live_todos.append(
+                        {
+                            **todo_entry,
+                            "title": live_row["title"],
+                            "action_prompt": live_row["action_prompt"],
+                            "evidence": live_row["evidence"],
+                            "source_title": str(src_title),
+                        }
+                    )
+                if not live_todos:
+                    expired_ids.append(str(event_item["event_id"]))
+                    continue
+                payload_copy["todos"] = live_todos
+                payload_copy["todo_ids"] = [t["todo_id"] for t in live_todos]
+                payload_copy["detail"] = f"发现 {len(live_todos)} 条可能待办，待确认是否执行"
+                event_item = {**event_item, "payload": payload_copy}
             if len(ready_events) < self._config.push_batch_max_events:
                 ready_events.append(event_item)
 
@@ -429,19 +580,55 @@ class ProactivePusher:
             except (TypeError, ValueError):
                 router_created_at = None
         card_info: Optional[dict[str, str]] = None
+        card_references: list[str] = []
+        card_paths: list[str] = []
         if self._config.enable_interactive_cards:
-            try:
-                card_info = write_notification_card(
-                    pending,
-                    config=self._config,
-                    store=self._store,
-                    router_thread_id=router_tid,
-                    router_created_at=router_created_at,
-                    host_id=effective_host_id,
-                )
-            except Exception as exc:
-                LOGGER.warning("生成主动推送交互卡片失败，自动降级纯文本推送: %s", exc)
-                card_info = None
+            todo_events = [
+                ev for ev in pending if ev.get("event_type") == "priority_todo"
+            ]
+            regular_events = [
+                ev for ev in pending if ev.get("event_type") != "priority_todo"
+            ]
+            if regular_events:
+                try:
+                    reg_card = write_notification_card(
+                        regular_events,
+                        config=self._config,
+                        store=self._store,
+                        router_thread_id=router_tid,
+                        router_created_at=router_created_at,
+                        host_id=effective_host_id,
+                    )
+                    if reg_card is not None:
+                        card_references.append(reg_card["card_reference"])
+                        card_paths.append(reg_card["card_path"])
+                except Exception as exc:
+                    LOGGER.warning("生成主动推送交互卡片失败，自动降级纯文本推送: %s", exc)
+            for todo_ev in todo_events:
+                try:
+                    t_payload = todo_ev.get("payload") or {}
+                    t_card = write_priority_todo_card(
+                        focus_id=str(t_payload.get("focus_id") or ""),
+                        focus_name=str(
+                            t_payload.get("focus_name") or todo_ev.get("display_title") or ""
+                        ),
+                        todos=list(t_payload.get("todos") or []),
+                        config=self._config,
+                        store=self._store,
+                        router_thread_id=router_tid,
+                        router_created_at=router_created_at,
+                        host_id=effective_host_id,
+                    )
+                    if t_card is not None:
+                        card_references.append(t_card["card_reference"])
+                        card_paths.append(t_card["card_path"])
+                except Exception as exc:
+                    LOGGER.warning("生成高优 TODO 交互卡片失败，自动降级纯文本推送: %s", exc)
+            if card_references:
+                card_info = {
+                    "card_path": card_paths[0],
+                    "card_reference": card_references[0],
+                }
 
         # 优先经 UI 不可见的 thread/inject_items 下发精确深链与交互卡片引用，既保持灰色气泡整洁又压制轻量模型历史惯性
         link_injection_mode = "developer_inject"
@@ -460,11 +647,7 @@ class ProactivePusher:
                                     "text": format_push_developer_context(
                                         pending,
                                         host_id=effective_host_id,
-                                        card_reference=(
-                                            card_info["card_reference"]
-                                            if card_info
-                                            else None
-                                        ),
+                                        card_references=card_references or None,
                                     ),
                                 }
                             ],
@@ -482,6 +665,8 @@ class ProactivePusher:
             LOGGER.warning("推送前注入 developer 深链上下文失败，降级写入触发语: %s", exc)
             link_injection_mode = "user_line_fallback"
             card_info = None
+            card_references = []
+            card_paths = []
             push_line = format_push_user_line(
                 pending, host_id=effective_host_id, include_links=True
             )
@@ -527,6 +712,8 @@ class ProactivePusher:
         if card_info is not None:
             result["card_path"] = card_info["card_path"]
             result["card_reference"] = card_info["card_reference"]
+            result["card_paths"] = card_paths
+            result["card_references"] = card_references
         if healed_info is not None:
             result["healed_router"] = healed_info
         return result

@@ -374,8 +374,8 @@ class InteractiveCardsTest(unittest.TestCase):
             )
 
         migrated = RouterStore(v16_path)
-        self.assertEqual(SCHEMA_VERSION, "1.7")
-        self.assertEqual(migrated.get_meta("schema_version"), "1.7")
+        self.assertEqual(SCHEMA_VERSION, "1.9")
+        self.assertEqual(migrated.get_meta("schema_version"), "1.9")
         self.assertEqual(migrated.get_meta("keep_marker"), "alive")
 
         t0 = 1766400000
@@ -1065,6 +1065,88 @@ class InteractiveCardsTest(unittest.TestCase):
         self.assertIn("原归档会话在分叉后仍保持已归档状态", html)
         self.assertIn('"archived":true', html)
         self.assertIn('"status_label":"已归档"', html)
+
+    def test_interactive_cards_keep_model_content_null_in_widget_state(self) -> None:
+        """交互卡片仅将 UI 状态写入 privateContent，绝不写入非空 modelContent，避免历史 visualization_state_* 覆盖真实点击消息。"""
+        from codex_router.cards import (
+            render_dispatch_card_html,
+            render_notification_card_html,
+            render_priority_todo_card_html,
+        )
+
+        notify_html = render_notification_card_html(
+            [
+                {
+                    "event_id": "evt_widget_state_01",
+                    "thread_id": "01a2a1dc-dc46-7a22-9918-2a73cc689414",
+                    "event_type": "read_idle_stale",
+                    "severity": "P2",
+                    "message": "已读 30 分钟尚无下一步",
+                    "title": "排查滞留提醒误读",
+                    "project": "codex-router",
+                }
+            ],
+            card_id="notify-widget-state-test",
+        )
+        todo_html = render_priority_todo_card_html(
+            focus_id="pri_widget_state_01",
+            focus_name="高优项目测试",
+            todos=[
+                {
+                    "todo_id": "todo_widget_state_01",
+                    "title": "补齐回归用例",
+                    "evidence": "上一回合提到需验证边界条件",
+                    "action_prompt": "补充边界测试",
+                    "source_thread_id": "01a29d7f-bbd6-7022-bea6-375c59e4b4d2",
+                    "source_title": "优化 patch 设计",
+                }
+            ],
+            card_id="todo-widget-state-test",
+        )
+        dispatch_html = render_dispatch_card_html(
+            {
+                "confirmation_token": "cfm_widget_state_01",
+                "prompt": "继续推进测试修复",
+                "reason": "命中活跃会话",
+                "recommended_target": "01a29d7f-bbd6-7022-bea6-375c59e4b4d2",
+                "candidates": [
+                    {
+                        "thread_id": "01a29d7f-bbd6-7022-bea6-375c59e4b4d2",
+                        "short_id": "01a29d7f",
+                        "title": "优化 patch 设计",
+                        "status": "idle",
+                        "is_busy": False,
+                        "project": "api_server",
+                        "cwd": "/repo/api_server",
+                        "git_dirty": False,
+                        "is_git_repo": True,
+                        "default_strategy": "direct_turn_start",
+                    }
+                ],
+                "projects": [
+                    {"project": "api_server", "cwd": "/repo/api_server", "short_cwd": "/repo/api_server"}
+                ],
+                "new_session": {
+                    "recommended_cwd": "/repo/api_server",
+                    "recommended_title": "推进测试修复",
+                    "default_use_worktree": False,
+                },
+            },
+            card_id="dispatch-widget-state-test",
+        )
+
+        for label, html_doc in (
+            ("notification", notify_html),
+            ("priority_todo", todo_html),
+            ("dispatch", dispatch_html),
+        ):
+            with self.subTest(card=label):
+                self.assertIn("setWidgetState", html_doc)
+                self.assertIn("modelContent: null", html_doc)
+                self.assertIn("privateContent:", html_doc)
+                self.assertNotIn("notificationActions:", html_doc)
+                self.assertNotIn("todoActions:", html_doc)
+                self.assertNotRegex(html_doc, r"modelContent:\s*\{")
 
 
 if __name__ == "__main__":

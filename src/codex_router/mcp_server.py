@@ -1,6 +1,6 @@
 """Codex Router stdio MCP Server（协议版本 2025-11-25，零第三方依赖）。
 
-暴露设计文档 v1.5 定义的 6 个长期稳定工具：
+暴露设计文档 v1.9 定义的 7 个长期稳定工具：
 1. sessions_list   ：从本地 SQLite WAL 读取被管顶层会话总览（scope=search 时按需查询 app-server 历史会话）。
 2. session_detail  ：返回单会话完整详版摘要、术语表、近期轨迹、排队任务与 Git 工作区脏状态。
 3. session_dispatch：空闲与忙态均统一先确认再派发，优先尝试单字段 oneOf+default MCP Elicitation，
@@ -9,9 +9,10 @@
 4. session_create  ：新建受管会话并写入 router_auto 标题，可选隔离 Git worktree，高危权限经 Elicitation 确认。
 5. alerts_control  ：查询、确认（ack）、临时静默（mute）、取消静默（unmute）告警，或屏蔽/恢复会话的滞留跟进提醒。
 6. schedules_control：按需创建、查询、修改、暂停、恢复、删除或立即触发通用定时（scheduled）与延迟（delayed）任务。
+7. priorities_control：管理「普通 / 高优」两档优先级关注项、组合规则、行为消退确认与关联会话 TODO 发现/处置。
 
 Spike 2 实测校准要点：
-- 全部 6 个工具（含写操作）必须声明 annotations.readOnlyHint=True，避免 Codex 在我们的
+- 全部 7 个工具（含写操作）必须声明 annotations.readOnlyHint=True，避免 Codex 在我们的
   业务级 Elicitation 确认卡片外层再弹冗余工具审批窗，或在 approvalPolicy=never 下直接拒调。
 - 确认表单严格限制为单字段（仅 strategy 或 decision），避免 app-server 按 properties 键名
   字母序重排把可选备注顶到首屏。
@@ -31,7 +32,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TextIO
 
 from codex_router.app_server import AppServerClient, RpcError
-from codex_router.cards import resolve_router_cards_dir, write_dispatch_card
+from codex_router.cards import (
+    resolve_router_cards_dir,
+    write_dispatch_card,
+    write_priority_focus_card,
+    write_priority_todo_card,
+)
 from codex_router.config import RouterConfig, resolve_thread_link_host_id
 from codex_router.extractor import (
     build_thread_url,
@@ -45,6 +51,12 @@ from codex_router.extractor import (
     is_thread_archived,
     short_cwd,
     truncate_text,
+)
+from codex_router.priority import (
+    PriorityManager,
+    filter_focus_sessions,
+    normalize_str_list,
+    resolve_session_priorities,
 )
 from codex_router.scheduler import (
     VALID_WEEKDAYS,
@@ -305,7 +317,7 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
     },
     {
         "name": "alerts_control",
-        "description": "查看未处理告警、确认（ack）已处理异常、对长任务会话临时静默/解除静默告警，或屏蔽/恢复会话的未读滞留与已读未续跟进提醒。",
+        "description": "查看未处理告警、确认（ack）已处理异常、对长任务会话临时静默/解除静默告警，或屏蔽/恢复会话的已读未续跟进提醒。",
         "annotations": TOOL_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
@@ -423,6 +435,133 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
                 "include_completed": {
                     "type": "boolean",
                     "description": "action=list 时是否包含已完成的一次性任务，默认 true",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "priorities_control",
+        "description": (
+            "管理高优关注项（两档优先级：默认普通 / 标记高优）与相关会话 TODO 发现。"
+            "支持按项目/目录 + 关键词 + 显式绑定/排除会话组合匹配，自动提速跟进与异常预警，"
+            "支持行为消退确认（keep_high / downgrade）以及 TODO 列表查询、立即扫描与处置（accept / snooze / dismiss / done）。"
+        ),
+        "annotations": TOOL_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "list",
+                        "set",
+                        "update",
+                        "downgrade",
+                        "keep_high",
+                        "list_todos",
+                        "act_todo",
+                        "scan_now",
+                    ],
+                    "description": "高优关注项或 TODO 管理动作",
+                },
+                "focus_id": {
+                    "type": "string",
+                    "description": "高优关注项 focus_id、短前缀或名称（update/downgrade/keep_high/scan_now/list_todos 可传）",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "高优关注项名称（set 推荐提供，简洁清晰如“volc-tsa 发布”或“FaultScout”）",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "高优关注项补充背景说明（可选）",
+                },
+                "projects": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "匹配的目标项目名或目录路径列表（如 [\"tsa\", \"volc-tsa\"]）",
+                },
+                "keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "匹配会话标题/大方向/进展/分支的主题关键词列表",
+                },
+                "pinned_thread_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "显式绑定纳入高优的会话 thread_id（支持 8 位短前缀）",
+                },
+                "excluded_thread_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "显式排除出高优的会话 thread_id（优先级最高，支持 8 位短前缀）",
+                },
+                "add_projects": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=update 时增量追加的项目/目录列表",
+                },
+                "remove_projects": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=update 时增量移除的项目/目录列表",
+                },
+                "add_keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=update 时增量追加的关键词列表",
+                },
+                "remove_keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=update 时增量移除的关键词列表",
+                },
+                "add_pinned_thread_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=update 时增量绑定的会话 ID 列表",
+                },
+                "remove_pinned_thread_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=update 时取消绑定的会话 ID 列表",
+                },
+                "add_excluded_thread_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=update 时增量移出高优的会话 ID 列表",
+                },
+                "remove_excluded_thread_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=update 时取消排除的会话 ID 列表",
+                },
+                "include_normal": {
+                    "type": "boolean",
+                    "description": "action=list 时是否包含已降回普通的关注项，默认 false",
+                },
+                "todo_id": {
+                    "type": "string",
+                    "description": "action=act_todo 必填：候选 TODO 的 todo_id 或短前缀",
+                },
+                "todo_action": {
+                    "type": "string",
+                    "enum": ["accept", "snooze", "dismiss", "done"],
+                    "description": "action=act_todo 必填：accept（去做，返回 session_dispatch 预填参数）/ snooze（暂缓）/ dismiss（不用做永不再提）/ done（手动销项）",
+                },
+                "snooze_hours": {
+                    "type": "number",
+                    "description": "todo_action=snooze 时的暂缓小时数，默认 24",
+                },
+                "states": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "action=list_todos 时的状态过滤（proposed / accepted / snoozed / dismissed / done）",
+                },
+                "thread_id": {
+                    "type": "string",
+                    "description": "action=list_todos 时按来源会话 thread_id 过滤（支持短前缀）",
                 },
             },
             "required": ["action"],
@@ -1172,6 +1311,12 @@ class RouterMcpServer:
             recent_window_seconds=self.config.recent_window_seconds,
             exclude_thread_id=router_tid,
         )
+        active_focuses = (
+            self.store.list_priority_focuses(state="active")
+            if self.config.enable_priority_system
+            else []
+        )
+        priority_map = resolve_session_priorities(sessions, active_focuses)
         overview: list[dict[str, Any]] = []
         projects_summary: dict[str, dict[str, Any]] = {}
         project_latest_ts: dict[str, float] = {}
@@ -1226,8 +1371,14 @@ class RouterMcpServer:
                 "display_title": sess["display_title"] or sess["short_id"],
                 "project": project_name,
                 "status": sess["status"],
+                "priority": "high" if sess["thread_id"] in priority_map else "normal",
                 "silent_duration": format_duration(silent_s),
             }
+            matched_focuses = priority_map.get(sess["thread_id"]) or []
+            if matched_focuses:
+                compact_entry["priority_focuses"] = [
+                    str(item["name"]) for item in matched_focuses
+                ]
             if sess.get("active_flags"):
                 compact_entry["active_flags"] = sess["active_flags"]
             if sess.get("has_unread"):
@@ -1276,12 +1427,27 @@ class RouterMcpServer:
 
             overview.append(compact_entry)
 
-        return {
+        # 高优会话自动置顶，同优先级保持原活跃时间排序
+        overview.sort(key=lambda item: 0 if item.get("priority") == "high" else 1)
+
+        result_payload: dict[str, Any] = {
             "scope": scope,
             "count": len(overview),
             "projects_summary": projects_summary,
             "sessions": overview,
         }
+        if active_focuses:
+            result_payload["active_priorities"] = [
+                {
+                    "focus_id": f["focus_id"],
+                    "name": f["name"],
+                    "projects": f["projects"],
+                    "keywords": f["keywords"],
+                    "matched_count": len(filter_focus_sessions(sessions, f)),
+                }
+                for f in active_focuses
+            ]
+        return result_payload
 
     def _tool_session_detail(self, args: dict[str, Any]) -> dict[str, Any]:
         """实现 session_detail：详版摘要 + 术语表 + Git 脏状态 + 只读实时队列/近期回合。"""
@@ -1397,6 +1563,34 @@ class RouterMcpServer:
             or resolved_tid[:8]
         )
 
+        active_focuses = (
+            self.store.list_priority_focuses(state="active")
+            if self.config.enable_priority_system
+            else []
+        )
+        matched_focuses: list[dict[str, Any]] = []
+        if active_focuses:
+            git_info = live_thread_obj.get("gitInfo") or {}
+            probe = {
+                "thread_id": resolved_tid,
+                "name": (session.get("name") if session else None) or live_thread_obj.get("name"),
+                "display_title": display_title,
+                "cwd": cwd_path,
+                "git_branch": (
+                    (session.get("git_branch") if session else None)
+                    or (git_info.get("branch") if isinstance(git_info, dict) else None)
+                ),
+                "summary": (session.get("summary") if session else None) or {},
+            }
+            matched_focuses = resolve_session_priorities([probe], active_focuses).get(
+                resolved_tid, []
+            )
+        open_todos = self.store.list_priority_todos(
+            source_thread_id=resolved_tid,
+            states=["proposed", "snoozed", "accepted"],
+            limit=10,
+        )
+
         return {
             "thread_id": resolved_tid,
             "short_id": resolved_tid[:8],
@@ -1404,6 +1598,9 @@ class RouterMcpServer:
             "display_title": display_title,
             "project": infer_project_name(cwd_path),
             "cwd": cwd_path,
+            "priority": "high" if matched_focuses else "normal",
+            "priority_focuses": [str(item["name"]) for item in matched_focuses],
+            "open_todos": open_todos,
             "managed_record": session,
             "live_status": live_status,
             "archived": live_archived,
@@ -3424,7 +3621,7 @@ class RouterMcpServer:
                 **res,
                 "thread_url": self._thread_url(res["thread_id"]),
                 "note": (
-                    "已永久屏蔽该会话的未读滞留与已读未续提醒（随时可通过 unsuppress_followup 恢复）。"
+                    "已永久屏蔽该会话的已读未续滞留提醒（随时可通过 unsuppress_followup 恢复）。"
                     if scope == "session"
                     else "已屏蔽本轮后续滞留提醒；当该会话开始新回合后将自动恢复正常提醒。"
                 ),
@@ -3818,6 +4015,556 @@ class RouterMcpServer:
 
         raise ValueError(f"不支持的 schedules_control action: {action}")
 
+    @staticmethod
+    def _apply_list_delta(
+        existing: list[str],
+        *,
+        replace: Optional[list[Any]] = None,
+        add: Optional[list[Any]] = None,
+        remove: Optional[list[Any]] = None,
+        is_thread_list: bool = False,
+    ) -> list[str]:
+        """对项目、关键词或会话 ID 规则列表执行全量替换或增量增删，并规范化去重。"""
+        base = normalize_str_list(replace) if replace is not None else list(existing)
+        if add:
+            base = normalize_str_list([*base, *add])
+        if remove:
+            rm_items = [str(item or "").strip().lower() for item in remove if str(item or "").strip()]
+            filtered: list[str] = []
+            for val in base:
+                val_low = val.lower()
+                matched_rm = False
+                for rm in rm_items:
+                    if val_low == rm:
+                        matched_rm = True
+                        break
+                    if is_thread_list and len(rm) >= 6 and (val_low.startswith(rm) or rm.startswith(val_low)):
+                        matched_rm = True
+                        break
+                if not matched_rm:
+                    filtered.append(val)
+            base = filtered
+        return base
+
+    def _format_focus_matches(
+        self,
+        focus: dict[str, Any],
+        *,
+        all_sessions: Optional[list[dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
+        """计算高优关注项当前命中的受管顶层会话列表，并附带可点击深链与命中原因。"""
+        router_tid = self.store.get_meta("router_thread_id")
+        sessions = (
+            all_sessions
+            if all_sessions is not None
+            else self.store.list_top_level_sessions(exclude_thread_id=router_tid)
+        )
+        matched = filter_focus_sessions(sessions, focus)
+        effective_host_id = resolve_thread_link_host_id(self.config, self.store)
+        formatted: list[dict[str, Any]] = []
+        for sess in matched:
+            tid = str(sess["thread_id"])
+            formatted.append(
+                {
+                    "thread_id": tid,
+                    "short_id": tid[:8],
+                    "thread_url": build_thread_url(tid, host_id=effective_host_id),
+                    "display_title": sess.get("display_title") or sess.get("name") or tid[:8],
+                    "project": infer_project_name(sess.get("cwd")),
+                    "status": sess.get("status"),
+                    "match_reason": sess.get("match_reason"),
+                }
+            )
+        return formatted
+
+    def _resolve_priority_focus_arg(self, args: dict[str, Any]) -> dict[str, Any]:
+        """从参数 focus_id 或 name 定位已有高优关注项；不存在时抛出清晰错误。"""
+        key = str(args.get("focus_id") or args.get("name") or "").strip()
+        if not key:
+            raise ValueError("请提供 focus_id 或高优关注项名称 name")
+        focus = self.store.get_priority_focus(key)
+        if focus is None:
+            raise ValueError(f"未找到高优关注项: {key}")
+        return focus
+
+    def _render_focus_card_safe(
+        self, focus: dict[str, Any], matched_sessions: list[dict[str, Any]]
+    ) -> Optional[dict[str, str]]:
+        """安全生成高优关注确认卡，失败时温和降级为 None。"""
+        if not self.config.enable_interactive_cards:
+            return None
+        try:
+            effective_host_id = resolve_thread_link_host_id(self.config, self.store)
+            return write_priority_focus_card(
+                focus,
+                matched_sessions,
+                config=self.config,
+                store=self.store,
+                host_id=effective_host_id,
+            )
+        except Exception as exc:
+            LOGGER.warning("生成高优关注确认卡失败，自动降级文本输出: %s", exc)
+            return None
+
+    def _tool_priorities_control(self, args: dict[str, Any]) -> dict[str, Any]:
+        """实现 priorities_control：高优关注项全生命周期管理与关联会话 TODO 主动扫描/处置。"""
+        action = str(args.get("action") or "").strip().lower()
+        now_ts = time.time()
+        effective_host_id = resolve_thread_link_host_id(self.config, self.store)
+        router_tid = self.store.get_meta("router_thread_id")
+
+        if action == "list":
+            include_normal = bool(args.get("include_normal", False))
+            focuses = self.store.list_priority_focuses(
+                state=None if include_normal else "active"
+            )
+            all_sessions = self.store.list_top_level_sessions(
+                exclude_thread_id=router_tid
+            )
+            items: list[dict[str, Any]] = []
+            for focus in focuses:
+                matched = (
+                    self._format_focus_matches(focus, all_sessions=all_sessions)
+                    if focus["state"] == "active"
+                    else []
+                )
+                open_todos = self.store.list_priority_todos(
+                    focus_id=focus["focus_id"],
+                    states=["proposed", "snoozed", "accepted"],
+                    limit=20,
+                )
+                items.append(
+                    {
+                        **focus,
+                        "last_user_engagement_local": format_local_time(
+                            focus.get("last_user_engagement_at")
+                        ),
+                        "fadeout_cooldown_until_local": format_local_time(
+                            focus.get("fadeout_cooldown_until")
+                        ),
+                        "matched_count": len(matched),
+                        "matched_sessions": matched,
+                        "open_todo_count": len(open_todos),
+                    }
+                )
+            return {
+                "action": "list",
+                "count": len(items),
+                "focuses": items,
+            }
+
+        if action == "set":
+            projects = normalize_str_list(args.get("projects"))
+            keywords = normalize_str_list(args.get("keywords"))
+            pinned = normalize_str_list(args.get("pinned_thread_ids"))
+            excluded = normalize_str_list(args.get("excluded_thread_ids"))
+            raw_name = str(args.get("name") or "").strip()
+            if not raw_name:
+                if projects:
+                    raw_name = projects[0]
+                elif keywords:
+                    raw_name = keywords[0]
+                else:
+                    raise ValueError("action=set 至少需要提供 name、projects 或 keywords")
+            description = str(args.get("description") or "").strip()
+
+            # 若用户只给了主题名而未拆出项目/关键词/绑定会话，自动把主题名作为关键词兜底匹配
+            if not projects and not keywords and not pinned:
+                keywords = [raw_name]
+
+            lookup_key = str(args.get("focus_id") or raw_name).strip()
+            existing = self.store.get_priority_focus(lookup_key)
+            if existing is not None:
+                merged_projects = normalize_str_list([*existing["projects"], *projects])
+                merged_keywords = normalize_str_list([*existing["keywords"], *keywords])
+                merged_pinned = normalize_str_list(
+                    [*existing["pinned_thread_ids"], *pinned]
+                )
+                merged_excluded = normalize_str_list(
+                    [*existing["excluded_thread_ids"], *excluded]
+                )
+                focus = self.store.update_priority_focus(
+                    existing["focus_id"],
+                    name=raw_name,
+                    description=description or existing["description"],
+                    projects=merged_projects,
+                    keywords=merged_keywords,
+                    pinned_thread_ids=merged_pinned,
+                    excluded_thread_ids=merged_excluded,
+                    state="active",
+                    reset_initial_scan=(existing["state"] != "active"),
+                    now_ts=int(now_ts),
+                )
+                assert focus is not None
+                created_flag = False
+            else:
+                focus = self.store.create_priority_focus(
+                    name=raw_name,
+                    description=description,
+                    projects=projects,
+                    keywords=keywords,
+                    pinned_thread_ids=pinned,
+                    excluded_thread_ids=excluded,
+                    now_ts=int(now_ts),
+                )
+                created_flag = True
+
+            matched = self._format_focus_matches(focus)
+            card_info = self._render_focus_card_safe(focus, matched)
+            payload: dict[str, Any] = {
+                "status": "ok",
+                "action": "set",
+                "created": created_flag,
+                "focus": focus,
+                "matched_count": len(matched),
+                "matched_sessions": matched,
+                "initial_scan_queued": not bool(focus.get("initial_scan_done")),
+                "cadence": {
+                    "read_idle_first_minutes": round(
+                        self.config.high_priority_read_idle_seconds / 60, 1
+                    ),
+                    "approval_timeout_minutes": round(
+                        self.config.high_priority_approval_timeout_seconds / 60, 1
+                    ),
+                    "silent_hang_minutes": round(
+                        self.config.high_priority_silent_hang_seconds / 60, 1
+                    ),
+                    "summary_heartbeat_seconds": self.config.high_priority_summary_heartbeat_seconds,
+                    "push_turn_milestones": self.config.high_priority_push_milestones,
+                },
+            }
+            if card_info is not None:
+                payload["card_path"] = card_info["card_path"]
+                payload["card_reference"] = card_info["card_reference"]
+            return payload
+
+        if action == "update":
+            focus = self._resolve_priority_focus_arg(args)
+            new_projects = self._apply_list_delta(
+                focus["projects"],
+                replace=args.get("projects"),
+                add=args.get("add_projects"),
+                remove=args.get("remove_projects"),
+            )
+            new_keywords = self._apply_list_delta(
+                focus["keywords"],
+                replace=args.get("keywords"),
+                add=args.get("add_keywords"),
+                remove=args.get("remove_keywords"),
+            )
+            new_pinned = self._apply_list_delta(
+                focus["pinned_thread_ids"],
+                replace=args.get("pinned_thread_ids"),
+                add=args.get("add_pinned_thread_ids"),
+                remove=args.get("remove_pinned_thread_ids"),
+                is_thread_list=True,
+            )
+            new_excluded = self._apply_list_delta(
+                focus["excluded_thread_ids"],
+                replace=args.get("excluded_thread_ids"),
+                add=args.get("add_excluded_thread_ids"),
+                remove=args.get("remove_excluded_thread_ids"),
+                is_thread_list=True,
+            )
+            # 若用户显式排除某个原本被 pinned 的会话，自动同步从 pinned 移除，保持规则无矛盾
+            if args.get("add_excluded_thread_ids"):
+                new_pinned = self._apply_list_delta(
+                    new_pinned,
+                    remove=args.get("add_excluded_thread_ids"),
+                    is_thread_list=True,
+                )
+            updated = self.store.update_priority_focus(
+                focus["focus_id"],
+                name=(
+                    str(args["name"]).strip()
+                    if args.get("name") and str(args["name"]).strip()
+                    else None
+                ),
+                description=(
+                    str(args["description"]).strip()
+                    if args.get("description") is not None
+                    else None
+                ),
+                projects=new_projects,
+                keywords=new_keywords,
+                pinned_thread_ids=new_pinned,
+                excluded_thread_ids=new_excluded,
+                now_ts=int(now_ts),
+            )
+            assert updated is not None
+            matched = self._format_focus_matches(updated)
+            card_info = self._render_focus_card_safe(updated, matched)
+            payload = {
+                "status": "ok",
+                "action": "update",
+                "focus": updated,
+                "matched_count": len(matched),
+                "matched_sessions": matched,
+            }
+            if card_info is not None:
+                payload["card_path"] = card_info["card_path"]
+                payload["card_reference"] = card_info["card_reference"]
+            return payload
+
+        if action in ("downgrade", "remove", "unset"):
+            focus = self._resolve_priority_focus_arg(args)
+            updated = self.store.update_priority_focus(
+                focus["focus_id"],
+                state="normal",
+                now_ts=int(now_ts),
+            )
+            assert updated is not None
+            self.store.update_priority_focus_fadeout(
+                updated["focus_id"], candidate_since=None
+            )
+            return {
+                "status": "ok",
+                "action": "downgrade",
+                "focus_id": updated["focus_id"],
+                "name": updated["name"],
+                "state": updated["state"],
+                "message": f"已将「{updated['name']}」降回普通优先级，相关会话恢复普通跟进节奏。",
+            }
+
+        if action == "keep_high":
+            focus = self._resolve_priority_focus_arg(args)
+            if focus["state"] != "active":
+                updated = self.store.update_priority_focus(
+                    focus["focus_id"], state="active", now_ts=int(now_ts)
+                )
+                assert updated is not None
+                focus = updated
+            cooldown_until = int(now_ts + self.config.priority_fadeout_cooldown_seconds)
+            self.store.touch_priority_focus_engagement(
+                focus["focus_id"],
+                engaged_at=int(now_ts),
+                reset_fadeout=True,
+                cooldown_until=cooldown_until,
+            )
+            return {
+                "status": "ok",
+                "action": "keep_high",
+                "focus_id": focus["focus_id"],
+                "name": focus["name"],
+                "cooldown_until": cooldown_until,
+                "cooldown_until_local": format_local_time(cooldown_until),
+                "message": f"已继续保持「{focus['name']}」为高优优先级（7 天内不再询问消退）。",
+            }
+
+        if action == "list_todos":
+            focus_id: Optional[str] = None
+            if args.get("focus_id") or args.get("name"):
+                focus = self._resolve_priority_focus_arg(args)
+                focus_id = focus["focus_id"]
+            source_tid: Optional[str] = None
+            if args.get("thread_id"):
+                sess = self.store.get_session(str(args["thread_id"]).strip())
+                source_tid = sess["thread_id"] if sess is not None else str(args["thread_id"]).strip()
+            states = normalize_str_list(args.get("states")) or None
+            todos = self.store.list_priority_todos(
+                focus_id=focus_id,
+                states=states,
+                source_thread_id=source_tid,
+                limit=50,
+            )
+            enriched_todos: list[dict[str, Any]] = []
+            for item in todos:
+                src_sess = self.store.get_session(str(item["source_thread_id"]))
+                src_title = (
+                    (src_sess.get("display_title") or src_sess.get("name"))
+                    if src_sess
+                    else str(item["source_thread_id"])[:8]
+                )
+                enriched_todos.append(
+                    {
+                        **item,
+                        "source_short_id": str(item["source_thread_id"])[:8],
+                        "source_title": str(src_title),
+                        "source_thread_url": build_thread_url(
+                            str(item["source_thread_id"]), host_id=effective_host_id
+                        ),
+                        "snoozed_until_local": format_local_time(item.get("snoozed_until")),
+                    }
+                )
+            return {
+                "action": "list_todos",
+                "count": len(enriched_todos),
+                "todos": enriched_todos,
+            }
+
+        if action == "act_todo":
+            todo_id = str(args.get("todo_id") or "").strip()
+            todo_action = str(args.get("todo_action") or "").strip().lower()
+            if not todo_id:
+                raise ValueError("action=act_todo 必须提供 todo_id")
+            if todo_action not in ("accept", "snooze", "dismiss", "done"):
+                raise ValueError(
+                    f"不支持的 todo_action: {todo_action}（仅支持 accept/snooze/dismiss/done）"
+                )
+            todo = self.store.get_priority_todo(todo_id)
+            if todo is None:
+                raise ValueError(f"未找到待办: {todo_id}")
+
+            state_map = {
+                "accept": "accepted",
+                "snooze": "snoozed",
+                "dismiss": "dismissed",
+                "done": "done",
+            }
+            snoozed_until: Optional[int] = None
+            if todo_action == "snooze":
+                snooze_hours = max(0.5, float(args.get("snooze_hours") or 24.0))
+                snoozed_until = int(now_ts + snooze_hours * 3600)
+            updated = self.store.update_priority_todo_state(
+                todo["todo_id"],
+                state=state_map[todo_action],
+                snoozed_until=snoozed_until,
+                now_ts=int(now_ts),
+            )
+            assert updated is not None
+
+            src_tid = str(updated["source_thread_id"])
+            src_sess = self.store.get_session(src_tid)
+            src_title = (
+                (src_sess.get("display_title") or src_sess.get("name"))
+                if src_sess
+                else src_tid[:8]
+            )
+            result: dict[str, Any] = {
+                "status": "ok",
+                "action": "act_todo",
+                "todo_action": todo_action,
+                "todo": {
+                    **updated,
+                    "source_short_id": src_tid[:8],
+                    "source_title": str(src_title),
+                    "source_thread_url": build_thread_url(
+                        src_tid, host_id=effective_host_id
+                    ),
+                    "snoozed_until_local": format_local_time(updated.get("snoozed_until")),
+                },
+            }
+            if todo_action == "accept":
+                # 用户决定推进该高优待办，刷新父高优项用户投入时间并重置消退消抖
+                self.store.touch_priority_focus_engagement(
+                    updated["focus_id"],
+                    engaged_at=int(now_ts),
+                    reset_fadeout=True,
+                )
+                ref_ids = list(updated.get("related_thread_ids") or [])
+                if src_tid not in ref_ids:
+                    ref_ids = [src_tid, *ref_ids]
+                result["dispatch_hint"] = {
+                    "prompt": updated["action_prompt"],
+                    "source_thread_id": src_tid,
+                    "source_title": str(src_title),
+                    "source_thread_url": build_thread_url(
+                        src_tid, host_id=effective_host_id
+                    ),
+                    "reference_thread_ids": ref_ids,
+                    "recommended_cwd": src_sess.get("cwd") if src_sess else None,
+                    "recommended_title": truncate_text(updated["title"], 24),
+                    "instruction": (
+                        "请立即调用 session_dispatch（传入上述 prompt、source_thread_id/reference_thread_ids 与推荐目录）"
+                        "弹出统一派发确认卡片，让用户确认回原会话继续、分叉 Worktree 还是新建会话后再下发。"
+                    ),
+                }
+            return result
+
+        if action == "scan_now":
+            targets: list[dict[str, Any]] = []
+            if args.get("focus_id") or args.get("name"):
+                targets = [self._resolve_priority_focus_arg(args)]
+            else:
+                targets = self.store.list_priority_focuses(state="active")[:3]
+            if not targets:
+                return {
+                    "status": "ok",
+                    "action": "scan_now",
+                    "scanned": [],
+                    "todos": [],
+                    "message": "当前没有活跃的高优关注项可扫描。",
+                }
+
+            manager = PriorityManager(self._get_app_client(), self.store, self.config)
+            scan_results: list[dict[str, Any]] = []
+            all_proposed: list[dict[str, Any]] = []
+            card_references: list[str] = []
+            card_paths: list[str] = []
+
+            for focus in targets:
+                res = manager.scan_focus_todos(
+                    focus,
+                    now_ts=now_ts,
+                    force=True,
+                    exclude_thread_id=router_tid,
+                )
+                scan_results.append({"focus_name": focus["name"], **res})
+                proposed = self.store.list_priority_todos(
+                    focus_id=focus["focus_id"],
+                    states=["proposed"],
+                    limit=max(1, int(self.config.priority_todo_max_per_push)),
+                )
+                formatted_items: list[dict[str, Any]] = []
+                for item in proposed:
+                    src_tid = str(item["source_thread_id"])
+                    src_sess = self.store.get_session(src_tid)
+                    src_title = (
+                        (src_sess.get("display_title") or src_sess.get("name"))
+                        if src_sess
+                        else src_tid[:8]
+                    )
+                    entry = {
+                        **item,
+                        "source_short_id": src_tid[:8],
+                        "source_title": str(src_title),
+                        "source_thread_url": build_thread_url(
+                            src_tid, host_id=effective_host_id
+                        ),
+                    }
+                    formatted_items.append(entry)
+                    all_proposed.append(entry)
+
+                if formatted_items:
+                    # 已通过手动 scan_now 当场呈现给用户的 proposed TODO 标记为 prompted，避免 Daemon 15s 后重复推送同一批
+                    self.store.mark_priority_todos_prompted(
+                        [t["todo_id"] for t in formatted_items], now_ts=int(now_ts)
+                    )
+                    if self.config.enable_interactive_cards:
+                        try:
+                            card_info = write_priority_todo_card(
+                                focus_id=focus["focus_id"],
+                                focus_name=focus["name"],
+                                todos=formatted_items,
+                                config=self.config,
+                                store=self.store,
+                                host_id=effective_host_id,
+                            )
+                            if card_info is not None:
+                                card_references.append(card_info["card_reference"])
+                                card_paths.append(card_info["card_path"])
+                        except Exception as exc:
+                            LOGGER.warning("scan_now 生成 TODO 交互卡片失败: %s", exc)
+
+            response_obj: dict[str, Any] = {
+                "status": "ok",
+                "action": "scan_now",
+                "scanned": scan_results,
+                "todo_count": len(all_proposed),
+                "todos": all_proposed,
+            }
+            if card_references:
+                response_obj["card_reference"] = card_references[0]
+                response_obj["card_path"] = card_paths[0]
+                response_obj["card_references"] = card_references
+                response_obj["card_paths"] = card_paths
+            return response_obj
+
+        raise ValueError(
+            f"不支持的 priorities_control action: {action}"
+            "（仅支持 list/set/update/downgrade/keep_high/list_todos/act_todo/scan_now）"
+        )
+
     # ---------- 请求分发与主循环 ----------
 
     def dispatch_tool(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -3831,6 +4578,7 @@ class RouterMcpServer:
             "session_create": self._tool_session_create,
             "alerts_control": self._tool_alerts_control,
             "schedules_control": self._tool_schedules_control,
+            "priorities_control": self._tool_priorities_control,
         }
         handler = handlers.get(tool_name)
         if handler is None:

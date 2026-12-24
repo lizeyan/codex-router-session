@@ -955,6 +955,35 @@ class RouterSessionManagerTest(unittest.TestCase):
             self.assertIn('scope="archived"', text)
             self.assertIn("取消归档", text)
 
+    def test_router_instructions_ignore_visualization_state_snapshots(self) -> None:
+        """Router 指令、热同步消息与 SKILL 必须显式忽略历史 visualization_state_* 快照，只执行真实卡片回传消息。"""
+        from pathlib import Path
+        from codex_router.router_session import (
+            ROUTER_BASE_INSTRUCTIONS,
+            ROUTER_DEVELOPER_INSTRUCTIONS,
+            ROUTER_WORKSPACE_AGENTS_MD,
+            build_router_hot_sync_developer_message,
+        )
+
+        skill_text = (
+            Path(__file__).resolve().parents[1]
+            / "plugin"
+            / "skills"
+            / "codex-router"
+            / "SKILL.md"
+        ).read_text(encoding="utf-8")
+
+        for name, text in (
+            ("base", ROUTER_BASE_INSTRUCTIONS),
+            ("developer", ROUTER_DEVELOPER_INSTRUCTIONS),
+            ("agents_md", ROUTER_WORKSPACE_AGENTS_MD),
+            ("hot_sync", build_router_hot_sync_developer_message()),
+            ("skill", skill_text),
+        ):
+            with self.subTest(target=name):
+                self.assertIn("visualization_state_", text)
+                self.assertIn('kind":"message"', text)
+
 
 if __name__ == "__main__":
     unittest.main()

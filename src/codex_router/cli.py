@@ -1,4 +1,4 @@
-"""Codex Session Router 命令行入口（daemon / sync-once / status / schedules / mcp）。"""
+"""Codex Session Router 命令行入口（daemon / sync-once / status / schedules / priorities / mcp）。"""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from codex_router.config import (
 from codex_router.daemon import RouterDaemon
 from codex_router.extractor import format_duration, short_cwd
 from codex_router.mcp_server import RouterMcpServer
+from codex_router.priority import filter_focus_sessions, resolve_session_priorities
 from codex_router.pusher import ProactivePusher
 from codex_router.router_session import (
     RouterSessionManager,
@@ -106,12 +107,12 @@ def build_parser() -> argparse.ArgumentParser:
     daemon_cmd.add_argument(
         "--push-milestones",
         action="store_true",
-        help="按需恢复 30s 无条件完成里程碑推送（v1.6 起默认关闭，由未读滞留/已读未续提醒替代）",
+        help="按需恢复 30s 无条件完成里程碑推送（v1.6 起默认关闭，由已读未续滞留提醒替代）",
     )
     daemon_cmd.add_argument(
         "--no-followup-reminders",
         action="store_true",
-        help="禁用完成后未读滞留与已读未续主动跟进提醒",
+        help="禁用完成后已读未续主动跟进提醒",
     )
     daemon_cmd.add_argument(
         "--no-quiet-hours",
@@ -127,6 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-keepalive",
         action="store_true",
         help="禁用桌面端离线/休眠保活（不再对活跃会话挂载 codex_app.* 超时兜底放行）",
+    )
+    daemon_cmd.add_argument(
+        "--no-priority",
+        action="store_true",
+        help="禁用高优项目加速跟进、行为消退评估与会话级 TODO 主动扫描",
     )
     daemon_cmd.add_argument(
         "--exclude-prefix",
@@ -204,6 +210,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="as_json",
         help="以纯 JSON 输出定时任务列表",
+    )
+
+    priorities_cmd = subparsers.add_parser(
+        "priorities", help="查看当前持久化在本地 SQLite 中的高优关注项与待确认 TODO"
+    )
+    _add_shared_args(priorities_cmd, suppress_defaults=True)
+    priorities_cmd.add_argument(
+        "--all",
+        action="store_true",
+        dest="include_all",
+        help="同时列出已降回普通的历史关注项",
+    )
+    priorities_cmd.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以纯 JSON 输出高优关注项列表",
     )
 
     mcp_cmd = subparsers.add_parser("mcp", help="以 stdio 模式运行 MCP 2025-11-25 服务端")
@@ -387,6 +410,7 @@ def _format_status_dashboard(sessions: list[dict[str, Any]], now_ts: float) -> s
         sub_info = sess.get("subagents_summary") or {}
         alerts = sess.get("open_alerts") or []
         silent_str = format_duration(max(0.0, now_ts - float(sess["last_activity_at"])))
+        pri_tag = "[高优] " if sess.get("priority") == "high" else ""
         flags_str = (
             f" flags={','.join(sess['active_flags'])}" if sess["active_flags"] else ""
         )
@@ -397,7 +421,7 @@ def _format_status_dashboard(sessions: list[dict[str, Any]], now_ts: float) -> s
         )
         alert_str = f" alerts={len(alerts)}" if alerts else ""
         lines.append(
-            f"- [{sess['status']}{flags_str}] {sess['display_title'] or sess['short_id']} "
+            f"- {pri_tag}[{sess['status']}{flags_str}] {sess['display_title'] or sess['short_id']} "
             f"({sess['short_id']}) | {short_cwd(sess.get('cwd'))} | 静默 {silent_str}{sub_str}{alert_str}"
         )
         if summary.get("mission"):
@@ -431,6 +455,34 @@ def _format_schedules_dashboard(schedules: list[dict[str, Any]]) -> str:
         )
         if sched.get("last_error"):
             lines.append(f"  最近错误：{sched['last_error']}")
+    return "\n".join(lines)
+
+
+def _format_priorities_dashboard(focuses: list[dict[str, Any]]) -> str:
+    """将 SQLite 高优关注项与关联待办统计渲染为紧凑可读的终端清单。"""
+    if not focuses:
+        return "当前无活跃高优关注项（可在 Codex Router 会话中直接说明「最近 X 是高优」按需开启）。"
+    lines: list[str] = [f"Codex Router 高优关注项（共 {len(focuses)} 项）："]
+    for item in focuses:
+        rules: list[str] = []
+        if item.get("projects"):
+            rules.append("项目=" + ",".join(item["projects"]))
+        if item.get("keywords"):
+            rules.append("关键词=" + ",".join(item["keywords"]))
+        if item.get("pinned_thread_ids"):
+            rules.append(f"绑定={len(item['pinned_thread_ids'])}")
+        if item.get("excluded_thread_ids"):
+            rules.append(f"排除={len(item['excluded_thread_ids'])}")
+        rule_str = " | ".join(rules) if rules else "显式规则"
+        lines.append(
+            f"- [{item['state']}] {item['name']} ({item['focus_id']}) | "
+            f"命中会话 {item.get('matched_count', 0)} 个 | 待确认 TODO {item.get('open_todo_count', 0)} 条 | {rule_str}"
+        )
+        last_scan = format_local_time(item.get("last_todo_scan_at")) or "尚未扫描"
+        last_eng = format_local_time(item.get("last_user_engagement_at")) or "-"
+        lines.append(f"  最近投入：{last_eng} | 最近 TODO 扫描：{last_scan}")
+        if item.get("description"):
+            lines.append(f"  说明：{item['description']}")
     return "\n".join(lines)
 
 
@@ -546,6 +598,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.no_cards:
             config.enable_interactive_cards = False
         config.enable_desktop_keepalive = not args.no_keepalive
+        config.enable_priority_system = not args.no_priority
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
         daemon = RouterDaemon(config)
 
@@ -564,6 +617,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config.enable_scheduler = False
         config.enable_followup_reminders = False
         config.enable_desktop_keepalive = False
+        config.enable_priority_system = False
         config.auto_reload_mcp_on_code_change = False
         if args.no_cards:
             config.enable_interactive_cards = False
@@ -578,6 +632,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 run_scheduler=False,
                 run_followup=False,
                 run_keepalive=False,
+                run_priority=False,
                 ensure_router_sub=False,
                 sync_mcp=False,
                 max_summaries_per_cycle=args.max_summaries,
@@ -605,6 +660,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             recent_window_seconds=config.recent_window_seconds,
             exclude_thread_id=router_tid,
         )
+        active_focuses = store.list_priority_focuses(state="active")
+        priority_map = resolve_session_priorities(sessions, active_focuses)
+        for sess in sessions:
+            matched = priority_map.get(sess["thread_id"]) or []
+            sess["priority"] = "high" if matched else "normal"
+            if matched:
+                sess["priority_focuses"] = [str(item["name"]) for item in matched]
+        sessions.sort(
+            key=lambda s: (
+                0 if s.get("priority") == "high" else 1,
+                0 if s.get("status") == "active" else 1,
+                -int(s.get("last_activity_at") or 0),
+            )
+        )
         if args.as_json:
             print(json.dumps(sessions, ensure_ascii=False, indent=2))
         else:
@@ -618,6 +687,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(schedules, ensure_ascii=False, indent=2))
         else:
             print(_format_schedules_dashboard(schedules))
+        return 0
+
+    if args.command == "priorities":
+        store = RouterStore(config.db_path)
+        router_tid = store.get_meta("router_thread_id")
+        focuses = store.list_priority_focuses(
+            state=None if args.include_all else "active"
+        )
+        all_sessions = store.list_top_level_sessions(exclude_thread_id=router_tid)
+        enriched: list[dict[str, Any]] = []
+        for focus in focuses:
+            matched = filter_focus_sessions(all_sessions, focus)
+            open_todos = store.list_priority_todos(
+                focus_id=focus["focus_id"], states=["proposed", "snoozed"]
+            )
+            enriched.append(
+                {
+                    **focus,
+                    "matched_count": len(matched),
+                    "open_todo_count": len(open_todos),
+                }
+            )
+        if args.as_json:
+            print(json.dumps(enriched, ensure_ascii=False, indent=2))
+        else:
+            print(_format_priorities_dashboard(enriched))
         return 0
 
     if args.command == "mcp":

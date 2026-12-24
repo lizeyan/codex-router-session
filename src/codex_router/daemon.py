@@ -27,6 +27,7 @@ from codex_router.extractor import (
 )
 from codex_router.followup import evaluate_followup_reminders
 from codex_router.keepalive import DesktopKeepAliveManager
+from codex_router.priority import PriorityManager, resolve_session_priorities
 from codex_router.pusher import ProactivePusher
 from codex_router.recovery import AutoRecoveryManager
 from codex_router.router_session import RouterSessionManager, mcp_code_fingerprint
@@ -52,6 +53,7 @@ class RouterDaemon:
         recovery_manager: Optional[AutoRecoveryManager] = None,
         scheduler: Optional[TaskScheduler] = None,
         keepalive: Optional[DesktopKeepAliveManager] = None,
+        priority_manager: Optional[PriorityManager] = None,
     ) -> None:
         self.config = config
         self.store = store or RouterStore(config.db_path)
@@ -84,6 +86,9 @@ class RouterDaemon:
         )
         self.keepalive = keepalive or DesktopKeepAliveManager(
             self.client, self.config
+        )
+        self.priority_manager = priority_manager or PriorityManager(
+            self.client, self.store, self.config
         )
 
         self._stop_event = threading.Event()
@@ -203,6 +208,7 @@ class RouterDaemon:
         run_scheduler: Optional[bool] = None,
         run_followup: Optional[bool] = None,
         run_keepalive: Optional[bool] = None,
+        run_priority: Optional[bool] = None,
         ensure_router_sub: Optional[bool] = None,
         sync_mcp: Optional[bool] = None,
         max_summaries_per_cycle: int = 4,
@@ -232,6 +238,11 @@ class RouterDaemon:
             self.config.enable_desktop_keepalive
             if run_keepalive is None
             else run_keepalive
+        )
+        should_priority = (
+            self.config.enable_priority_system
+            if run_priority is None
+            else run_priority
         )
         should_keep_router_sub = (
             self.config.keep_router_subscribed
@@ -365,6 +376,18 @@ class RouterDaemon:
         events_created = 0
         summaries_refreshed = 0
         recoveries_triggered = 0
+        completed_thread_ids: set[str] = set()
+        active_focuses = (
+            self.store.list_priority_focuses(state="active")
+            if self.config.enable_priority_system
+            else []
+        )
+        stored_sessions_by_id: dict[str, dict[str, Any]] = {}
+        if active_focuses:
+            for stored_sess in self.store.list_top_level_sessions(
+                exclude_thread_id=bound_router_tid
+            ):
+                stored_sessions_by_id[str(stored_sess["thread_id"])] = stored_sess
 
         for thread_obj in top_level:
             thread_id = thread_obj["id"]
@@ -385,6 +408,28 @@ class RouterDaemon:
                 except Exception:
                     pass
 
+            matched_focuses: list[dict[str, Any]] = []
+            if active_focuses:
+                stored_sess = stored_sessions_by_id.get(thread_id) or {}
+                git_info = thread_obj.get("gitInfo") or {}
+                match_candidate = {
+                    "thread_id": thread_id,
+                    "name": thread_obj.get("name") or stored_sess.get("name"),
+                    "display_title": stored_sess.get("display_title")
+                    or thread_obj.get("name"),
+                    "cwd": thread_obj.get("cwd") or stored_sess.get("cwd"),
+                    "git_branch": (
+                        git_info.get("branch") if isinstance(git_info, dict) else None
+                    )
+                    or stored_sess.get("git_branch"),
+                    "summary": stored_sess.get("summary") or {},
+                }
+                matched_focuses = resolve_session_priorities(
+                    [match_candidate], active_focuses
+                ).get(thread_id, [])
+            is_high_priority = bool(matched_focuses)
+            matched_focus_names = [str(f["name"]) for f in matched_focuses]
+
             facts = inspect_thread_facts(
                 self.client,
                 thread_obj,
@@ -395,6 +440,7 @@ class RouterDaemon:
                 live_in_progress_item=self.keepalive.get_in_progress_item(
                     thread_id, now_ts=now_ts
                 ),
+                is_high_priority=is_high_priority,
             )
             has_unread = bool((thread_obj.get("_read_state") or {}).get("firstUnread"))
             facts["has_unread"] = has_unread
@@ -522,6 +568,14 @@ class RouterDaemon:
                         "short_id": thread_id[:8],
                         "name": facts.get("name"),
                         "detail": detail_text,
+                        **(
+                            {
+                                "is_high_priority": True,
+                                "priority_focus_names": matched_focus_names,
+                            }
+                            if is_high_priority
+                            else {}
+                        ),
                     },
                     cooldown_seconds=cooldown,
                 )
@@ -541,6 +595,14 @@ class RouterDaemon:
                         "short_id": thread_id[:8],
                         "name": facts.get("name"),
                         "detail": str(recovery_res["synthetic_p0_detail"]),
+                        **(
+                            {
+                                "is_high_priority": True,
+                                "priority_focus_names": matched_focus_names,
+                            }
+                            if is_high_priority
+                            else {}
+                        ),
                     },
                     cooldown_seconds=None,
                 )
@@ -552,6 +614,8 @@ class RouterDaemon:
                 bool(diff.get("new_completed_turn"))
                 or (diff["prev_status"] == "active" and diff["new_status"] == "idle")
             )
+            if completed_transition:
+                completed_thread_ids.add(thread_id)
             if (
                 self.config.push_milestones
                 and completed_transition
@@ -567,19 +631,56 @@ class RouterDaemon:
                         "short_id": thread_id[:8],
                         "name": facts.get("name"),
                         "detail": "当前回合已完成并转入空闲",
+                        **(
+                            {
+                                "is_high_priority": True,
+                                "priority_focus_names": matched_focus_names,
+                            }
+                            if is_high_priority
+                            else {}
+                        ),
                     },
                     cooldown_seconds=60,
                 )
                 if milestone is not None:
                     events_created += 1
+            elif (
+                is_high_priority
+                and self.config.high_priority_push_milestones
+                and completed_transition
+                and not facts["anomalies"]
+                and not recovery_res["suppress_milestone"]
+            ):
+                # 高优会话正常回合完成后主动推送阶段进展卡（经过 pusher 30s 稳定窗 + 夜间静默保护）
+                pri_milestone = self.store.record_event_if_not_cooled_down(
+                    thread_id=thread_id,
+                    severity="P2",
+                    event_type="priority_milestone",
+                    dedup_key=f"{thread_id}:priority_milestone:{facts.get('latest_turn_id') or ''}",
+                    payload={
+                        "short_id": thread_id[:8],
+                        "name": facts.get("name"),
+                        "detail": "高优会话本轮已完成并转入空闲",
+                        "is_high_priority": True,
+                        "priority_focus_names": matched_focus_names,
+                    },
+                    cooldown_seconds=60,
+                )
+                if pri_milestone is not None:
+                    events_created += 1
 
             # 仅在 4 类关键节点按预算触发 Layer 2 摘要，控制 token 消耗与单轮耗时
             if should_summarize and summaries_refreshed < max_summaries_per_cycle:
                 last_sum_at = diff.get("summary_updated_at") or 0
+                heartbeat_interval = (
+                    self.config.high_priority_summary_heartbeat_seconds
+                    if is_high_priority
+                    else self.config.summary_heartbeat_seconds
+                )
                 heartbeat_due = (
                     facts["status"] == "active"
                     and diff["has_new_items"]
-                    and (now_ts - last_sum_at >= self.config.summary_heartbeat_seconds)
+                    and (now_ts - last_sum_at >= heartbeat_interval)
                 )
                 need_summary = (
                     not diff["bootstrap_done"]
@@ -611,6 +712,16 @@ class RouterDaemon:
             )
             events_created += int(followup_result.get("events_created") or 0)
 
+        priority_result: Optional[dict[str, Any]] = None
+        if should_priority:
+            priority_result = self.priority_manager.evaluate_cycle(
+                now_ts=now_ts,
+                exclude_thread_id=bound_router_tid,
+                completed_thread_ids=completed_thread_ids,
+                allow_llm_scan=True,
+            )
+            events_created += int(priority_result.get("events_created") or 0)
+
         push_result: Optional[dict[str, Any]] = None
         if should_push:
             push_result = self.pusher.flush_pending_events()
@@ -635,6 +746,7 @@ class RouterDaemon:
             "summaries_refreshed": summaries_refreshed,
             "recoveries_triggered": recoveries_triggered,
             "followup_result": followup_result,
+            "priority_result": priority_result,
             "push_result": push_result,
             "schedule_result": schedule_result,
             "keepalive_result": keepalive_result,
@@ -667,14 +779,16 @@ class RouterDaemon:
                     "triggered_count", 0
                 )
                 keepalive_info = stats.get("keepalive_result") or {}
+                priority_info = stats.get("priority_result") or {}
                 LOGGER.info(
-                    "对账完成: managed=%d events=%d summaries=%d recoveries=%d pushed=%d scheduled=%d keepalive_sub=%d keepalive_ans=%d elapsed=%.1fms",
+                    "对账完成: managed=%d events=%d summaries=%d recoveries=%d pushed=%d scheduled=%d pri_todos=%d keepalive_sub=%d keepalive_ans=%d elapsed=%.1fms",
                     stats["managed_sessions"],
                     stats["events_created"],
                     stats["summaries_refreshed"],
                     stats["recoveries_triggered"],
                     pushed_count,
                     scheduled_count,
+                    priority_info.get("todos_created", 0),
                     keepalive_info.get("subscribed_count", 0),
                     keepalive_info.get("answered_count", 0),
                     stats["elapsed_ms"],

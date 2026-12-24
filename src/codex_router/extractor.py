@@ -221,6 +221,7 @@ def detect_anomalies(
     in_progress_item: Optional[dict[str, Any]],
     config: RouterConfig,
     latest_turn_id: Optional[str] = None,
+    is_high_priority: bool = False,
 ) -> list[dict[str, Any]]:
     """执行 v1.2 四类异常判定（P0 硬异常 / P1 重试死循环 / P1 人工阻塞超时 / P1 静默卡死）。"""
     anomalies: list[dict[str, Any]] = []
@@ -275,11 +276,21 @@ def detect_anomalies(
             }
         )
 
+    approval_timeout_s = (
+        config.high_priority_approval_timeout_seconds
+        if is_high_priority
+        else config.approval_timeout_seconds
+    )
+    silent_hang_s = (
+        config.high_priority_silent_hang_seconds
+        if is_high_priority
+        else config.silent_hang_seconds
+    )
     is_waiting = any(
         flag in ("waitingOnApproval", "waitingOnUserInput") for flag in active_flags
     )
     if is_waiting and silent_duration_s is not None:
-        if silent_duration_s >= config.approval_timeout_seconds:
+        if silent_duration_s >= approval_timeout_s:
             flags_label = "/".join(active_flags)
             anomalies.append(
                 {
@@ -294,7 +305,7 @@ def detect_anomalies(
         status == "active"
         and not is_waiting
         and silent_duration_s is not None
-        and silent_duration_s >= config.silent_hang_seconds
+        and silent_duration_s >= silent_hang_s
     ):
         hang_note = (
             f"进行中操作 {in_progress_item['type']}({in_progress_item['detail'][:60]}) 无新输出"
@@ -322,6 +333,7 @@ def inspect_thread_facts(
     config: RouterConfig,
     item_limit: int = 20,
     live_in_progress_item: Optional[dict[str, Any]] = None,
+    is_high_priority: bool = False,
 ) -> dict[str, Any]:
     """只读穿透单个线程最新回合，提取 Layer 1 事实态、时间正序轨迹与异常列表。"""
     thread_id = thread_obj["id"]
@@ -526,6 +538,7 @@ def inspect_thread_facts(
         in_progress_item=in_progress_item,
         config=config,
         latest_turn_id=latest_turn_id,
+        is_high_priority=is_high_priority,
     )
 
     return {

@@ -103,7 +103,7 @@ class RouterConfig:
         default_factory=default_mcp_restrict_to_router_cwd
     )
     enable_proactive_push: bool = True
-    # v1.6 起默认关闭 30s 无条件完成推送，改由未读滞留/已读未续提醒替代（保留 CLI 开关按需恢复）
+    # v1.6 起默认关闭 30s 无条件完成推送，改由已读未续滞留提醒替代（保留 CLI 开关按需恢复）
     push_milestones: bool = False
     push_batch_max_events: int = 5
     push_effort: str = "low"
@@ -127,10 +127,8 @@ class RouterConfig:
     # v1.5：通用定时与延迟任务调度配置（默认零任务，仅在用户主动创建时触发）
     enable_scheduler: bool = True
     schedule_retry_backoffs: tuple[float, ...] = (30.0, 120.0, 300.0)
-    # v1.6：完成后滞留提醒（未读滞留 15m 最多 1 次；已读未续 30m 起算最多 5 次阶梯退避；夜间静默 23:00-09:00）
+    # v1.6+：完成后已读未续提醒（未读提醒已取消以免与 Codex 原生未读提醒重复；已读未续 30m 起算最多 5 次阶梯退避；夜间静默 23:00-09:00）
     enable_followup_reminders: bool = True
-    unread_stale_seconds: int = 15 * 60
-    unread_stale_max_reminders: int = 1
     read_idle_seconds: int = 30 * 60
     read_idle_max_reminders: int = 5
     # 已读未续第 2~5 次阶梯退避间隔（秒）：+1h / +2h / +4h / +8h，兼顾不遗忘与不刷屏
@@ -158,6 +156,31 @@ class RouterConfig:
     keepalive_subagent_grace_seconds: float = 1.0
     # 其余 codex_app.* 桌面工具宽限期（秒）；超时后返回无桌面更新的正常响应（success=True），避免整晚卡死或误触发重试
     keepalive_other_tool_grace_seconds: float = 15.0
+    # v1.9：两档高优项目跟进加速、会话级 TODO 主动扫描与行为消退消抖配置
+    enable_priority_system: bool = True
+    # 高优会话跟进提速参数（普通会话保持 30m/+1h/+2h/+4h/+8h、审批 5m、卡滞 10m、心跳 180s 不变）
+    high_priority_read_idle_seconds: int = 10 * 60
+    high_priority_read_idle_repeat_backoffs: tuple[int, ...] = (
+        20 * 60,
+        40 * 60,
+        3600,
+        7200,
+    )
+    high_priority_read_idle_max_reminders: int = 5
+    high_priority_push_milestones: bool = True
+    high_priority_approval_timeout_seconds: int = 2 * 60
+    high_priority_silent_hang_seconds: int = 5 * 60
+    high_priority_summary_heartbeat_seconds: int = 90
+    # 高优 TODO 扫描参数（初始覆盖近 7 天未归档会话；稳态按事件驱动 + 60m 低频兜底；单次最多推 5 条）
+    priority_todo_scan_interval_seconds: int = 60 * 60
+    priority_todo_initial_lookback_seconds: int = 7 * 24 * 3600
+    priority_todo_max_per_push: int = 5
+    # 行为消退与消抖参数（不设显式有效期，把 7 天作为默认内部基线；精力转向其他项目 3 天 + 12h 连续消抖后提请确认）
+    priority_fadeout_shift_idle_seconds: int = 3 * 24 * 3600
+    priority_fadeout_default_idle_seconds: int = 7 * 24 * 3600
+    priority_fadeout_debounce_seconds: int = 12 * 3600
+    priority_fadeout_cooldown_seconds: int = 7 * 24 * 3600
+    priority_fadeout_other_active_min_sessions: int = 2
 
 
 def resolve_thread_link_host_id(

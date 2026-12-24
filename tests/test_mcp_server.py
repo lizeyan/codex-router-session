@@ -175,7 +175,7 @@ class RouterMcpServerTest(unittest.TestCase):
         self._tmp_dir.cleanup()
 
     def test_tools_list_all_declare_read_only_hint(self) -> None:
-        """6 个 MCP 工具必须全部声明 readOnlyHint=True（Spike 2 生产硬约束）。"""
+        """7 个 MCP 工具必须全部声明 readOnlyHint=True（Spike 2 生产硬约束）。"""
         server = RouterMcpServer(
             self.config,
             store=self.store,
@@ -207,6 +207,7 @@ class RouterMcpServerTest(unittest.TestCase):
                 "session_create",
                 "alerts_control",
                 "schedules_control",
+                "priorities_control",
             },
         )
         for tool in tools:
@@ -948,7 +949,7 @@ class RouterMcpServerTest(unittest.TestCase):
         with self.assertRaises(PermissionError):
             blocked_server.dispatch_tool("schedules_control", {"action": "list"})
 
-        # 场景 2：Router 专属目录（含软链接路径） -> 正常暴露全部 6 个工具并允许调用
+        # 场景 2：Router 专属目录（含软链接路径） -> 正常暴露全部 7 个工具并允许调用
         allowed_out = io.StringIO()
         allowed_server = RouterMcpServer(
             cfg,
@@ -961,7 +962,8 @@ class RouterMcpServerTest(unittest.TestCase):
         allowed_msgs = [json.loads(line) for line in allowed_out.getvalue().splitlines() if line.strip()]
         tool_names = [t["name"] for t in allowed_msgs[0]["result"]["tools"]]
         self.assertIn("schedules_control", tool_names)
-        self.assertEqual(len(tool_names), 6)
+        self.assertIn("priorities_control", tool_names)
+        self.assertEqual(len(tool_names), 7)
         list_res = allowed_server.dispatch_tool("schedules_control", {"action": "list"})
         self.assertEqual(list_res["count"], 0)
 

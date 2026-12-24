@@ -1,4 +1,4 @@
-"""Router SQLite WAL 本地持久存储层（7 张核心表，支持状态、摘要、告警、派发审计、自动修复、定时调度与派发确认提案）。
+"""Router SQLite WAL 本地持久存储层（9 张核心表，支持状态、摘要、告警、派发审计、自动修复、定时调度、派发确认提案、高优关注项与候选 TODO）。
 
 并发设计：
 - 启用 WAL 模式与 5000ms busy_timeout，支持常驻 Daemon 写入与 MCP Server 进程并发读写，
@@ -18,7 +18,7 @@ from typing import Any, Iterator, Optional
 
 from codex_router.extractor import infer_project_name
 
-SCHEMA_VERSION = "1.7"
+SCHEMA_VERSION = "1.9"
 
 # v1.6 增量迁移列定义（面向已存在的 v1.5 SQLite 数据库自动补列，不破坏历史数据）
 MANAGED_SESSIONS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -174,6 +174,50 @@ CREATE TABLE IF NOT EXISTS dispatch_proposals (
 
 CREATE INDEX IF NOT EXISTS idx_dispatch_proposals_state
     ON dispatch_proposals(state, expires_at);
+
+CREATE TABLE IF NOT EXISTS priority_focuses (
+    focus_id                   TEXT PRIMARY KEY,
+    name                       TEXT NOT NULL,
+    description                TEXT NOT NULL DEFAULT '',
+    projects_json              TEXT NOT NULL DEFAULT '[]',
+    keywords_json              TEXT NOT NULL DEFAULT '[]',
+    pinned_thread_ids_json     TEXT NOT NULL DEFAULT '[]',
+    excluded_thread_ids_json   TEXT NOT NULL DEFAULT '[]',
+    state                      TEXT NOT NULL DEFAULT 'active',
+    last_user_engagement_at    INTEGER NOT NULL,
+    initial_scan_done          INTEGER NOT NULL DEFAULT 0,
+    last_todo_scan_at          INTEGER,
+    scan_cursors_json          TEXT NOT NULL DEFAULT '{}',
+    fadeout_candidate_since    INTEGER,
+    fadeout_prompted_at        INTEGER,
+    fadeout_cooldown_until     INTEGER,
+    created_at                 INTEGER NOT NULL,
+    updated_at                 INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_priority_focuses_state
+    ON priority_focuses(state, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS priority_todos (
+    todo_id                    TEXT PRIMARY KEY,
+    focus_id                   TEXT NOT NULL,
+    source_thread_id           TEXT NOT NULL,
+    related_thread_ids_json    TEXT NOT NULL DEFAULT '[]',
+    title                      TEXT NOT NULL,
+    action_prompt              TEXT NOT NULL,
+    evidence                   TEXT NOT NULL DEFAULT '',
+    fingerprint                TEXT NOT NULL,
+    state                      TEXT NOT NULL DEFAULT 'proposed',
+    snoozed_until              INTEGER,
+    prompted_at                INTEGER,
+    resolved_at                INTEGER,
+    source_turn_id             TEXT,
+    created_at                 INTEGER NOT NULL,
+    updated_at                 INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_priority_todos_focus_state
+    ON priority_todos(focus_id, state, created_at DESC);
 """
 
 
@@ -435,7 +479,8 @@ class RouterStore:
                         suppressed_turn_id = None
                 elif completed_turn_id is None and completed_at is None:
                     # 冷启动基线保护：升级前已处空闲的存量会话不瞬间爆发催办；
-                    # 仅对最近活跃窗口内仍未读（has_unread=True）的完成回合保留 1 次未读提醒
+                    # 对最近活跃窗口内仍未读（has_unread=True）的完成回合保持未屏蔽，
+                    # 待用户后续点开阅读（has_unread -> False）后再自然进入已读未续计时
                     turn_marker = latest_turn_id or f"baseline:{last_activity_at}"
                     completed_turn_id = turn_marker
                     completed_at = int(last_activity_at)
@@ -778,10 +823,11 @@ class RouterStore:
         scope: str = "recent",
         recent_window_seconds: int = 24 * 3600,
         exclude_thread_id: Optional[str] = None,
+        now_ts: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """读取顶层被管会话并聚合其 sub-agent 状态统计与未确认告警。"""
-        now_ts = int(time.time())
-        cutoff = now_ts - recent_window_seconds
+        current_ts = int(time.time()) if now_ts is None else int(now_ts)
+        cutoff = current_ts - recent_window_seconds
         with self._connect() as conn:
             all_rows = conn.execute(
                 "SELECT * FROM managed_sessions ORDER BY last_activity_at DESC"
@@ -790,7 +836,10 @@ class RouterStore:
                 """
                 SELECT * FROM session_events
                 WHERE state IN ('pending', 'pushed')
-                  AND event_type NOT IN ('milestone', 'unread_stale', 'read_idle')
+                  AND event_type NOT IN (
+                      'milestone', 'unread_stale', 'read_idle',
+                      'priority_milestone', 'priority_todo', 'priority_fadeout'
+                  )
                 ORDER BY created_at DESC
                 """
             ).fetchall()
@@ -833,7 +882,7 @@ class RouterStore:
                         "short_id": child["thread_id"][:8],
                         "title": child["display_title"] or child["name"],
                         "status": child["status"],
-                        "silent_seconds": max(0, now_ts - child["last_activity_at"]),
+                        "silent_seconds": max(0, current_ts - child["last_activity_at"]),
                     }
                     for child in active_children
                 ],
@@ -1009,7 +1058,10 @@ class RouterStore:
                 SELECT DISTINCT thread_id FROM session_events
                 WHERE state IN ('pending', 'pushed')
                   AND severity IN ('P0', 'P1')
-                  AND event_type NOT IN ('milestone', 'unread_stale', 'read_idle')
+                  AND event_type NOT IN (
+                      'milestone', 'unread_stale', 'read_idle',
+                      'priority_milestone', 'priority_todo', 'priority_fadeout'
+                  )
                 """
             ).fetchall()
         open_alert_tids = {str(r["thread_id"]) for r in alert_rows}
@@ -1922,6 +1974,538 @@ class RouterStore:
             "next_retry_at": row["next_retry_at"],
             "last_error_summary": row["last_error_summary"],
             "history": json.loads(row["history_json"] or "[]"),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    # --- v1.9 高优关注项与候选 TODO 持久化管理 ---
+
+    def list_recent_dispatches(
+        self, *, since_ts: int, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """按时间下限读取近期跨会话派发审计记录，供高优行为消退评估判断用户精力流向。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT dispatch_id, target_thread_id, result_thread_id, strategy, status, created_at
+                FROM dispatch_audit
+                WHERE created_at >= ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (int(since_ts), int(limit)),
+            ).fetchall()
+        return [
+            {
+                "dispatch_id": row["dispatch_id"],
+                "target_thread_id": row["target_thread_id"],
+                "result_thread_id": row["result_thread_id"],
+                "strategy": row["strategy"],
+                "status": row["status"],
+                "created_at": int(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    def create_priority_focus(
+        self,
+        *,
+        name: str,
+        description: str = "",
+        projects: Optional[list[str]] = None,
+        keywords: Optional[list[str]] = None,
+        pinned_thread_ids: Optional[list[str]] = None,
+        excluded_thread_ids: Optional[list[str]] = None,
+        now_ts: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """新建一条活跃高优关注项并落盘（默认 initial_scan_done=0 以触发首次 TODO 扫描）。"""
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        focus_id = f"pri_{uuid.uuid4().hex[:10]}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO priority_focuses (
+                    focus_id, name, description,
+                    projects_json, keywords_json,
+                    pinned_thread_ids_json, excluded_thread_ids_json,
+                    state, last_user_engagement_at,
+                    initial_scan_done, last_todo_scan_at, scan_cursors_json,
+                    fadeout_candidate_since, fadeout_prompted_at, fadeout_cooldown_until,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, NULL, '{}', NULL, NULL, NULL, ?, ?)
+                """,
+                (
+                    focus_id,
+                    name.strip(),
+                    description.strip(),
+                    json.dumps(list(projects or []), ensure_ascii=False),
+                    json.dumps(list(keywords or []), ensure_ascii=False),
+                    json.dumps(list(pinned_thread_ids or []), ensure_ascii=False),
+                    json.dumps(list(excluded_thread_ids or []), ensure_ascii=False),
+                    ts,
+                    ts,
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM priority_focuses WHERE focus_id = ?", (focus_id,)
+            ).fetchone()
+        return self._row_to_priority_focus(row)
+
+    def get_priority_focus(self, focus_id_or_name: str) -> Optional[dict[str, Any]]:
+        """按精确 focus_id、前缀或名称（大小写无关）查询高优关注项。"""
+        key = str(focus_id_or_name or "").strip()
+        if not key:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM priority_focuses WHERE focus_id = ?", (key,)
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    """
+                    SELECT * FROM priority_focuses
+                    WHERE lower(name) = lower(?)
+                    ORDER BY CASE state WHEN 'active' THEN 0 ELSE 1 END ASC, updated_at DESC
+                    LIMIT 1
+                    """,
+                    (key,),
+                ).fetchone()
+            if row is None and len(key) >= 4:
+                row = conn.execute(
+                    """
+                    SELECT * FROM priority_focuses
+                    WHERE focus_id LIKE ?
+                    ORDER BY updated_at DESC
+                    LIMIT 1
+                    """,
+                    (f"{key}%",),
+                ).fetchone()
+        return self._row_to_priority_focus(row) if row is not None else None
+
+    def list_priority_focuses(
+        self, *, state: Optional[str] = "active"
+    ) -> list[dict[str, Any]]:
+        """列出活跃或全部高优关注项，按最近更新时间倒序排列。"""
+        with self._connect() as conn:
+            if state:
+                rows = conn.execute(
+                    "SELECT * FROM priority_focuses WHERE state = ? ORDER BY updated_at DESC",
+                    (state,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM priority_focuses
+                    ORDER BY CASE state WHEN 'active' THEN 0 ELSE 1 END ASC, updated_at DESC
+                    """
+                ).fetchall()
+        return [self._row_to_priority_focus(row) for row in rows]
+
+    def update_priority_focus(
+        self,
+        focus_id: str,
+        *,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        projects: Optional[list[str]] = None,
+        keywords: Optional[list[str]] = None,
+        pinned_thread_ids: Optional[list[str]] = None,
+        excluded_thread_ids: Optional[list[str]] = None,
+        state: Optional[str] = None,
+        reset_initial_scan: bool = False,
+        now_ts: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """更新高优关注项规则或状态；重新激活为 active 时自动刷新投入时间并重置消退状态。"""
+        existing = self.get_priority_focus(focus_id)
+        if existing is None:
+            return None
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        new_state = state if state is not None else existing["state"]
+        new_initial_done = 0 if reset_initial_scan else int(bool(existing["initial_scan_done"]))
+        new_engagement = ts if new_state == "active" else int(existing["last_user_engagement_at"])
+        new_fade_since = None if new_state == "active" else existing["fadeout_candidate_since"]
+        new_fade_prompted = None if new_state == "active" else existing["fadeout_prompted_at"]
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE priority_focuses
+                SET name = ?, description = ?,
+                    projects_json = ?, keywords_json = ?,
+                    pinned_thread_ids_json = ?, excluded_thread_ids_json = ?,
+                    state = ?, last_user_engagement_at = ?,
+                    initial_scan_done = ?,
+                    fadeout_candidate_since = ?, fadeout_prompted_at = ?,
+                    updated_at = ?
+                WHERE focus_id = ?
+                """,
+                (
+                    (name if name is not None else existing["name"]).strip(),
+                    (description if description is not None else existing["description"]).strip(),
+                    json.dumps(
+                        existing["projects"] if projects is None else list(projects),
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        existing["keywords"] if keywords is None else list(keywords),
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        existing["pinned_thread_ids"]
+                        if pinned_thread_ids is None
+                        else list(pinned_thread_ids),
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        existing["excluded_thread_ids"]
+                        if excluded_thread_ids is None
+                        else list(excluded_thread_ids),
+                        ensure_ascii=False,
+                    ),
+                    new_state,
+                    new_engagement,
+                    new_initial_done,
+                    new_fade_since,
+                    new_fade_prompted,
+                    ts,
+                    existing["focus_id"],
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM priority_focuses WHERE focus_id = ?",
+                (existing["focus_id"],),
+            ).fetchone()
+        return self._row_to_priority_focus(row) if row is not None else None
+
+    def touch_priority_focus_engagement(
+        self,
+        focus_id: str,
+        *,
+        engaged_at: int,
+        reset_fadeout: bool = True,
+        cooldown_until: Optional[int] = None,
+    ) -> None:
+        """刷新高优关注项最近用户投入时间，必要时重置消退消抖状态或写入冷却截止时间。"""
+        ts = int(time.time())
+        with self._connect() as conn:
+            if cooldown_until is not None:
+                conn.execute(
+                    """
+                    UPDATE priority_focuses
+                    SET last_user_engagement_at = MAX(last_user_engagement_at, ?),
+                        fadeout_candidate_since = NULL,
+                        fadeout_prompted_at = NULL,
+                        fadeout_cooldown_until = ?,
+                        updated_at = ?
+                    WHERE focus_id = ?
+                    """,
+                    (int(engaged_at), int(cooldown_until), ts, focus_id),
+                )
+            elif reset_fadeout:
+                conn.execute(
+                    """
+                    UPDATE priority_focuses
+                    SET last_user_engagement_at = MAX(last_user_engagement_at, ?),
+                        fadeout_candidate_since = NULL,
+                        fadeout_prompted_at = NULL,
+                        updated_at = ?
+                    WHERE focus_id = ?
+                    """,
+                    (int(engaged_at), ts, focus_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE priority_focuses
+                    SET last_user_engagement_at = MAX(last_user_engagement_at, ?),
+                        updated_at = ?
+                    WHERE focus_id = ?
+                    """,
+                    (int(engaged_at), ts, focus_id),
+                )
+
+    def update_priority_focus_scan_state(
+        self,
+        focus_id: str,
+        *,
+        initial_scan_done: bool,
+        last_todo_scan_at: int,
+        scan_cursors: dict[str, Any],
+    ) -> None:
+        """持久化高优关注项的 TODO 扫描完成标记、扫描时间与会话级增量游标。"""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE priority_focuses
+                SET initial_scan_done = ?,
+                    last_todo_scan_at = ?,
+                    scan_cursors_json = ?,
+                    updated_at = ?
+                WHERE focus_id = ?
+                """,
+                (
+                    1 if initial_scan_done else 0,
+                    int(last_todo_scan_at),
+                    json.dumps(scan_cursors, ensure_ascii=False),
+                    int(time.time()),
+                    focus_id,
+                ),
+            )
+
+    def update_priority_focus_fadeout(
+        self,
+        focus_id: str,
+        *,
+        candidate_since: Optional[int],
+        prompted_at: Optional[int] = None,
+    ) -> None:
+        """更新高优关注项的消退消抖起始时间与确认推送时间。"""
+        with self._connect() as conn:
+            if prompted_at is not None:
+                conn.execute(
+                    """
+                    UPDATE priority_focuses
+                    SET fadeout_candidate_since = ?,
+                        fadeout_prompted_at = ?,
+                        updated_at = ?
+                    WHERE focus_id = ?
+                    """,
+                    (candidate_since, int(prompted_at), int(time.time()), focus_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE priority_focuses
+                    SET fadeout_candidate_since = ?,
+                        updated_at = ?
+                    WHERE focus_id = ?
+                    """,
+                    (candidate_since, int(time.time()), focus_id),
+                )
+
+    def create_priority_todo(
+        self,
+        *,
+        focus_id: str,
+        source_thread_id: str,
+        related_thread_ids: list[str],
+        title: str,
+        action_prompt: str,
+        evidence: str,
+        fingerprint: str,
+        source_turn_id: Optional[str] = None,
+        now_ts: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """落盘一条新发现的高优候选 TODO（默认状态 proposed，未推送）。"""
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        todo_id = f"todo_{uuid.uuid4().hex[:10]}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO priority_todos (
+                    todo_id, focus_id, source_thread_id, related_thread_ids_json,
+                    title, action_prompt, evidence, fingerprint,
+                    state, snoozed_until, prompted_at, resolved_at,
+                    source_turn_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'proposed', NULL, NULL, NULL, ?, ?, ?)
+                """,
+                (
+                    todo_id,
+                    focus_id,
+                    source_thread_id,
+                    json.dumps(list(related_thread_ids), ensure_ascii=False),
+                    title.strip(),
+                    action_prompt.strip(),
+                    evidence.strip(),
+                    fingerprint,
+                    source_turn_id,
+                    ts,
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM priority_todos WHERE todo_id = ?", (todo_id,)
+            ).fetchone()
+        return self._row_to_priority_todo(row)
+
+    def get_priority_todo(self, todo_id: str) -> Optional[dict[str, Any]]:
+        """按精确 todo_id 或前缀读取单条候选 TODO。"""
+        key = str(todo_id or "").strip()
+        if not key:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM priority_todos WHERE todo_id = ?", (key,)
+            ).fetchone()
+            if row is None and len(key) >= 4:
+                row = conn.execute(
+                    "SELECT * FROM priority_todos WHERE todo_id LIKE ? ORDER BY created_at DESC LIMIT 1",
+                    (f"{key}%",),
+                ).fetchone()
+        return self._row_to_priority_todo(row) if row is not None else None
+
+    def list_priority_todos(
+        self,
+        *,
+        focus_id: Optional[str] = None,
+        states: Optional[list[str]] = None,
+        source_thread_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """按高优项、状态或来源会话筛选候选 TODO 列表。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if focus_id:
+            clauses.append("focus_id = ?")
+            params.append(focus_id)
+        if source_thread_id:
+            clauses.append("source_thread_id = ?")
+            params.append(source_thread_id)
+        if states:
+            placeholders = ",".join("?" for _ in states)
+            clauses.append(f"state IN ({placeholders})")
+            params.extend(states)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM priority_todos
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_priority_todo(row) for row in rows]
+
+    def list_unprompted_proposed_todos(
+        self, *, focus_id: str, limit: int = 5
+    ) -> list[dict[str, Any]]:
+        """读取某高优关注项下尚未推送给用户的 proposed 候选 TODO。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM priority_todos
+                WHERE focus_id = ? AND state = 'proposed' AND prompted_at IS NULL
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                (focus_id, int(limit)),
+            ).fetchall()
+        return [self._row_to_priority_todo(row) for row in rows]
+
+    def mark_priority_todos_prompted(
+        self, todo_ids: list[str], *, now_ts: Optional[int] = None
+    ) -> None:
+        """批量标记候选 TODO 已进入 Router 推送队列，避免重复推送。"""
+        if not todo_ids:
+            return
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        placeholders = ",".join("?" for _ in todo_ids)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE priority_todos SET prompted_at = ?, updated_at = ? WHERE todo_id IN ({placeholders})",
+                (ts, ts, *todo_ids),
+            )
+
+    def wake_due_snoozed_todos(
+        self, *, focus_id: Optional[str] = None, now_ts: Optional[int] = None
+    ) -> int:
+        """将已到暂缓截止时间的 snoozed TODO 重新唤醒为待推送的 proposed 状态。"""
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        with self._connect() as conn:
+            if focus_id:
+                cur = conn.execute(
+                    """
+                    UPDATE priority_todos
+                    SET state = 'proposed', snoozed_until = NULL, prompted_at = NULL, updated_at = ?
+                    WHERE focus_id = ? AND state = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ?
+                    """,
+                    (ts, focus_id, ts),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE priority_todos
+                    SET state = 'proposed', snoozed_until = NULL, prompted_at = NULL, updated_at = ?
+                    WHERE state = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ?
+                    """,
+                    (ts, ts),
+                )
+            return int(cur.rowcount)
+
+    def update_priority_todo_state(
+        self,
+        todo_id: str,
+        *,
+        state: str,
+        snoozed_until: Optional[int] = None,
+        now_ts: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """推进单条候选 TODO 状态（accepted / snoozed / dismissed / done / proposed）。"""
+        existing = self.get_priority_todo(todo_id)
+        if existing is None:
+            return None
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        resolved_at = ts if state in ("accepted", "dismissed", "done") else None
+        eff_snooze = int(snoozed_until) if (state == "snoozed" and snoozed_until is not None) else None
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE priority_todos
+                SET state = ?, snoozed_until = ?, resolved_at = ?, updated_at = ?
+                WHERE todo_id = ?
+                """,
+                (state, eff_snooze, resolved_at, ts, existing["todo_id"]),
+            )
+            row = conn.execute(
+                "SELECT * FROM priority_todos WHERE todo_id = ?",
+                (existing["todo_id"],),
+            ).fetchone()
+        return self._row_to_priority_todo(row) if row is not None else None
+
+    @staticmethod
+    def _row_to_priority_focus(row: sqlite3.Row) -> dict[str, Any]:
+        """将 priority_focuses 表行转换为结构化字典。"""
+        return {
+            "focus_id": row["focus_id"],
+            "name": row["name"],
+            "description": row["description"] or "",
+            "projects": json.loads(row["projects_json"] or "[]"),
+            "keywords": json.loads(row["keywords_json"] or "[]"),
+            "pinned_thread_ids": json.loads(row["pinned_thread_ids_json"] or "[]"),
+            "excluded_thread_ids": json.loads(row["excluded_thread_ids_json"] or "[]"),
+            "state": row["state"],
+            "last_user_engagement_at": int(row["last_user_engagement_at"]),
+            "initial_scan_done": bool(row["initial_scan_done"]),
+            "last_todo_scan_at": row["last_todo_scan_at"],
+            "scan_cursors": json.loads(row["scan_cursors_json"] or "{}"),
+            "fadeout_candidate_since": row["fadeout_candidate_since"],
+            "fadeout_prompted_at": row["fadeout_prompted_at"],
+            "fadeout_cooldown_until": row["fadeout_cooldown_until"],
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    @staticmethod
+    def _row_to_priority_todo(row: sqlite3.Row) -> dict[str, Any]:
+        """将 priority_todos 表行转换为结构化字典。"""
+        return {
+            "todo_id": row["todo_id"],
+            "focus_id": row["focus_id"],
+            "source_thread_id": row["source_thread_id"],
+            "related_thread_ids": json.loads(row["related_thread_ids_json"] or "[]"),
+            "title": row["title"],
+            "action_prompt": row["action_prompt"],
+            "evidence": row["evidence"] or "",
+            "fingerprint": row["fingerprint"],
+            "state": row["state"],
+            "snoozed_until": row["snoozed_until"],
+            "prompted_at": row["prompted_at"],
+            "resolved_at": row["resolved_at"],
+            "source_turn_id": row["source_turn_id"],
+            "created_at": int(row["created_at"]),
             "updated_at": int(row["updated_at"]),
         }
 
