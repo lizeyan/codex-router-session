@@ -47,9 +47,9 @@ from codex_router.router_session import (
 )
 from codex_router.store import SCHEMA_VERSION, RouterStore
 
-VISUALIZE_RENDER_SCRIPT = Path(
-    "/data00/home/lizeyan.42/.codex/plugins/cache/openai-curated-remote"
-    "/visualize/1.1.1/skills/visualize/scripts/render.py"
+VISUALIZE_RENDER_SCRIPT = (
+    Path.home()
+    / ".codex/plugins/cache/openai-curated-remote/visualize/1.1.1/skills/visualize/scripts/render.py"
 )
 
 
