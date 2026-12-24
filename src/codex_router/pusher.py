@@ -36,6 +36,45 @@ from codex_router.store import RouterStore
 LOGGER = logging.getLogger(__name__)
 
 
+# app-server 广播 thread/status/changed(idle) 与 thread/readState/changed(firstUnread) 存在毫秒级先后差；
+# 对刚生成不足该宽限的高优完成播报先放行进 settling 观察，避免被提前误判为已读而永久过期。
+PRIORITY_MILESTONE_READSTATE_GRACE_SECONDS = 5.0
+
+
+def _priority_milestone_invalid_reason(
+    event_item: dict[str, Any],
+    now_ts: float,
+) -> Optional[str]:
+    """返回 priority_milestone 失效原因；返回 None 表示当前仍应推送。"""
+    live_state = event_item.get("session_live")
+    if not isinstance(live_state, dict):
+        return "missing_live_state"
+    live_status = str(live_state.get("status") or "unknown")
+    if live_status in ("active", "systemError"):
+        return "status_invalid"
+    muted_until = live_state.get("muted_until")
+    if muted_until is not None and int(muted_until) > now_ts:
+        return "muted"
+    if live_state.get("followup_suppressed_forever"):
+        return "suppressed_forever"
+    payload = event_item.get("payload") or {}
+    expected_turn_id = str(payload.get("completed_turn_id") or "").strip()
+    live_turn_id = str(live_state.get("completed_turn_id") or "").strip()
+    if expected_turn_id and live_turn_id and live_turn_id != expected_turn_id:
+        return "turn_superseded"
+    if (
+        expected_turn_id
+        and str(live_state.get("followup_suppressed_turn_id") or "").strip() == expected_turn_id
+    ):
+        return "turn_suppressed"
+    # 等待外部发布/CI 或已挂起会话本轮无需打扰；已完结（completed）但用户尚未阅读仍保留播报
+    if live_state.get("followup_status") in ("waiting_external", "on_hold"):
+        return "followup_inactive"
+    if not bool(live_state.get("has_unread")):
+        return "already_read"
+    return None
+
+
 def _is_focus_event(event_item: dict[str, Any]) -> bool:
     """判断事件是否属于高优关注项级（focus:*），此类事件无单会话深链。"""
     return str(event_item.get("thread_id") or "").startswith("focus:")
@@ -341,11 +380,13 @@ def is_event_still_valid(
             live_status == "active"
             and (now_ts - live_last_activity) >= hang_threshold
         )
-    if event_type in ("milestone", "priority_milestone"):
+    if event_type == "milestone":
         muted_until = live_state.get("muted_until")
         if muted_until is not None and int(muted_until) > now_ts:
             return False
         return live_status != "active"
+    if event_type == "priority_milestone":
+        return _priority_milestone_invalid_reason(event_item, now_ts) is None
     if event_type in ("unread_stale", "read_idle"):
         if live_status in ("active", "systemError"):
             return False
@@ -423,13 +464,26 @@ class ProactivePusher:
         ready_events: list[dict[str, Any]] = []
         in_quiet_hours = is_in_quiet_hours(current_ts, self._config.followup_quiet_hours)
         for event_item in candidates:
+            event_type = str(event_item.get("event_type") or "")
+            age_s = max(0.0, current_ts - float(event_item.get("created_at") or 0))
+            if event_type == "priority_milestone":
+                invalid_reason = _priority_milestone_invalid_reason(event_item, current_ts)
+                read_grace = min(
+                    PRIORITY_MILESTONE_READSTATE_GRACE_SECONDS,
+                    float(self._config.push_settle_seconds),
+                )
+                if invalid_reason == "already_read" and age_s < read_grace:
+                    settling_events.append(event_item)
+                    continue
+                if invalid_reason is not None:
+                    expired_ids.append(str(event_item["event_id"]))
+                    continue
             if not is_event_still_valid(
                 event_item, current_ts, self._config, store=self._store
             ):
                 expired_ids.append(str(event_item["event_id"]))
                 continue
             severity = str(event_item.get("severity") or "P2")
-            event_type = str(event_item.get("event_type") or "")
             # 夜间静默窗口推迟全部 P2 提醒（滞留、高优进展、TODO、消退确认），绝不影响 P0/P1 告警
             if (
                 severity == "P2"
@@ -444,7 +498,6 @@ class ProactivePusher:
             ) and in_quiet_hours:
                 quiet_deferred_events.append(event_item)
                 continue
-            age_s = max(0.0, current_ts - float(event_item.get("created_at") or 0))
             # P0 硬异常、滞留提醒以及已通过扫描/消抖门禁的高优 TODO/消退确认立即推送；
             # 其余 P1/P2（含高优回合完成 priority_milestone）需度过 30s 稳定观察窗口
             if (

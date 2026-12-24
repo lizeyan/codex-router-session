@@ -679,7 +679,8 @@ class PrioritySystemTests(unittest.TestCase):
                                     "items": [{"id": "it-done", "type": "agentMessage", "text": "完成"}],
                                 }
                             ],
-                        }
+                        },
+                        "readState": {"firstUnread": f"turn-done-{tid[:6]}"} if is_pri else {},
                     }
                 return {}
 
@@ -1204,6 +1205,7 @@ class PrioritySystemTests(unittest.TestCase):
             cwd="/workspace/checkout-api",
             status="idle",
             last_activity_at=t_day - 100,
+            has_unread=True,
             mission="优化支付回调稳定性",
         )
         todo_keep = self.store.create_priority_todo(
@@ -2915,6 +2917,350 @@ class PrioritySystemTests(unittest.TestCase):
             )
         self.assertEqual(len(captured_kwargs), 1)
         self.assertIsNone(captured_kwargs[0].get("now_ts"))
+
+    def test_milestone_and_priority_milestone_dedup_permanently_per_turn(self) -> None:
+        """同一 latest_turn_id 在状态抖动超过 60s 后严禁重复生成 milestone 或 priority_milestone，且 payload 携带 completed_turn_id。"""
+        t0 = _ts(2026, 12, 24, 14, 0)
+        self.store.create_priority_focus(
+            name="发布流水线", projects=["checkout-api"], scope="project", now_ts=t0
+        )
+        _seed_session(
+            self.store,
+            thread_id="tid-dedup-pri-0001",
+            name="高优发布核验",
+            cwd="/workspace/checkout-api",
+            status="active",
+            last_activity_at=t0 - 30,
+        )
+        _seed_session(
+            self.store,
+            thread_id="tid-dedup-ord-0002",
+            name="普通文档构建",
+            cwd="/workspace/docs-site",
+            status="active",
+            last_activity_at=t0 - 30,
+        )
+
+        state = {"turn_id": "turn-same-001", "updated_at": t0}
+
+        class _FlickerDaemonClient:
+            is_connected = True
+
+            def request(self, method: str, params: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+                if method == "thread/loaded/list":
+                    return {"data": ["tid-dedup-pri-0001", "tid-dedup-ord-0002"]}
+                if method == "thread/list":
+                    if params.get("ancestorThreadId"):
+                        return {"data": []}
+                    return {
+                        "data": [
+                            {
+                                "id": "tid-dedup-pri-0001",
+                                "name": "高优发布核验",
+                                "cwd": "/workspace/checkout-api",
+                                "updatedAt": state["updated_at"],
+                                "status": {"type": "idle", "activeFlags": []},
+                            },
+                            {
+                                "id": "tid-dedup-ord-0002",
+                                "name": "普通文档构建",
+                                "cwd": "/workspace/docs-site",
+                                "updatedAt": state["updated_at"],
+                                "status": {"type": "idle", "activeFlags": []},
+                            },
+                        ]
+                    }
+                if method == "thread/read":
+                    tid = params["threadId"]
+                    is_pri = tid == "tid-dedup-pri-0001"
+                    return {
+                        "thread": {
+                            "id": tid,
+                            "name": "高优发布核验" if is_pri else "普通文档构建",
+                            "cwd": "/workspace/checkout-api" if is_pri else "/workspace/docs-site",
+                            "updatedAt": state["updated_at"],
+                            "status": {"type": "idle", "activeFlags": []},
+                            "turns": [
+                                {
+                                    "id": state["turn_id"],
+                                    "status": "completed",
+                                    "items": [{"id": f"it-{state['turn_id']}", "type": "agentMessage", "text": "完成"}],
+                                }
+                            ],
+                        },
+                        "readState": {"firstUnread": state["turn_id"]},
+                    }
+                if method == "thread/turns/list":
+                    return {
+                        "data": [
+                            {
+                                "id": state["turn_id"],
+                                "status": "completed",
+                                "startedAt": state["updated_at"] - 5,
+                                "durationMs": 5000,
+                            }
+                        ]
+                    }
+                if method == "thread/items/list":
+                    return {
+                        "data": [
+                            {
+                                "id": f"it-{state['turn_id']}",
+                                "type": "agentMessage",
+                                "text": "完成",
+                            }
+                        ]
+                    }
+                return {}
+
+        # 1) 校验 priority_milestone（默认 push_milestones=False）
+        daemon = RouterDaemon(self.config, client=_FlickerDaemonClient(), store=self.store)
+        daemon.reconcile_once(
+            run_summarizer=False,
+            run_pusher=False,
+            run_recovery=False,
+            run_scheduler=False,
+            run_followup=False,
+            run_keepalive=False,
+            run_priority=False,
+            ensure_router_sub=False,
+            sync_mcp=False,
+        )
+        pri_events = self.store.list_pending_events_for_push(limit=10)
+        self.assertEqual(len(pri_events), 1)
+        self.assertEqual(pri_events[0]["event_type"], "priority_milestone")
+        self.assertEqual(pri_events[0]["payload"].get("completed_turn_id"), "turn-same-001")
+
+        # 标记已推并将 created_at 倒拨 180 秒（超过旧版 60s 冷却），再模拟一次 active->idle 抖动
+        self.store.mark_events_pushed([pri_events[0]["event_id"]], push_turn_id="pt-1")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE session_events SET created_at = created_at - 180 WHERE event_id = ?",
+                (pri_events[0]["event_id"],),
+            )
+        self.store.apply_realtime_status("tid-dedup-pri-0001", status="active", active_flags=[])
+        daemon.reconcile_once(
+            run_summarizer=False,
+            run_pusher=False,
+            run_recovery=False,
+            run_scheduler=False,
+            run_followup=False,
+            run_keepalive=False,
+            run_priority=False,
+            ensure_router_sub=False,
+            sync_mcp=False,
+        )
+        self.assertEqual(self.store.list_pending_events_for_push(limit=10), [])
+
+        # 真正推进到下一回合 turn-next-002 时应正常生成新 priority_milestone
+        state["turn_id"] = "turn-next-002"
+        state["updated_at"] = t0 + 300
+        self.store.apply_realtime_status("tid-dedup-pri-0001", status="active", active_flags=[])
+        daemon.reconcile_once(
+            run_summarizer=False,
+            run_pusher=False,
+            run_recovery=False,
+            run_scheduler=False,
+            run_followup=False,
+            run_keepalive=False,
+            run_priority=False,
+            ensure_router_sub=False,
+            sync_mcp=False,
+        )
+        pri_events_2 = self.store.list_pending_events_for_push(limit=10)
+        self.assertEqual(len(pri_events_2), 1)
+        self.assertEqual(pri_events_2[0]["payload"].get("completed_turn_id"), "turn-next-002")
+
+        # 2) 校验普通 milestone（显式开启 push_milestones=True）同样按回合永久去重
+        self.config.push_milestones = True
+        self.store.mark_events_pushed([pri_events_2[0]["event_id"]], push_turn_id="pt-2")
+        self.store.apply_realtime_status("tid-dedup-ord-0002", status="active", active_flags=[])
+        daemon_ms = RouterDaemon(self.config, client=_FlickerDaemonClient(), store=self.store)
+        daemon_ms.reconcile_once(
+            run_summarizer=False,
+            run_pusher=False,
+            run_recovery=False,
+            run_scheduler=False,
+            run_followup=False,
+            run_keepalive=False,
+            run_priority=False,
+            ensure_router_sub=False,
+            sync_mcp=False,
+        )
+        ord_events = [
+            e for e in self.store.list_pending_events_for_push(limit=10)
+            if e["thread_id"] == "tid-dedup-ord-0002"
+        ]
+        self.assertEqual(len(ord_events), 1)
+        self.assertEqual(ord_events[0]["event_type"], "milestone")
+        self.assertEqual(ord_events[0]["payload"].get("completed_turn_id"), "turn-next-002")
+        self.store.mark_events_pushed([ord_events[0]["event_id"]], push_turn_id="pt-3")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE session_events SET created_at = created_at - 180 WHERE event_id = ?",
+                (ord_events[0]["event_id"],),
+            )
+        self.store.apply_realtime_status("tid-dedup-ord-0002", status="active", active_flags=[])
+        daemon_ms.reconcile_once(
+            run_summarizer=False,
+            run_pusher=False,
+            run_recovery=False,
+            run_scheduler=False,
+            run_followup=False,
+            run_keepalive=False,
+            run_priority=False,
+            ensure_router_sub=False,
+            sync_mcp=False,
+        )
+        ord_events_after = [
+            e for e in self.store.list_pending_events_for_push(limit=10)
+            if e["thread_id"] == "tid-dedup-ord-0002"
+        ]
+        self.assertEqual(ord_events_after, [])
+
+    def test_priority_milestone_suppressed_for_waiting_external_on_hold_already_read_and_grace(self) -> None:
+        """priority_milestone 在 waiting_external / on_hold / 已读 / 屏蔽 / 回合被覆盖时抑制，同时保留 completed 未读与 5s readState 竞态宽限。"""
+        now_ts = float(_ts(2026, 12, 24, 15, 0))
+
+        def _make_ev(**live_overrides: Any) -> dict[str, Any]:
+            live = {
+                "status": "idle",
+                "active_flags": [],
+                "consecutive_fails": 0,
+                "last_activity_at": int(now_ts) - 60,
+                "has_unread": True,
+                "followup_status": "awaiting_user",
+                "completed_turn_id": "turn-1",
+                "followup_suppressed_turn_id": None,
+                "followup_suppressed_forever": False,
+                "muted_until": None,
+            }
+            live.update(live_overrides)
+            return {
+                "event_id": "evt_pm_1",
+                "thread_id": "tid-pm-0001",
+                "severity": "P2",
+                "event_type": "priority_milestone",
+                "payload": {"completed_turn_id": "turn-1", "is_high_priority": True},
+                "created_at": int(now_ts) - 40,
+                "session_live": live,
+            }
+
+        # 1) 单测 is_event_still_valid 各类口径
+        self.assertTrue(is_event_still_valid(_make_ev(), now_ts, self.config))
+        self.assertTrue(
+            is_event_still_valid(_make_ev(followup_status="completed", has_unread=True), now_ts, self.config)
+        )
+        self.assertFalse(
+            is_event_still_valid(_make_ev(followup_status="waiting_external", has_unread=True), now_ts, self.config)
+        )
+        self.assertFalse(
+            is_event_still_valid(_make_ev(followup_status="on_hold", has_unread=True), now_ts, self.config)
+        )
+        self.assertFalse(
+            is_event_still_valid(_make_ev(has_unread=False), now_ts, self.config)
+        )
+        self.assertFalse(
+            is_event_still_valid(_make_ev(followup_suppressed_forever=True), now_ts, self.config)
+        )
+        self.assertFalse(
+            is_event_still_valid(_make_ev(followup_suppressed_turn_id="turn-1"), now_ts, self.config)
+        )
+        self.assertFalse(
+            is_event_still_valid(_make_ev(completed_turn_id="turn-2"), now_ts, self.config)
+        )
+        self.assertFalse(
+            is_event_still_valid(_make_ev(status="systemError"), now_ts, self.config)
+        )
+
+        # 2) 端到端 Pusher：5s 内 readState 尚未到达时先进入 settling 宽限，满 5s 仍已读才过期；若宽限内变未读则正常推送
+        t0 = _ts(2026, 12, 24, 15, 10)
+        _seed_session(
+            self.store,
+            thread_id="tid-grace-read-0001",
+            name="一直已读的高优会话",
+            cwd="/workspace/checkout-api",
+            status="idle",
+            last_activity_at=t0,
+            completed_at=t0,
+            completed_turn_id="turn-g1",
+            has_unread=False,
+            followup_status="awaiting_user",
+        )
+        self.store.record_event_if_not_cooled_down(
+            thread_id="tid-grace-read-0001",
+            severity="P2",
+            event_type="priority_milestone",
+            dedup_key="tid-grace-read-0001:priority_milestone:turn-g1",
+            payload={"name": "一直已读的高优会话", "completed_turn_id": "turn-g1", "is_high_priority": True},
+            cooldown_seconds=None,
+            now_ts=t0,
+        )
+        push_client = _FakePushRouterClient("router-main-0001")
+        pusher = ProactivePusher(push_client, self.store, self.config)
+        # 1 秒时给予 readState 宽限（推迟 settling，不可过早过期）
+        res_1s = pusher.flush_pending_events(now_ts=t0 + 1)
+        self.assertEqual(res_1s["action"], "deferred")
+        self.assertEqual(res_1s["reason"], "settling")
+        self.assertEqual(len(self.store.list_pending_events_for_push(limit=10)), 1)
+        # 6 秒时仍为已读 -> 干净过期，永不推送
+        res_6s = pusher.flush_pending_events(now_ts=t0 + 6)
+        self.assertEqual(res_6s["pushed_count"], 0)
+        self.assertEqual(res_6s["expired_count"], 1)
+        self.assertEqual(self.store.list_pending_events_for_push(limit=10), [])
+
+        # 3) 宽限期内 readState 迟到翻为未读 -> 度过 30s 后成功推送；waiting_external 即使未读也过期
+        _seed_session(
+            self.store,
+            thread_id="tid-grace-unread-0002",
+            name="未读迟到的高优会话",
+            cwd="/workspace/checkout-api",
+            status="idle",
+            last_activity_at=t0,
+            completed_at=t0,
+            completed_turn_id="turn-g2",
+            has_unread=False,
+            followup_status="awaiting_user",
+        )
+        _seed_session(
+            self.store,
+            thread_id="tid-wait-ext-0003",
+            name="等待发布流水线",
+            cwd="/workspace/checkout-api",
+            status="idle",
+            last_activity_at=t0,
+            completed_at=t0,
+            completed_turn_id="turn-g3",
+            has_unread=True,
+            followup_status="waiting_external",
+        )
+        self.store.record_event_if_not_cooled_down(
+            thread_id="tid-grace-unread-0002",
+            severity="P2",
+            event_type="priority_milestone",
+            dedup_key="tid-grace-unread-0002:priority_milestone:turn-g2",
+            payload={"name": "未读迟到的高优会话", "completed_turn_id": "turn-g2", "is_high_priority": True},
+            cooldown_seconds=None,
+            now_ts=t0,
+        )
+        self.store.record_event_if_not_cooled_down(
+            thread_id="tid-wait-ext-0003",
+            severity="P2",
+            event_type="priority_milestone",
+            dedup_key="tid-wait-ext-0003:priority_milestone:turn-g3",
+            payload={"name": "等待发布流水线", "completed_turn_id": "turn-g3", "is_high_priority": True},
+            cooldown_seconds=None,
+            now_ts=t0,
+        )
+        # t0+1s: tid-wait-ext-0003 立即因 waiting_external 过期，tid-grace-unread-0002 进宽限
+        res_mix_1s = pusher.flush_pending_events(now_ts=t0 + 1)
+        self.assertEqual(res_mix_1s["action"], "deferred")
+        self.assertEqual(res_mix_1s["reason"], "settling")
+        # t0+2s: app-server 广播补报 firstUnread
+        self.store.apply_realtime_status("tid-grace-unread-0002", has_unread=True)
+        res_mix_35s = pusher.flush_pending_events(now_ts=t0 + 35)
+        self.assertEqual(res_mix_35s["action"], "pushed")
+        self.assertEqual(res_mix_35s["pushed_count"], 1)
 
 
 if __name__ == "__main__":

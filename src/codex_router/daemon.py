@@ -624,6 +624,9 @@ class RouterDaemon:
                 bool(diff.get("new_completed_turn"))
                 or (diff["prev_status"] == "active" and diff["new_status"] == "idle")
             )
+            turn_id = str(facts.get("latest_turn_id") or "").strip()
+            # 具备明确 latest_turn_id 时按回合永久去重（cooldown_seconds=None），防止状态抖动在 60s 后重复触发同一回合播报
+            milestone_cooldown: Optional[int] = None if turn_id else 60
             if (
                 self.config.push_milestones
                 and completed_transition
@@ -634,11 +637,12 @@ class RouterDaemon:
                     thread_id=thread_id,
                     severity="P2",
                     event_type="milestone",
-                    dedup_key=f"{thread_id}:milestone:{facts.get('latest_turn_id') or ''}",
+                    dedup_key=f"{thread_id}:milestone:{turn_id}",
                     payload={
                         "short_id": thread_id[:8],
                         "name": facts.get("name"),
                         "detail": "当前回合已完成并转入空闲",
+                        **({"completed_turn_id": turn_id} if turn_id else {}),
                         **(
                             {
                                 "is_high_priority": True,
@@ -648,7 +652,7 @@ class RouterDaemon:
                             else {}
                         ),
                     },
-                    cooldown_seconds=60,
+                    cooldown_seconds=milestone_cooldown,
                 )
                 if milestone is not None:
                     events_created += 1
@@ -664,15 +668,16 @@ class RouterDaemon:
                     thread_id=thread_id,
                     severity="P2",
                     event_type="priority_milestone",
-                    dedup_key=f"{thread_id}:priority_milestone:{facts.get('latest_turn_id') or ''}",
+                    dedup_key=f"{thread_id}:priority_milestone:{turn_id}",
                     payload={
                         "short_id": thread_id[:8],
                         "name": facts.get("name"),
                         "detail": "高优会话本轮已完成并转入空闲",
+                        **({"completed_turn_id": turn_id} if turn_id else {}),
                         "is_high_priority": True,
                         "priority_focus_names": matched_focus_names,
                     },
-                    cooldown_seconds=60,
+                    cooldown_seconds=milestone_cooldown,
                 )
                 if pri_milestone is not None:
                     events_created += 1
