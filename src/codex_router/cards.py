@@ -990,6 +990,14 @@ def render_priority_focus_card_html(
     """渲染高优关注确认卡：展示匹配规则、提速参数与命中会话列表，支持一键排除误命中、立即扫 TODO 或降回普通。"""
     focus_id = str(focus.get("focus_id") or "")
     focus_name = truncate_text(str(focus.get("name") or focus_id), 40)
+    focus_scope = (
+        "project"
+        if str(focus.get("scope") or "").strip().lower() == "project"
+        else "topic"
+    )
+    scope_badge_label = "整仓规则匹配" if focus_scope == "project" else "主题语义匹配"
+    rules_label = "匹配规则" if focus_scope == "project" else "召回线索"
+    focus_desc = str(focus.get("description") or "").strip()
     root_id = _sanitize_dom_id(card_id or f"cr-pri-focus-{focus_id or uuid.uuid4().hex[:8]}")
     quoted_fid = json.dumps(focus_id, ensure_ascii=False)
 
@@ -1037,7 +1045,15 @@ def render_priority_focus_card_html(
         surl = build_thread_url(tid, host_id=host_id) if tid else ""
         status_raw = str(sess.get("status") or "unknown")
         status_lbl = SESSION_STATUS_LABELS.get(status_raw, status_raw)
-        reason = str(sess.get("match_reason") or "")
+        raw_reason = str(sess.get("match_reason") or "").strip()
+        if raw_reason == "pinned":
+            reason = "显式绑定"
+        elif raw_reason.startswith("project:"):
+            reason = f"项目：{raw_reason.split(':', 1)[1]}"
+        elif raw_reason.startswith("keyword:"):
+            reason = f"关键词：{raw_reason.split(':', 1)[1]}"
+        else:
+            reason = raw_reason
         act_id = f"exclude_{idx}"
         action_map[act_id] = {
             "label": "移出高优",
@@ -1069,8 +1085,13 @@ def render_priority_focus_card_html(
         )
 
     if not session_rows_html:
+        empty_text = (
+            "当前暂未语义命中已加载/近期会话；后续新建、分叉或更新摘要的相关会话将自动进入语义判别。"
+            if focus_scope == "topic"
+            else "当前暂未命中已加载/近期会话；后续在该项目下新建或分叉的会话将自动纳入高优跟进。"
+        )
         session_rows_html.append(
-            '<div class="cpf-empty">当前暂未命中已加载/近期会话；后续在该项目下新建或分叉的会话将自动纳入高优跟进。</div>'
+            f'<div class="cpf-empty">{_escape_html(empty_text)}</div>'
         )
 
     data_script_id = f"{root_id}-data"
@@ -1219,19 +1240,26 @@ def render_priority_focus_card_html(
 }})();
 </script>"""
 
+    desc_row_html = (
+        f'      <dt class="cpf-label">关注范围</dt><dd class="cpf-value">{_escape_html(focus_desc)}</dd>\n'
+        if focus_desc
+        else ""
+    )
     return (
         f"{css}\n"
         f'<div id="{root_id}">\n'
         f'  <div class="viz-card cpf-card">\n'
         f'    <div class="cpf-head">\n'
         f'      <span class="cpf-pill">高优关注已生效</span>\n'
+        f'      <span class="viz-badge">{_escape_html(scope_badge_label)}</span>\n'
         f'      <span class="viz-badge">{_escape_html(focus_id)}</span>\n'
         f'      <span class="viz-badge tabular-nums">已命中 {len(matched_sessions)} 个会话</span>\n'
         f"    </div>\n"
         f'    <h3>{_escape_html(focus_name)}</h3>\n'
         f'    <dl class="cpf-meta">\n'
-        f'      <dt class="cpf-label">匹配规则</dt><dd class="cpf-value">{_escape_html(rules_text)}</dd>\n'
-        f'      <dt class="cpf-label">高优提速</dt><dd class="cpf-value">已读未续 10m 起（+20m/+40m/+1h/+2h）；回合完成主动播报；审批 2m / 卡滞 5m 预警；自动扫描会话 TODO；行为消退前先确认（仍守 23:00–09:00 夜间静默）</dd>\n'
+        f"{desc_row_html}"
+        f'      <dt class="cpf-label">{_escape_html(rules_label)}</dt><dd class="cpf-value">{_escape_html(rules_text)}</dd>\n'
+        f'      <dt class="cpf-label">高优提速</dt><dd class="cpf-value">已读未续 10m 起（+20m/+40m/+1h/+2h）；回合完成主动播报；审批 2m / 卡滞 5m 预警；每 6 小时低频深度扫描会话 TODO（热会话 30m 保护）；行为消退前先确认（仍守 23:00–09:00 夜间静默）</dd>\n'
         f"    </dl>\n"
         f'    <div class="cpf-sess-list">{"".join(session_rows_html)}</div>\n'
         f'    <div class="viz-row" role="group" aria-label="高优管理操作">\n'

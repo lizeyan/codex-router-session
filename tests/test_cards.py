@@ -374,8 +374,8 @@ class InteractiveCardsTest(unittest.TestCase):
             )
 
         migrated = RouterStore(v16_path)
-        self.assertEqual(SCHEMA_VERSION, "1.9")
-        self.assertEqual(migrated.get_meta("schema_version"), "1.9")
+        self.assertEqual(SCHEMA_VERSION, "1.10")
+        self.assertEqual(migrated.get_meta("schema_version"), "1.10")
         self.assertEqual(migrated.get_meta("keep_marker"), "alive")
 
         t0 = 1766400000

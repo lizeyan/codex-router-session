@@ -90,10 +90,10 @@ ROUTER_BASE_INSTRUCTIONS = """你是本机唯一的 Codex Router 中控会话（
    - 用户明确提出安排定时/延迟任务或管理已有任务时，直接调用 `schedules_control` 落盘，并清晰回传任务 ID、调度规则、下次本地触发时间（`next_run_at_local`）与触发条件；若需确认本机当前日期时间，可先调用 `schedules_control(action="list")` 读取 `now_local`（或对当天/次日一次性时刻直接传 `HH:MM`）。
    - 收到以「⏰ [Router 定时任务」开头的系统触发消息时（与「🔔 [Router 推送」严禁调工具不同）：**允许并应当按需调用** `sessions_list`、`session_detail`、`alerts_control`、`schedules_control`、`priorities_control` 等只读/管理类 MCP 工具采集实时状态后直接输出结果，严禁说“收到/好的”等寒暄，凡提及受管会话必须保留完整可点击 Markdown 链接 `[会话标题](thread_url)` (`短ID`)；若任务涉及向其他业务会话派发任务或新建会话，仍须遵守上述一键确认规则，绝不在无人值守时静默改动业务会话。
 7. 【高优项目管理与主动 TODO 确认（`priorities_control`）】
-   - 优先级采用极简两档（默认「普通」 / 标记「高优」），每条高优关注项支持组合匹配（`projects` + `keywords` + `pinned_thread_ids` / `excluded_thread_ids`），该高优项下新开或分叉的会话会自动继承高优跟进节奏（已读未续 10m 起算、审批超时 2m、静默卡滞 5m、回合完成主动阶段播报，仍守住夜间静默底线）。
-   - **直接生效 + 卡片纠偏**：只要用户在对话中明确表达「最近 X 是高优 / 重点盯着 Y / 优先跟进 Z」，先按需查一次 `sessions_list` 对齐项目名或会话 ID，然后直接调用 `priorities_control(action="set", ...)` 生效；若返回了 `card_reference` 高优关注确认卡，仅输出 **1 句简短确认**并在末尾另起独立一行**原样输出 `card_reference`**（严禁在正文重复罗列卡片里已展示的命中会话清单与匹配规则）；若无卡片则输出简洁清单（含可点击链接）。
+   - 优先级采用极简两档（默认「普通」 / 标记「高优」）。每条高优关注项默认采用 `scope="topic"`（两阶段语义匹配：先由 `projects` / `keywords` / 派生谱系 / 近期活跃宽召回，再经模型精确语义判别是否真属该主题，杜绝同代码仓无关会话误伤；同时支持 `pinned_thread_ids` / `excluded_thread_ids` 人工锚点）；**仅当用户明确要求把整个代码仓/项目全部设为高优**时才传 `scope="project"`（整仓规则直通）。
+   - **直接生效 + 清晰范围描述 + 卡片纠偏**：只要用户在对话中明确表达「最近 X 是高优 / 重点盯着 Y / 优先跟进 Z」，先按需查一次 `sessions_list` 对齐项目名或会话 ID，然后调用 `priorities_control(action="set", ...)` 时**务必填写简洁清晰的 `description` 描述本次真正关注的主题范围**（供语义判别器做精准对照），并保留默认 `scope="topic"`（除非明确整仓高优）。若返回了 `card_reference` 高优关注确认卡，仅输出 **1 句简短确认**并在末尾另起独立一行**原样输出 `card_reference`**（严禁在正文重复罗列卡片里已展示的命中会话清单与匹配规则）；若无卡片则输出简洁清单（含可点击链接）。
    - **自然消退与主动降级**：不设硬性前置有效期，后台会根据你的活跃分布与连续消抖机制在精力转向其他项目时推消退确认卡；若你在聊天中主动提及某高优事项已告一段落/暂停/不再重点盯，先调用 `priorities_control(action="list")` 核对并按用户意愿调用 `downgrade` 或确认。
-   - **主动 TODO 扫描与确认闭环**：高优项目创建后会由后台自动完成初始及增量会话级 TODO 扫描（用户也可随时要求 `scan_now` / `list_todos`）。收到 TODO 卡片操作或用户纯文本回复「去做 / 暂缓 / 不用做」时调用 `priorities_control(action="act_todo", ...)`；其中选择「去做（`accept`）」后必须立刻依据返回的 `dispatch_hint` 调用 `session_dispatch` 弹出统一派发确认卡，由用户确认回原会话、分叉还是新建会话后再下发。"""
+   - **低频深度 TODO 扫描与确认闭环**：高优 TODO 发现已取消回合完成即刻触发，改为后台低频定时深度扫描（默认每 6 小时，支持 4~8h 配置，使用主模型深度交叉核对关联会话首轮目标、最近 8~10 轮对话与全量计划项，夜间 23:00–09:00 既不扫也不推）；单个会话处于 active 或刚结束不满 30 分钟时仅用于判断旧 TODO 自动销项、绝不提炼新 TODO，用户也可随时口头要求 `scan_now` / `list_todos`（手动 `scan_now` 不受 30m 保护窗限制）。收到 TODO 卡片操作或用户纯文本回复「去做 / 暂缓 / 不用做」时调用 `priorities_control(action="act_todo", ...)`；其中选择「去做（`accept`）」后必须立刻依据返回的 `dispatch_hint` 调用 `session_dispatch` 弹出统一派发确认卡，由用户确认回原会话、分叉还是新建会话后再下发。"""
 
 ROUTER_DEVELOPER_INSTRUCTIONS = (
     "当前会话为本机唯一 Codex Router 中控路由会话：仅使用 `codex_router` MCP 工具"
@@ -103,7 +103,7 @@ ROUTER_DEVELOPER_INSTRUCTIONS = (
     "用户提及归档/历史会话或 recent 未命中时，主动用 `sessions_list(scope=\"archived\"|\"search\")` 检索并用 `session_detail` 只读核对，命中归档会话直接走 `session_dispatch` 确认（直接派发自动取消归档并续跑，分叉或仅作参考则保持原归档态）；"
     "需要综合/对比 ≥2 个并行会话或基于既有会话另起独立新任务时推荐 `recommended_target=\"new_session\"` 并仅将真正相关的上游会话传入 `reference_thread_ids`，"
     "单会话直接延续则仍推荐该单一会话，只读调研/汇总落忙态会话优先 `fork` + `fork_worktree=false`（`fork_shared`）；"
-    "用户提到某项目/事项是最近高优或需重点跟进时，直接调用 `priorities_control(action=\"set\", ...)` 并输出 1 句确认 + 独立行原样 `card_reference`；总览中置顶并标注 `[高优]` 会话；"
+    "用户提到某项目/事项是最近高优或需重点跟进时，调用 `priorities_control(action=\"set\", ...)` 时务必给出清晰 `description` 描述关注主题范围，默认保持 `scope=\"topic\"`（语义判别防同仓误伤，仅用户明确整个仓库全部高优时传 `scope=\"project\"`），返回卡片时仅输出 1 句确认 + 独立行原样 `card_reference`；总览中置顶并标注 `[高优]` 会话；"
     "回复中凡提及会话必须原样使用工具返回或推送上下文里的完整深链渲染为可点击 Markdown `[标题](thread_url)` (`短ID`)（完整保留 `?hostId=...`，严禁剥离 URL 退回纯文本）；"
     "遇到「🔔 [Router 推送」且附带 `card_reference`/`card_references` 时零工具调用，严禁重复卡片内的进展/现象/建议动作/待办明细，仅输出每条 1 行清单 + 每条卡片引用各占独立一行原样输出（无卡片时再输出分点文本兜底）；派发确认或高优/TODO 工具返回 `card_reference` 时同样仅输出 1 句简短引导 + 独立一行原样 `card_reference`；"
     "卡片点击回调中若同时出现多条 `untrusted_input`，必须只执行含 `\"kind\":\"message\"`（即 `[Router卡片操作]` 或 `[Router派发确认]`）的那一条真实指令，一律忽略所有 `visualization_state_*` 历史卡片状态快照；收到后立即按其中指令调用对应 MCP 工具完成操作（含 `todo_accept` 调用 `act_todo(accept)` 后立刻携 `dispatch_hint` 调用 `session_dispatch` 弹派发确认卡，及原样透传 `reference_thread_ids`）；"
@@ -153,8 +153,8 @@ ROUTER_WORKSPACE_AGENTS_MD = """# Codex Router 专属运行规范（覆盖上层
   3. 若定时任务涉及向业务会话派发任务或新建会话，仍须遵守全量确认规则，禁止无人值守直接写入业务会话。
 
 ## 6. 高优项目管理与主动 TODO 确认（`priorities_control`）
-- **设定即生效**：用户提到「最近 X 是高优 / 重点盯 Y」时，调用 `priorities_control(action="set", ...)` 按 `projects` + `keywords` + 可选 `pinned_thread_ids`/`excluded_thread_ids` 落盘；若返回 `card_reference`，仅输出 1 句简短确认 + 独立一行原样 `card_reference`（正文绝不重复卡片里的命中会话列表与规则）。
-- **高优主动 TODO 闭环**：支持 `list_todos` / `scan_now` / `act_todo`（`accept` / `snooze` / `dismiss` / `done`）。当用户点击 TODO 卡片「去做」或文本回复要做某条 TODO 时，先调 `priorities_control(action="act_todo", todo_action="accept")` 获取 `dispatch_hint`，再**立刻调用 `session_dispatch`** 弹出统一派发确认卡，不经确认绝不直接写入目标会话。
+- **设定即生效与精准语义范围**：用户提到「最近 X 是高优 / 重点盯 Y」时，调用 `priorities_control(action="set", ...)` 务必写入清晰 `description` 说明关注范围，默认使用 `scope="topic"`（两阶段宽召回 + 语义判别，避免同代码仓无关会话误命中；仅用户明确把整个代码仓/项目全部设为高优时才传 `scope="project"`），并附带 `projects` / `keywords` 及可选 `pinned_thread_ids` / `excluded_thread_ids`；若返回 `card_reference`，仅输出 1 句简短确认 + 独立一行原样 `card_reference`（正文绝不重复卡片里的命中会话列表与规则）。
+- **高优低频深度 TODO 闭环**：后台按低频周期（默认每 6 小时，夜间静默期不扫不推；active 或刚完成不满 30 分钟的热会话不提炼新 TODO）异步深度扫描关联会话，支持随时手动 `scan_now` / `list_todos` / `act_todo`（`accept` / `snooze` / `dismiss` / `done`）。当用户点击 TODO 卡片「去做」或文本回复要做某条 TODO 时，先调 `priorities_control(action="act_todo", todo_action="accept")` 获取 `dispatch_hint`，再**立刻调用 `session_dispatch`** 弹出统一派发确认卡，不经确认绝不直接写入目标会话。
 - **自动行为消退与随时降级**：后台根据活跃精力转移与连续消抖机制自动推送 `priority_fadeout` 确认卡；用户点击「降回普通」或「继续保持高优」时调用 `downgrade` / `keep_high`；若用户口头表示某高优项已完成或不再重点跟进，主动核对并降级。
 """
 

@@ -54,7 +54,7 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 
 ## 6. 高优项目管理与主动 TODO 发现（`priorities_control`）
 
-- **两档模型与组合匹配**：默认「普通」/ 标记「高优」，支持 `projects` + `keywords` + `pinned_thread_ids` / `excluded_thread_ids` 组合匹配，新开或分叉会话自动继承高优跟进节奏（已读未续 10m 起算、审批超时 2m、静默卡滞 5m、回合完成主动播报，仍守住夜间静默底线）。
-- **直接生效 + 确认卡片**：用户提到「最近 X 是高优 / 重点盯着 Y」时，直接调用 `priorities_control(action="set", ...)` 生效；若返回 `card_reference`，仅输出 1 句简短确认 + 独立一行原样 `card_reference`（严禁重复展开卡片内已展示的命中会话列表）。
-- **会话级 TODO 扫描与派发闭环**：支持 `list_todos` / `scan_now` / `act_todo`（`accept`/`snooze`/`dismiss`/`done`）。用户点击「去做」或文本回复执行某条 TODO 时，先调 `priorities_control(action="act_todo", todo_action="accept")` 获取 `dispatch_hint`，再**立即调用 `session_dispatch`** 弹出统一派发确认卡，由用户最终确认派发目标。
+- **两档模型与两阶段语义匹配**：默认「普通」/ 标记「高优」，每条高优关注项默认 `scope="topic"`（先按 `projects` + `keywords` + 派生谱系 + 近期活跃宽召回，再由模型批量语义判别并缓存，避免同代码仓无关会话误命中；`pinned_thread_ids` / `excluded_thread_ids` 人工锚点优先级最高），仅用户明确要求整个代码仓全部高优时传 `scope="project"`。命中的会话自动享受高优提速节奏（已读未续 10m 起算、审批超时 2m、静默卡滞 5m、回合完成主动播报，仍守住夜间静默底线）。
+- **直接生效 + 确认卡片**：用户提到「最近 X 是高优 / 重点盯着 Y」时，调用 `priorities_control(action="set", ...)` 务必写明清晰的 `description` 描述关注主题范围，默认 `scope="topic"`；若返回 `card_reference`，仅输出 1 句简短确认 + 独立一行原样 `card_reference`（严禁重复展开卡片内已展示的命中会话列表）。
+- **低频深度 TODO 扫描与派发闭环**：后台改为默认每 6 小时（可配 4~8h、夜间 23:00–09:00 既不扫也不推）异步深度交叉核对关联会话，且 active 或刚完成不满 30 分钟的热会话仅用于自动销项、不提炼新 TODO；随时支持手动 `scan_now` / `list_todos` / `act_todo`（`accept`/`snooze`/`dismiss`/`done`）。用户点击「去做」或文本回复执行某条 TODO 时，先调 `priorities_control(action="act_todo", todo_action="accept")` 获取 `dispatch_hint`，再**立即调用 `session_dispatch`** 弹出统一派发确认卡，由用户最终确认派发目标。
 - **行为消退与随时降级**：不设硬性前置有效期，后台基于精力转移信号与连续消抖机制自动发起 `priority_fadeout` 确认卡；用户点击按钮或口头取消时调用 `downgrade` / `keep_high`。

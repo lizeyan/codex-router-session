@@ -139,7 +139,9 @@ def evaluate_followup_reminders(
         from codex_router.priority import resolve_session_priorities
 
         active_focuses = store.list_priority_focuses(state="active")
-        resolved_priorities = resolve_session_priorities(candidates, active_focuses)
+        resolved_priorities = resolve_session_priorities(
+            candidates, active_focuses, store=store
+        )
     read_idle_created = 0
 
     for sess in candidates:

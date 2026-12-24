@@ -55,6 +55,7 @@ from codex_router.extractor import (
 from codex_router.priority import (
     PriorityManager,
     filter_focus_sessions,
+    normalize_focus_scope,
     normalize_str_list,
     resolve_session_priorities,
 )
@@ -476,6 +477,14 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
                 "description": {
                     "type": "string",
                     "description": "高优关注项补充背景说明（可选）",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["topic", "project"],
+                    "description": (
+                        "匹配粒度：默认 topic（两阶段语义匹配：先按项目/关键词/谱系宽召回，再由模型精确判定会话是否真属该主题，防同仓误伤）；"
+                        "仅当用户明确把整个代码仓/项目全部设为高优时传 project（整仓规则直通）。"
+                    ),
                 },
                 "projects": {
                     "type": "array",
@@ -1316,7 +1325,12 @@ class RouterMcpServer:
             if self.config.enable_priority_system
             else []
         )
-        priority_map = resolve_session_priorities(sessions, active_focuses)
+        priority_match_cache = (
+            self.store.get_priority_match_cache() if active_focuses else {}
+        )
+        priority_map = resolve_session_priorities(
+            sessions, active_focuses, match_cache=priority_match_cache
+        )
         overview: list[dict[str, Any]] = []
         projects_summary: dict[str, dict[str, Any]] = {}
         project_latest_ts: dict[str, float] = {}
@@ -1441,9 +1455,14 @@ class RouterMcpServer:
                 {
                     "focus_id": f["focus_id"],
                     "name": f["name"],
+                    "scope": normalize_focus_scope(f.get("scope")),
                     "projects": f["projects"],
                     "keywords": f["keywords"],
-                    "matched_count": len(filter_focus_sessions(sessions, f)),
+                    "matched_count": len(
+                        filter_focus_sessions(
+                            sessions, f, match_cache=priority_match_cache
+                        )
+                    ),
                 }
                 for f in active_focuses
             ]
@@ -1580,11 +1599,18 @@ class RouterMcpServer:
                     (session.get("git_branch") if session else None)
                     or (git_info.get("branch") if isinstance(git_info, dict) else None)
                 ),
+                "status": (
+                    (live_status or {}).get("type")
+                    if isinstance(live_status, dict)
+                    else None
+                )
+                or (session.get("status") if session else None),
                 "summary": (session.get("summary") if session else None) or {},
+                "followup": (session.get("followup") if session else None) or {},
             }
-            matched_focuses = resolve_session_priorities([probe], active_focuses).get(
-                resolved_tid, []
-            )
+            matched_focuses = resolve_session_priorities(
+                [probe], active_focuses, store=self.store
+            ).get(resolved_tid, [])
         open_todos = self.store.list_priority_todos(
             source_thread_id=resolved_tid,
             states=["proposed", "snoozed", "accepted"],
@@ -4051,15 +4077,20 @@ class RouterMcpServer:
         focus: dict[str, Any],
         *,
         all_sessions: Optional[list[dict[str, Any]]] = None,
+        match_cache: Optional[dict[tuple[str, str], dict[str, Any]]] = None,
     ) -> list[dict[str, Any]]:
         """计算高优关注项当前命中的受管顶层会话列表，并附带可点击深链与命中原因。"""
         router_tid = self.store.get_meta("router_thread_id")
         sessions = (
             all_sessions
             if all_sessions is not None
-            else self.store.list_top_level_sessions(exclude_thread_id=router_tid)
+            else self.store.list_top_level_sessions(
+                scope="all", exclude_thread_id=router_tid
+            )
         )
-        matched = filter_focus_sessions(sessions, focus)
+        matched = filter_focus_sessions(
+            sessions, focus, match_cache=match_cache, store=self.store
+        )
         effective_host_id = resolve_thread_link_host_id(self.config, self.store)
         formatted: list[dict[str, Any]] = []
         for sess in matched:
@@ -4076,6 +4107,34 @@ class RouterMcpServer:
                 }
             )
         return formatted
+
+    def _run_sync_topic_match(
+        self,
+        focus: dict[str, Any],
+        *,
+        now_ts: float,
+        force: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """对 scope='topic' 的高优关注项同步执行一次批量语义判别，确保确认卡片立即呈现精确结果。"""
+        if normalize_focus_scope(focus.get("scope")) != "topic":
+            return None
+        router_tid = self.store.get_meta("router_thread_id")
+        try:
+            manager = PriorityManager(self._get_app_client(), self.store, self.config)
+            return manager.judge_focus_matches(
+                focus,
+                now_ts=now_ts,
+                exclude_thread_id=router_tid,
+                force=force,
+            )
+        except Exception as exc:
+            # 严格遵守不降级粗糙 OR：无法连通 app-server 时仅记告警并保留已有缓存/显式绑定
+            LOGGER.warning("同步语义高优匹配跳过（app-server 不可用）: %s", exc)
+            return {
+                "focus_id": str(focus.get("focus_id") or ""),
+                "skipped": "app_server_unavailable",
+                "error": truncate_text(str(exc), 160),
+            }
 
     def _resolve_priority_focus_arg(self, args: dict[str, Any]) -> dict[str, Any]:
         """从参数 focus_id 或 name 定位已有高优关注项；不存在时抛出清晰错误。"""
@@ -4119,12 +4178,17 @@ class RouterMcpServer:
                 state=None if include_normal else "active"
             )
             all_sessions = self.store.list_top_level_sessions(
-                exclude_thread_id=router_tid
+                scope="all", exclude_thread_id=router_tid
             )
+            match_cache = self.store.get_priority_match_cache()
             items: list[dict[str, Any]] = []
             for focus in focuses:
                 matched = (
-                    self._format_focus_matches(focus, all_sessions=all_sessions)
+                    self._format_focus_matches(
+                        focus,
+                        all_sessions=all_sessions,
+                        match_cache=match_cache,
+                    )
                     if focus["state"] == "active"
                     else []
                 )
@@ -4174,6 +4238,7 @@ class RouterMcpServer:
 
             lookup_key = str(args.get("focus_id") or raw_name).strip()
             existing = self.store.get_priority_focus(lookup_key)
+            raw_scope = args.get("scope")
             if existing is not None:
                 merged_projects = normalize_str_list([*existing["projects"], *projects])
                 merged_keywords = normalize_str_list([*existing["keywords"], *keywords])
@@ -4191,6 +4256,11 @@ class RouterMcpServer:
                     keywords=merged_keywords,
                     pinned_thread_ids=merged_pinned,
                     excluded_thread_ids=merged_excluded,
+                    scope=(
+                        normalize_focus_scope(raw_scope)
+                        if raw_scope is not None
+                        else None
+                    ),
                     state="active",
                     reset_initial_scan=(existing["state"] != "active"),
                     now_ts=int(now_ts),
@@ -4205,10 +4275,16 @@ class RouterMcpServer:
                     keywords=keywords,
                     pinned_thread_ids=pinned,
                     excluded_thread_ids=excluded,
+                    scope=(
+                        normalize_focus_scope(raw_scope)
+                        if raw_scope is not None
+                        else "topic"
+                    ),
                     now_ts=int(now_ts),
                 )
                 created_flag = True
 
+            match_res = self._run_sync_topic_match(focus, now_ts=now_ts)
             matched = self._format_focus_matches(focus)
             card_info = self._render_focus_card_safe(focus, matched)
             payload: dict[str, Any] = {
@@ -4231,8 +4307,16 @@ class RouterMcpServer:
                     ),
                     "summary_heartbeat_seconds": self.config.high_priority_summary_heartbeat_seconds,
                     "push_turn_milestones": self.config.high_priority_push_milestones,
+                    "todo_scan_interval_hours": round(
+                        self.config.priority_todo_scan_interval_seconds / 3600, 1
+                    ),
+                    "todo_session_settle_minutes": round(
+                        self.config.priority_todo_session_settle_seconds / 60, 1
+                    ),
                 },
             }
+            if match_res is not None:
+                payload["match_judge"] = match_res
             if card_info is not None:
                 payload["card_path"] = card_info["card_path"]
                 payload["card_reference"] = card_info["card_reference"]
@@ -4289,9 +4373,15 @@ class RouterMcpServer:
                 keywords=new_keywords,
                 pinned_thread_ids=new_pinned,
                 excluded_thread_ids=new_excluded,
+                scope=(
+                    normalize_focus_scope(args["scope"])
+                    if args.get("scope") is not None
+                    else None
+                ),
                 now_ts=int(now_ts),
             )
             assert updated is not None
+            match_res = self._run_sync_topic_match(updated, now_ts=now_ts)
             matched = self._format_focus_matches(updated)
             card_info = self._render_focus_card_safe(updated, matched)
             payload = {
@@ -4301,6 +4391,8 @@ class RouterMcpServer:
                 "matched_count": len(matched),
                 "matched_sessions": matched,
             }
+            if match_res is not None:
+                payload["match_judge"] = match_res
             if card_info is not None:
                 payload["card_path"] = card_info["card_path"]
                 payload["card_reference"] = card_info["card_reference"]
@@ -4493,13 +4585,24 @@ class RouterMcpServer:
             card_paths: list[str] = []
 
             for focus in targets:
+                match_res: Optional[dict[str, Any]] = None
+                if normalize_focus_scope(focus.get("scope")) == "topic":
+                    match_res = manager.judge_focus_matches(
+                        focus,
+                        now_ts=now_ts,
+                        exclude_thread_id=router_tid,
+                        force=False,
+                    )
                 res = manager.scan_focus_todos(
                     focus,
                     now_ts=now_ts,
                     force=True,
                     exclude_thread_id=router_tid,
                 )
-                scan_results.append({"focus_name": focus["name"], **res})
+                entry_res: dict[str, Any] = {"focus_name": focus["name"], **res}
+                if match_res is not None:
+                    entry_res["match_judge"] = match_res
+                scan_results.append(entry_res)
                 proposed = self.store.list_priority_todos(
                     focus_id=focus["focus_id"],
                     states=["proposed"],

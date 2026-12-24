@@ -135,6 +135,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="禁用高优项目加速跟进、行为消退评估与会话级 TODO 主动扫描",
     )
     daemon_cmd.add_argument(
+        "--priority-todo-scan-hours",
+        type=float,
+        default=None,
+        help="高优深度 TODO 定时扫描周期（小时，>=0.5，默认 6；建议 4~8 小时）",
+    )
+    daemon_cmd.add_argument(
         "--exclude-prefix",
         action="append",
         default=[],
@@ -474,8 +480,9 @@ def _format_priorities_dashboard(focuses: list[dict[str, Any]]) -> str:
         if item.get("excluded_thread_ids"):
             rules.append(f"排除={len(item['excluded_thread_ids'])}")
         rule_str = " | ".join(rules) if rules else "显式规则"
+        scope_lbl = "整仓规则" if str(item.get("scope") or "topic") == "project" else "主题语义"
         lines.append(
-            f"- [{item['state']}] {item['name']} ({item['focus_id']}) | "
+            f"- [{item['state']}|{scope_lbl}] {item['name']} ({item['focus_id']}) | "
             f"命中会话 {item.get('matched_count', 0)} 个 | 待确认 TODO {item.get('open_todo_count', 0)} 条 | {rule_str}"
         )
         last_scan = format_local_time(item.get("last_todo_scan_at")) or "尚未扫描"
@@ -599,6 +606,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config.enable_interactive_cards = False
         config.enable_desktop_keepalive = not args.no_keepalive
         config.enable_priority_system = not args.no_priority
+        if args.priority_todo_scan_hours is not None:
+            if args.priority_todo_scan_hours < 0.5:
+                parser.error("--priority-todo-scan-hours 必须 >= 0.5")
+            config.priority_todo_scan_interval_seconds = int(
+                round(args.priority_todo_scan_hours * 3600)
+            )
         config.excluded_thread_prefixes = tuple(args.exclude_prefix)
         daemon = RouterDaemon(config)
 
@@ -661,7 +674,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exclude_thread_id=router_tid,
         )
         active_focuses = store.list_priority_focuses(state="active")
-        priority_map = resolve_session_priorities(sessions, active_focuses)
+        priority_map = resolve_session_priorities(sessions, active_focuses, store=store)
         for sess in sessions:
             matched = priority_map.get(sess["thread_id"]) or []
             sess["priority"] = "high" if matched else "normal"
@@ -695,10 +708,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         focuses = store.list_priority_focuses(
             state=None if args.include_all else "active"
         )
-        all_sessions = store.list_top_level_sessions(exclude_thread_id=router_tid)
+        all_sessions = store.list_top_level_sessions(
+            scope="all", exclude_thread_id=router_tid
+        )
+        match_cache = store.get_priority_match_cache()
         enriched: list[dict[str, Any]] = []
         for focus in focuses:
-            matched = filter_focus_sessions(all_sessions, focus)
+            matched = filter_focus_sessions(
+                all_sessions, focus, match_cache=match_cache
+            )
             open_todos = store.list_priority_todos(
                 focus_id=focus["focus_id"], states=["proposed", "snoozed"]
             )

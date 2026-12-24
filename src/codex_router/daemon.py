@@ -87,12 +87,14 @@ class RouterDaemon:
         self.keepalive = keepalive or DesktopKeepAliveManager(
             self.client, self.config
         )
-        self.priority_manager = priority_manager or PriorityManager(
-            self.client, self.store, self.config
-        )
-
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
+        self.priority_manager = priority_manager or PriorityManager(
+            self.client,
+            self.store,
+            self.config,
+            on_scan_complete=self._wake_event.set,
+        )
         self._dirty_lock = threading.Lock()
         self._dirty_threads: set[str] = set()
         self._router_subscribed_tid: Optional[str] = None
@@ -209,6 +211,7 @@ class RouterDaemon:
         run_followup: Optional[bool] = None,
         run_keepalive: Optional[bool] = None,
         run_priority: Optional[bool] = None,
+        async_priority_scan: bool = True,
         ensure_router_sub: Optional[bool] = None,
         sync_mcp: Optional[bool] = None,
         max_summaries_per_cycle: int = 4,
@@ -376,16 +379,19 @@ class RouterDaemon:
         events_created = 0
         summaries_refreshed = 0
         recoveries_triggered = 0
-        completed_thread_ids: set[str] = set()
         active_focuses = (
             self.store.list_priority_focuses(state="active")
             if self.config.enable_priority_system
             else []
         )
         stored_sessions_by_id: dict[str, dict[str, Any]] = {}
+        priority_match_cache: dict[tuple[str, str], dict[str, Any]] = {}
         if active_focuses:
+            priority_match_cache = self.store.get_priority_match_cache()
             for stored_sess in self.store.list_top_level_sessions(
-                exclude_thread_id=bound_router_tid
+                scope="all",
+                exclude_thread_id=bound_router_tid,
+                now_ts=int(now_ts),
             ):
                 stored_sessions_by_id[str(stored_sess["thread_id"])] = stored_sess
 
@@ -422,10 +428,14 @@ class RouterDaemon:
                         git_info.get("branch") if isinstance(git_info, dict) else None
                     )
                     or stored_sess.get("git_branch"),
+                    "status": status_type,
                     "summary": stored_sess.get("summary") or {},
+                    "followup": stored_sess.get("followup") or {},
                 }
                 matched_focuses = resolve_session_priorities(
-                    [match_candidate], active_focuses
+                    [match_candidate],
+                    active_focuses,
+                    match_cache=priority_match_cache,
                 ).get(thread_id, [])
             is_high_priority = bool(matched_focuses)
             matched_focus_names = [str(f["name"]) for f in matched_focuses]
@@ -614,8 +624,6 @@ class RouterDaemon:
                 bool(diff.get("new_completed_turn"))
                 or (diff["prev_status"] == "active" and diff["new_status"] == "idle")
             )
-            if completed_transition:
-                completed_thread_ids.add(thread_id)
             if (
                 self.config.push_milestones
                 and completed_transition
@@ -714,11 +722,12 @@ class RouterDaemon:
 
         priority_result: Optional[dict[str, Any]] = None
         if should_priority:
+            # 传入 now_ts=None 让高优评估与后台精判/深扫失败退避使用实时墙钟，避免慢对账起始时间击穿 120s 退避
             priority_result = self.priority_manager.evaluate_cycle(
-                now_ts=now_ts,
+                now_ts=None,
                 exclude_thread_id=bound_router_tid,
-                completed_thread_ids=completed_thread_ids,
                 allow_llm_scan=True,
+                async_scan=async_priority_scan,
             )
             events_created += int(priority_result.get("events_created") or 0)
 
@@ -781,14 +790,17 @@ class RouterDaemon:
                 keepalive_info = stats.get("keepalive_result") or {}
                 priority_info = stats.get("priority_result") or {}
                 LOGGER.info(
-                    "对账完成: managed=%d events=%d summaries=%d recoveries=%d pushed=%d scheduled=%d pri_todos=%d keepalive_sub=%d keepalive_ans=%d elapsed=%.1fms",
+                    "对账完成: managed=%d events=%d summaries=%d recoveries=%d pushed=%d scheduled=%d pri_match=%d pri_todos=%d pri_bg=%d keepalive_sub=%d keepalive_ans=%d elapsed=%.1fms",
                     stats["managed_sessions"],
                     stats["events_created"],
                     stats["summaries_refreshed"],
                     stats["recoveries_triggered"],
                     pushed_count,
                     scheduled_count,
+                    int(priority_info.get("matches_run", 0))
+                    + int(priority_info.get("matches_started_bg", 0)),
                     priority_info.get("todos_created", 0),
+                    priority_info.get("scans_started_bg", 0),
                     keepalive_info.get("subscribed_count", 0),
                     keepalive_info.get("answered_count", 0),
                     stats["elapsed_ms"],

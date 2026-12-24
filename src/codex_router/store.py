@@ -1,4 +1,4 @@
-"""Router SQLite WAL 本地持久存储层（9 张核心表，支持状态、摘要、告警、派发审计、自动修复、定时调度、派发确认提案、高优关注项与候选 TODO）。
+"""Router SQLite WAL 本地持久存储层（10 张核心表，支持状态、摘要、告警、派发审计、自动修复、定时调度、派发确认提案、高优关注项、语义匹配缓存与候选 TODO）。
 
 并发设计：
 - 启用 WAL 模式与 5000ms busy_timeout，支持常驻 Daemon 写入与 MCP Server 进程并发读写，
@@ -18,7 +18,7 @@ from typing import Any, Iterator, Optional
 
 from codex_router.extractor import infer_project_name
 
-SCHEMA_VERSION = "1.9"
+SCHEMA_VERSION = "1.10"
 
 # v1.6 增量迁移列定义（面向已存在的 v1.5 SQLite 数据库自动补列，不破坏历史数据）
 MANAGED_SESSIONS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -32,6 +32,11 @@ MANAGED_SESSIONS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("unread_last_reminded_at", "INTEGER"),
     ("read_idle_reminder_count", "INTEGER NOT NULL DEFAULT 0"),
     ("read_idle_last_reminded_at", "INTEGER"),
+)
+
+# v1.10 增量迁移列定义（为历史 v1.9 的 priority_focuses 幂等补齐 scope 列，默认 topic 语义匹配）
+PRIORITY_FOCUSES_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("scope", "TEXT NOT NULL DEFAULT 'topic'"),
 )
 
 SCHEMA_SQL = """
@@ -179,6 +184,7 @@ CREATE TABLE IF NOT EXISTS priority_focuses (
     focus_id                   TEXT PRIMARY KEY,
     name                       TEXT NOT NULL,
     description                TEXT NOT NULL DEFAULT '',
+    scope                      TEXT NOT NULL DEFAULT 'topic',
     projects_json              TEXT NOT NULL DEFAULT '[]',
     keywords_json              TEXT NOT NULL DEFAULT '[]',
     pinned_thread_ids_json     TEXT NOT NULL DEFAULT '[]',
@@ -197,6 +203,20 @@ CREATE TABLE IF NOT EXISTS priority_focuses (
 
 CREATE INDEX IF NOT EXISTS idx_priority_focuses_state
     ON priority_focuses(state, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS priority_match_cache (
+    focus_id                   TEXT NOT NULL,
+    thread_id                  TEXT NOT NULL,
+    verdict                    INTEGER NOT NULL,
+    confidence                 TEXT NOT NULL DEFAULT 'medium',
+    reason                     TEXT NOT NULL DEFAULT '',
+    input_fingerprint          TEXT NOT NULL,
+    judged_at                  INTEGER NOT NULL,
+    PRIMARY KEY (focus_id, thread_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_priority_match_cache_focus
+    ON priority_match_cache(focus_id, verdict);
 
 CREATE TABLE IF NOT EXISTS priority_todos (
     todo_id                    TEXT PRIMARY KEY,
@@ -275,6 +295,16 @@ class RouterStore:
                 if col_name not in existing_cols:
                     conn.execute(
                         f"ALTER TABLE managed_sessions ADD COLUMN {col_name} {col_ddl}"
+                    )
+            # 对历史 v1.9 库执行 priority_focuses 幂等补列，老高优项默认平滑升级为 scope='topic'
+            focus_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(priority_focuses)").fetchall()
+            }
+            for col_name, col_ddl in PRIORITY_FOCUSES_EXTRA_COLUMNS:
+                if col_name not in focus_cols:
+                    conn.execute(
+                        f"ALTER TABLE priority_focuses ADD COLUMN {col_name} {col_ddl}"
                     )
             conn.execute(
                 """
@@ -1982,11 +2012,11 @@ class RouterStore:
     def list_recent_dispatches(
         self, *, since_ts: int, limit: int = 200
     ) -> list[dict[str, Any]]:
-        """按时间下限读取近期跨会话派发审计记录，供高优行为消退评估判断用户精力流向。"""
+        """按时间下限读取近期跨会话派发审计记录（含 detail_json），供血缘召回与行为消退评估使用。"""
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT dispatch_id, target_thread_id, result_thread_id, strategy, status, created_at
+                SELECT dispatch_id, target_thread_id, result_thread_id, strategy, status, detail_json, created_at
                 FROM dispatch_audit
                 WHERE created_at >= ?
                 ORDER BY created_at DESC
@@ -1994,23 +2024,33 @@ class RouterStore:
                 """,
                 (int(since_ts), int(limit)),
             ).fetchall()
-        return [
-            {
-                "dispatch_id": row["dispatch_id"],
-                "target_thread_id": row["target_thread_id"],
-                "result_thread_id": row["result_thread_id"],
-                "strategy": row["strategy"],
-                "status": row["status"],
-                "created_at": int(row["created_at"]),
-            }
-            for row in rows
-        ]
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                detail = json.loads(row["detail_json"] or "{}")
+                if not isinstance(detail, dict):
+                    detail = {}
+            except json.JSONDecodeError:
+                detail = {}
+            results.append(
+                {
+                    "dispatch_id": row["dispatch_id"],
+                    "target_thread_id": row["target_thread_id"],
+                    "result_thread_id": row["result_thread_id"],
+                    "strategy": row["strategy"],
+                    "status": row["status"],
+                    "detail": detail,
+                    "created_at": int(row["created_at"]),
+                }
+            )
+        return results
 
     def create_priority_focus(
         self,
         *,
         name: str,
         description: str = "",
+        scope: str = "topic",
         projects: Optional[list[str]] = None,
         keywords: Optional[list[str]] = None,
         pinned_thread_ids: Optional[list[str]] = None,
@@ -2019,24 +2059,26 @@ class RouterStore:
     ) -> dict[str, Any]:
         """新建一条活跃高优关注项并落盘（默认 initial_scan_done=0 以触发首次 TODO 扫描）。"""
         ts = int(time.time()) if now_ts is None else int(now_ts)
+        norm_scope = "project" if str(scope or "").strip().lower() == "project" else "topic"
         focus_id = f"pri_{uuid.uuid4().hex[:10]}"
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO priority_focuses (
-                    focus_id, name, description,
+                    focus_id, name, description, scope,
                     projects_json, keywords_json,
                     pinned_thread_ids_json, excluded_thread_ids_json,
                     state, last_user_engagement_at,
                     initial_scan_done, last_todo_scan_at, scan_cursors_json,
                     fadeout_candidate_since, fadeout_prompted_at, fadeout_cooldown_until,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, NULL, '{}', NULL, NULL, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, NULL, '{}', NULL, NULL, NULL, ?, ?)
                 """,
                 (
                     focus_id,
                     name.strip(),
                     description.strip(),
+                    norm_scope,
                     json.dumps(list(projects or []), ensure_ascii=False),
                     json.dumps(list(keywords or []), ensure_ascii=False),
                     json.dumps(list(pinned_thread_ids or []), ensure_ascii=False),
@@ -2107,6 +2149,7 @@ class RouterStore:
         *,
         name: Optional[str] = None,
         description: Optional[str] = None,
+        scope: Optional[str] = None,
         projects: Optional[list[str]] = None,
         keywords: Optional[list[str]] = None,
         pinned_thread_ids: Optional[list[str]] = None,
@@ -2121,6 +2164,11 @@ class RouterStore:
             return None
         ts = int(time.time()) if now_ts is None else int(now_ts)
         new_state = state if state is not None else existing["state"]
+        new_scope = (
+            ("project" if str(scope).strip().lower() == "project" else "topic")
+            if scope is not None
+            else str(existing.get("scope") or "topic")
+        )
         new_initial_done = 0 if reset_initial_scan else int(bool(existing["initial_scan_done"]))
         new_engagement = ts if new_state == "active" else int(existing["last_user_engagement_at"])
         new_fade_since = None if new_state == "active" else existing["fadeout_candidate_since"]
@@ -2130,7 +2178,7 @@ class RouterStore:
             conn.execute(
                 """
                 UPDATE priority_focuses
-                SET name = ?, description = ?,
+                SET name = ?, description = ?, scope = ?,
                     projects_json = ?, keywords_json = ?,
                     pinned_thread_ids_json = ?, excluded_thread_ids_json = ?,
                     state = ?, last_user_engagement_at = ?,
@@ -2142,6 +2190,7 @@ class RouterStore:
                 (
                     (name if name is not None else existing["name"]).strip(),
                     (description if description is not None else existing["description"]).strip(),
+                    new_scope,
                     json.dumps(
                         existing["projects"] if projects is None else list(projects),
                         ensure_ascii=False,
@@ -2282,6 +2331,95 @@ class RouterStore:
                     """,
                     (candidate_since, int(time.time()), focus_id),
                 )
+
+    # --- v1.10 高优二阶段语义匹配缓存（读写分离，确保 15s 对账/查询路径零 LLM 阻塞） ---
+
+    def get_priority_match_cache(
+        self, *, focus_id: Optional[str] = None
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """按 focus_id 或全量读取语义匹配缓存，统一返回 (focus_id, thread_id) -> 判定记录映射。"""
+        with self._connect() as conn:
+            if focus_id:
+                rows = conn.execute(
+                    "SELECT * FROM priority_match_cache WHERE focus_id = ?",
+                    (focus_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM priority_match_cache").fetchall()
+        result: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            fid = str(row["focus_id"])
+            tid = str(row["thread_id"])
+            result[(fid, tid)] = {
+                "focus_id": fid,
+                "thread_id": tid,
+                "verdict": bool(row["verdict"]),
+                "confidence": str(row["confidence"] or "medium"),
+                "reason": str(row["reason"] or ""),
+                "input_fingerprint": str(row["input_fingerprint"] or ""),
+                "judged_at": int(row["judged_at"]),
+            }
+        return result
+
+    def upsert_priority_match_cache(
+        self,
+        focus_id: str,
+        entries: list[dict[str, Any]],
+        *,
+        now_ts: Optional[int] = None,
+    ) -> int:
+        """批量写入或刷新某高优项的语义精判结果缓存。"""
+        if not entries:
+            return 0
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        written = 0
+        with self._connect() as conn:
+            for item in entries:
+                tid = str(item.get("thread_id") or "").strip()
+                if not tid:
+                    continue
+                verdict_int = 1 if bool(item.get("verdict")) else 0
+                confidence = str(item.get("confidence") or "medium").strip().lower()
+                if confidence not in ("high", "medium", "low"):
+                    confidence = "medium"
+                reason = str(item.get("reason") or "").strip()
+                fingerprint = str(item.get("input_fingerprint") or "").strip()
+                judged_at = int(item.get("judged_at") or ts)
+                conn.execute(
+                    """
+                    INSERT INTO priority_match_cache (
+                        focus_id, thread_id, verdict, confidence, reason,
+                        input_fingerprint, judged_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(focus_id, thread_id) DO UPDATE SET
+                        verdict = excluded.verdict,
+                        confidence = excluded.confidence,
+                        reason = excluded.reason,
+                        input_fingerprint = excluded.input_fingerprint,
+                        judged_at = excluded.judged_at
+                    """,
+                    (focus_id, tid, verdict_int, confidence, reason, fingerprint, judged_at),
+                )
+                written += 1
+        return written
+
+    def clear_priority_match_cache(
+        self, focus_id: str, *, thread_ids: Optional[list[str]] = None
+    ) -> int:
+        """清理指定高优项（或其中若干会话）的语义匹配缓存。"""
+        with self._connect() as conn:
+            if thread_ids:
+                placeholders = ",".join("?" for _ in thread_ids)
+                cur = conn.execute(
+                    f"DELETE FROM priority_match_cache WHERE focus_id = ? AND thread_id IN ({placeholders})",
+                    (focus_id, *[str(tid) for tid in thread_ids]),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM priority_match_cache WHERE focus_id = ?",
+                    (focus_id,),
+                )
+            return int(cur.rowcount or 0)
 
     def create_priority_todo(
         self,
@@ -2472,6 +2610,7 @@ class RouterStore:
             "focus_id": row["focus_id"],
             "name": row["name"],
             "description": row["description"] or "",
+            "scope": str(row["scope"] or "topic") if "scope" in row.keys() else "topic",
             "projects": json.loads(row["projects_json"] or "[]"),
             "keywords": json.loads(row["keywords_json"] or "[]"),
             "pinned_thread_ids": json.loads(row["pinned_thread_ids_json"] or "[]"),

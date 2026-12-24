@@ -62,6 +62,47 @@ def default_enable_interactive_cards() -> bool:
     return True
 
 
+def default_todo_scan_model() -> Optional[str]:
+    """返回高优深度 TODO 扫描模型（默认 None 表示继承本机 Codex 主模型，支持环境变量覆写）。"""
+    raw_model = os.environ.get("CODEX_ROUTER_TODO_SCAN_MODEL", "").strip()
+    return raw_model or None
+
+
+def default_todo_scan_effort() -> str:
+    """返回高优深度 TODO 扫描推理档位（默认 medium，兼顾跨会话深审质量与可控耗时）。"""
+    raw_effort = os.environ.get("CODEX_ROUTER_TODO_SCAN_EFFORT", "").strip().lower()
+    if raw_effort in ("low", "medium", "high", "max"):
+        return raw_effort
+    return "medium"
+
+
+def default_todo_scan_interval_seconds() -> int:
+    """返回高优深度 TODO 扫描定时周期（默认 6 小时，支持经环境变量按小时覆写为 4~8h 等）。"""
+    raw_hours = os.environ.get("CODEX_ROUTER_TODO_SCAN_INTERVAL_HOURS", "").strip()
+    if raw_hours:
+        try:
+            hours = float(raw_hours)
+            if hours >= 0.5:
+                return int(round(hours * 3600))
+        except ValueError:
+            pass
+    return 6 * 3600
+
+
+def default_priority_match_model() -> Optional[str]:
+    """返回高优二阶段语义精判模型（默认 None 继承本机 Codex 主模型，支持环境变量覆写）。"""
+    raw_model = os.environ.get("CODEX_ROUTER_PRIORITY_MATCH_MODEL", "").strip()
+    return raw_model or None
+
+
+def default_priority_match_effort() -> str:
+    """返回高优二阶段语义精判推理档位（默认 low，兼顾批量精判准确性与 2~5s 同步体验）。"""
+    raw_effort = os.environ.get("CODEX_ROUTER_PRIORITY_MATCH_EFFORT", "").strip().lower()
+    if raw_effort in ("low", "medium", "high", "max"):
+        return raw_effort
+    return "low"
+
+
 @dataclass
 class RouterConfig:
     """集中管理连接路径、轮询周期、异常阈值与轻量摘要模型配置。"""
@@ -171,10 +212,31 @@ class RouterConfig:
     high_priority_approval_timeout_seconds: int = 2 * 60
     high_priority_silent_hang_seconds: int = 5 * 60
     high_priority_summary_heartbeat_seconds: int = 90
-    # 高优 TODO 扫描参数（初始覆盖近 7 天未归档会话；稳态按事件驱动 + 60m 低频兜底；单次最多推 5 条）
-    priority_todo_scan_interval_seconds: int = 60 * 60
+    # 高优 TODO 深度扫描参数：取消回合完成即刻触发，改为纯低频定时深扫（默认 6h，可配 4~8h）；
+    # 刚完成不满 30 分钟或 active 进行中的会话不提炼新 TODO（仅用于自动销项）；夜间静默窗口既不推也不扫
+    priority_todo_scan_interval_seconds: int = field(
+        default_factory=default_todo_scan_interval_seconds
+    )
+    priority_todo_session_settle_seconds: int = 30 * 60
+    priority_todo_scan_model: Optional[str] = field(
+        default_factory=default_todo_scan_model
+    )
+    priority_todo_scan_effort: str = field(
+        default_factory=default_todo_scan_effort
+    )
+    priority_todo_scan_timeout_seconds: float = 180.0
+    priority_todo_scan_max_turns: int = 10
     priority_todo_initial_lookback_seconds: int = 7 * 24 * 3600
     priority_todo_max_per_push: int = 5
+    # v1.10：高优会话两阶段匹配（宽召回 + 批量语义精判 + 指纹缓存）参数
+    priority_match_model: Optional[str] = field(
+        default_factory=default_priority_match_model
+    )
+    priority_match_effort: str = field(default_factory=default_priority_match_effort)
+    priority_match_timeout_seconds: float = 90.0
+    # 宽召回近期兜底窗口（秒），确保跨仓验证/关联工作不会被漏召回
+    priority_match_recent_fallback_seconds: int = 72 * 3600
+    priority_match_max_candidates: int = 35
     # 行为消退与消抖参数（不设显式有效期，把 7 天作为默认内部基线；精力转向其他项目 3 天 + 12h 连续消抖后提请确认）
     priority_fadeout_shift_idle_seconds: int = 3 * 24 * 3600
     priority_fadeout_default_idle_seconds: int = 7 * 24 * 3600
