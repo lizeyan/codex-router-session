@@ -1,4 +1,4 @@
-"""测试单一 Router Session 生命周期：创建、置顶分组复用、降级兜底与误删/归档自愈。"""
+"""测试单一 Router Session 生命周期：创建、内置置顶（Pinned）、旧分区安全清理、降级兜底与误删/归档自愈。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ from typing import Any
 
 from codex_router.app_server import RpcError
 from codex_router.config import RouterConfig
-from codex_router.router_session import RouterSessionManager
+from codex_router.router_session import (
+    BUILTIN_PINNED_SECTION_ID,
+    BUILTIN_PINNED_SECTION_NAME,
+    RouterSessionManager,
+)
 from codex_router.store import RouterStore
 
 
@@ -21,20 +25,60 @@ class FakeRouterLifecycleClient:
         self,
         *,
         section_supported: bool = True,
+        has_builtin_pinned: bool = True,
         inject_supported: bool = True,
         mcp_config_entry: dict[str, Any] | None = None,
         mcp_config_layers: list[dict[str, Any]] | None = None,
         fail_mcp_reload_rpc: bool = False,
+        fail_move_with_before: bool = False,
     ) -> None:
         self.section_supported = section_supported
+        self.has_builtin_pinned = has_builtin_pinned
         self.inject_supported = inject_supported
         self.mcp_config_entry = mcp_config_entry
         self.mcp_config_layers = mcp_config_layers
         self.fail_mcp_reload_rpc = fail_mcp_reload_rpc
+        self.fail_move_with_before = fail_move_with_before
         self.threads: dict[str, dict[str, Any]] = {}
         self.sections: list[dict[str, Any]] = []
+        self.section_orders: dict[str, list[str]] = {}
+        if has_builtin_pinned:
+            self.sections.append(
+                {
+                    "id": BUILTIN_PINNED_SECTION_ID,
+                    "name": BUILTIN_PINNED_SECTION_NAME,
+                    "appearance": None,
+                }
+            )
+            self.section_orders[BUILTIN_PINNED_SECTION_ID] = []
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._seq = 0
+
+    def add_thread(
+        self,
+        thread_id: str,
+        *,
+        name: str | None = None,
+        cwd: str = "/tmp/work",
+        archived: bool = False,
+        section_id: str | None = None,
+    ) -> None:
+        """在模拟服务端预置一个会话，并按需挂入指定分区。"""
+        section_obj = next(
+            (sec for sec in self.sections if sec["id"] == section_id), None
+        )
+        self.threads[thread_id] = {
+            "id": thread_id,
+            "name": name,
+            "cwd": cwd,
+            "archived": archived,
+            "section": dict(section_obj) if section_obj else None,
+            "status": {"type": "idle", "activeFlags": []},
+        }
+        if section_id:
+            order = self.section_orders.setdefault(section_id, [])
+            if thread_id not in order:
+                order.append(thread_id)
 
     def request(
         self, method: str, params: dict[str, Any], timeout: float = 10.0
@@ -53,6 +97,7 @@ class FakeRouterLifecycleClient:
                 "name": None,
                 "cwd": params["cwd"],
                 "archived": False,
+                "section": None,
                 "status": {"type": "idle", "activeFlags": []},
             }
             return {"thread": self.threads[new_tid]}
@@ -70,9 +115,61 @@ class FakeRouterLifecycleClient:
                 "appearance": None,
             }
             self.sections.append(section_obj)
+            self.section_orders.setdefault(section_obj["id"], [])
             return {"section": section_obj}
-        if method == "thread/section/move":
+        if method == "threadSection/delete":
+            sec_id = params["sectionId"]
+            if sec_id == BUILTIN_PINNED_SECTION_ID:
+                raise RpcError(
+                    method,
+                    {"code": -32602, "message": "built-in pinned thread section cannot be deleted"},
+                )
+            self.sections = [sec for sec in self.sections if sec["id"] != sec_id]
+            self.section_orders.pop(sec_id, None)
+            for thread_obj in self.threads.values():
+                if (thread_obj.get("section") or {}).get("id") == sec_id:
+                    thread_obj["section"] = None
             return {}
+        if method == "thread/section/move":
+            tid = params["threadId"]
+            sec_id = params.get("sectionId")
+            before_tid = params.get("beforeThreadId")
+            if self.fail_move_with_before and before_tid is not None:
+                raise RpcError(method, {"code": -32602, "message": "beforeThreadId not in section"})
+            for existing_order in self.section_orders.values():
+                if tid in existing_order:
+                    existing_order.remove(tid)
+            section_obj = next((sec for sec in self.sections if sec["id"] == sec_id), None)
+            if tid in self.threads:
+                self.threads[tid]["section"] = dict(section_obj) if section_obj else None
+            if sec_id is not None:
+                order = self.section_orders.setdefault(sec_id, [])
+                if before_tid and before_tid in order:
+                    order.insert(order.index(before_tid), tid)
+                else:
+                    order.append(tid)
+            return {}
+        if method == "thread/list":
+            sec_id = params.get("sectionId")
+            archived_filter = params.get("archived")
+            limit = int(params.get("limit") or 50)
+            if sec_id is not None:
+                ordered_ids = list(self.section_orders.get(sec_id, []))
+            else:
+                ordered_ids = list(self.threads.keys())
+            items: list[dict[str, Any]] = []
+            for tid in ordered_ids:
+                thread_obj = self.threads.get(tid)
+                if not thread_obj:
+                    continue
+                if archived_filter is not None and bool(thread_obj.get("archived")) != bool(
+                    archived_filter
+                ):
+                    continue
+                items.append(thread_obj)
+                if len(items) >= limit:
+                    break
+            return {"data": items, "nextCursor": None}
         if method == "plugin/installed":
             return {
                 "marketplaces": [
@@ -150,8 +247,13 @@ class RouterSessionManagerTest(unittest.TestCase):
         self._tmp_dir.cleanup()
 
     def test_create_idempotent_reuse_and_pin_section(self) -> None:
-        """首次创建锁定 on-request + 附挂 MCP + 置顶分组；二次调用直接幂等复用。"""
+        """首次创建锁定 on-request + 附挂 MCP + 置顶到内置 Pinned 顶部（不建独立分区）；二次调用幂等复用且不破坏排序。"""
         fake_client = FakeRouterLifecycleClient(section_supported=True)
+        fake_client.add_thread(
+            "pinned-existing-01",
+            name="已有置顶会话",
+            section_id=BUILTIN_PINNED_SECTION_ID,
+        )
         manager = RouterSessionManager(fake_client, self.store, self.config)
 
         first = manager.ensure_router_session()
@@ -159,8 +261,22 @@ class RouterSessionManagerTest(unittest.TestCase):
         self.assertFalse(first["healed"])
         self.assertEqual(first["thread_id"], "router-inst-0001")
         self.assertTrue(first["section"]["pinned"])
+        self.assertFalse(first["section"]["already_pinned"])
+        self.assertEqual(first["section"]["section_id"], BUILTIN_PINNED_SECTION_ID)
+        self.assertEqual(first["section"]["section_name"], BUILTIN_PINNED_SECTION_NAME)
+        self.assertEqual(first["section"]["before_thread_id"], "pinned-existing-01")
         self.assertEqual(self.store.get_meta("router_thread_id"), "router-inst-0001")
-        self.assertEqual(self.store.get_meta("router_section_id"), "sec-0001")
+        self.assertEqual(
+            self.store.get_meta("router_section_id"), BUILTIN_PINNED_SECTION_ID
+        )
+        # 严格验证不再创建独立自定义分区，且新 Router 排在内置 Pinned 最顶部
+        self.assertEqual(
+            [m for m, _ in fake_client.calls if m == "threadSection/create"], []
+        )
+        self.assertEqual(
+            fake_client.section_orders[BUILTIN_PINNED_SECTION_ID],
+            ["router-inst-0001", "pinned-existing-01"],
+        )
 
         start_calls = [params for method, params in fake_client.calls if method == "thread/start"]
         self.assertEqual(len(start_calls), 1)
@@ -191,11 +307,28 @@ class RouterSessionManagerTest(unittest.TestCase):
         )
         self.assertNotIn("codex-router@personal", settings_calls[0]["disabledPluginIds"])
 
-        # 二次调用：复用原单实例，不再新建线程也不重复建分组
+        # 模拟用户手动把 Router 拖到第二个位置，二次调用应幂等复用且不覆盖用户排序
+        fake_client.section_orders[BUILTIN_PINNED_SECTION_ID] = [
+            "pinned-existing-01",
+            "router-inst-0001",
+        ]
+        move_calls_before = len(
+            [m for m, _ in fake_client.calls if m == "thread/section/move"]
+        )
         second = manager.ensure_router_session()
         self.assertFalse(second["created"])
         self.assertEqual(second["thread_id"], "router-inst-0001")
+        self.assertTrue(second["section"]["pinned"])
+        self.assertTrue(second["section"]["already_pinned"])
         self.assertEqual(len(fake_client.sections), 1)
+        self.assertEqual(
+            len([m for m, _ in fake_client.calls if m == "thread/section/move"]),
+            move_calls_before,
+        )
+        self.assertEqual(
+            fake_client.section_orders[BUILTIN_PINNED_SECTION_ID],
+            ["pinned-existing-01", "router-inst-0001"],
+        )
         self.assertEqual(
             len([method for method, _ in fake_client.calls if method == "thread/start"]),
             1,
@@ -244,13 +377,115 @@ class RouterSessionManagerTest(unittest.TestCase):
         self.assertIsNotNone(self.store.get_session("biz-session-001"))
 
     def test_section_unsupported_degrades_gracefully(self) -> None:
-        """服务端不支持 threadSection/* 时温和降级，不阻断 Router 初始化。"""
+        """服务端不支持 threadSection/* 或无内置 Pinned 时温和降级，绝不创建独立分区。"""
         fake_client = FakeRouterLifecycleClient(section_supported=False)
         manager = RouterSessionManager(fake_client, self.store, self.config)
         res = manager.ensure_router_session()
         self.assertTrue(res["created"])
         self.assertFalse(res["section"]["pinned"])
         self.assertIn("warning", res["section"])
+        self.assertEqual(
+            [m for m, _ in fake_client.calls if m == "threadSection/create"], []
+        )
+
+        # 场景 2：支持 threadSection/list 但没有内置 Pinned 分区 -> 同样温和降级、不新建分区
+        no_pinned_client = FakeRouterLifecycleClient(
+            section_supported=True, has_builtin_pinned=False
+        )
+        no_pinned_client.sections.append(
+            {"id": "user-sec-1", "name": "常用", "appearance": None}
+        )
+        no_pinned_mgr = RouterSessionManager(no_pinned_client, self.store, self.config)
+        res2 = no_pinned_mgr.ensure_router_session(force_recreate=True)
+        self.assertFalse(res2["section"]["pinned"])
+        self.assertIn("warning", res2["section"])
+        self.assertEqual(
+            [m for m, _ in no_pinned_client.calls if m == "threadSection/create"], []
+        )
+        self.assertEqual([sec["id"] for sec in no_pinned_client.sections], ["user-sec-1"])
+
+    def test_legacy_custom_section_migrated_and_deleted_only_when_empty(self) -> None:
+        """升级迁移：自动把旧独立分区中的 Router 移入内置 Pinned，仅当旧分区彻底为空时删除。"""
+        fake_client = FakeRouterLifecycleClient(section_supported=True)
+        legacy_sec_id = "01a2a2b4-7001-7072-b684-4fd662dd3bce"
+        fake_client.sections.append(
+            {"id": legacy_sec_id, "name": "Codex Router", "appearance": None}
+        )
+        fake_client.section_orders[legacy_sec_id] = []
+        fake_client.add_thread(
+            "legacy-router-01",
+            name="Codex Router",
+            cwd=str(self.config.router_cwd),
+            section_id=legacy_sec_id,
+        )
+        self.store.set_meta("router_thread_id", "legacy-router-01")
+        self.store.set_meta("router_section_id", legacy_sec_id)
+
+        manager = RouterSessionManager(fake_client, self.store, self.config)
+        migrated = manager.ensure_router_session()
+        self.assertFalse(migrated["created"])
+        self.assertTrue(migrated["section"]["pinned"])
+        self.assertEqual(migrated["section"]["section_id"], BUILTIN_PINNED_SECTION_ID)
+        self.assertEqual(migrated["section"]["cleaned_legacy_section_id"], legacy_sec_id)
+        self.assertEqual(
+            self.store.get_meta("router_section_id"), BUILTIN_PINNED_SECTION_ID
+        )
+        self.assertEqual(
+            [sec["id"] for sec in fake_client.sections], [BUILTIN_PINNED_SECTION_ID]
+        )
+
+        # 场景 2：旧分区中若仍有其他会话（含已归档会话），绝不误删旧分区
+        non_empty_sec = "legacy-sec-with-user-thread"
+        fake_client.sections.append(
+            {"id": non_empty_sec, "name": "Codex Router", "appearance": None}
+        )
+        fake_client.add_thread(
+            "archived-user-thread",
+            name="历史归档会话",
+            archived=True,
+            section_id=non_empty_sec,
+        )
+        self.store.set_meta("router_section_id", non_empty_sec)
+        res_keep = manager.ensure_router_session()
+        self.assertTrue(res_keep["section"]["pinned"])
+        self.assertNotIn("cleaned_legacy_section_id", res_keep["section"])
+        self.assertIn(non_empty_sec, [sec["id"] for sec in fake_client.sections])
+
+    def test_pin_retries_append_when_before_thread_id_rejected_and_no_pin_skips(self) -> None:
+        """顶部锚点 move 竞态失败时自动退化追加置顶；pin_section=False 跳过所有分组 RPC。"""
+        fake_client = FakeRouterLifecycleClient(
+            section_supported=True, fail_move_with_before=True
+        )
+        fake_client.add_thread(
+            "pinned-anchor-01",
+            name="已有置顶",
+            section_id=BUILTIN_PINNED_SECTION_ID,
+        )
+        manager = RouterSessionManager(fake_client, self.store, self.config)
+        res = manager.ensure_router_session()
+        self.assertTrue(res["section"]["pinned"])
+        move_calls = [
+            params for method, params in fake_client.calls if method == "thread/section/move"
+        ]
+        self.assertEqual(len(move_calls), 2)
+        self.assertEqual(move_calls[0]["beforeThreadId"], "pinned-anchor-01")
+        self.assertIsNone(move_calls[1]["beforeThreadId"])
+
+        # pin_section=False 时不调用任何 threadSection/* 或 thread/section/move
+        no_pin_client = FakeRouterLifecycleClient(section_supported=True)
+        no_pin_mgr = RouterSessionManager(no_pin_client, self.store, self.config)
+        res_no_pin = no_pin_mgr.ensure_router_session(
+            force_recreate=True, pin_section=False
+        )
+        self.assertFalse(res_no_pin["section"]["pinned"])
+        self.assertEqual(
+            [
+                m
+                for m, _ in no_pin_client.calls
+                if m.startswith("threadSection/") or m == "thread/section/move"
+            ],
+            [],
+        )
 
     def test_ensure_router_loaded_applies_pruned_config_and_settings(self) -> None:
         """常驻保活加载 Router 线程时携带瘦身 features、baseInstructions 与插件裁剪。"""
@@ -285,6 +520,25 @@ class RouterSessionManagerTest(unittest.TestCase):
             self.assertIn("?hostId=", text)
         self.assertIn("thread_url", ROUTER_DEVELOPER_INSTRUCTIONS)
         self.assertIn("?hostId=", ROUTER_DEVELOPER_INSTRUCTIONS)
+
+    def test_router_instructions_cover_cross_session_references_and_readonly_fork_shared(
+        self,
+    ) -> None:
+        """Router 持久化与热同步指令应完整覆盖跨会话汇总参考链接、单会话边界与只读 fork_shared。"""
+        from codex_router.router_session import (
+            ROUTER_BASE_INSTRUCTIONS,
+            ROUTER_DEVELOPER_INSTRUCTIONS,
+            ROUTER_WORKSPACE_AGENTS_MD,
+            build_router_hot_sync_developer_message,
+        )
+
+        hot_sync_msg = build_router_hot_sync_developer_message()
+        for text in (ROUTER_BASE_INSTRUCTIONS, ROUTER_WORKSPACE_AGENTS_MD, hot_sync_msg):
+            self.assertIn("reference_thread_ids", text)
+            self.assertIn("fork_shared", text)
+            self.assertIn('recommended_target="new_session"', text)
+        self.assertIn("referenced_sessions", ROUTER_BASE_INSTRUCTIONS)
+        self.assertIn("reference_thread_ids", ROUTER_DEVELOPER_INSTRUCTIONS)
 
     def test_ensure_router_session_persists_thread_host_id_and_injects_mcp_env(self) -> None:
         """显式配置 thread_link_host_id 时应持久化写入 router_meta 并透传给线程级 MCP env。"""

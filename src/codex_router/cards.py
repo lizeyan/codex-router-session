@@ -924,6 +924,9 @@ def render_dispatch_card_html(
     candidates_raw = list(proposal.get("candidates") or [])[:5]
     projects_raw = list(proposal.get("projects") or [])
     new_session_cfg = proposal.get("new_session") or {}
+    references_raw = list(proposal.get("reference_sessions") or [])[:8]
+    explicit_refs_raw = list(proposal.get("explicit_reference_ids") or [])
+    default_new_refs_raw = proposal.get("default_reference_ids_for_new")
     recommended_target = str(proposal.get("recommended_target") or "")
     if not recommended_target:
         recommended_target = (
@@ -1000,6 +1003,36 @@ def render_dispatch_card_html(
         str(new_session_cfg.get("recommended_title") or ""), 40
     )
     default_use_worktree = bool(new_session_cfg.get("default_use_worktree"))
+
+    normalized_references: list[dict[str, Any]] = []
+    seen_ref_ids: set[str] = set()
+    for ref in references_raw:
+        rtid = str(ref.get("thread_id") or "").strip()
+        if not rtid or rtid in seen_ref_ids:
+            continue
+        seen_ref_ids.add(rtid)
+        rstatus = str(ref.get("status") or "unknown")
+        normalized_references.append(
+            {
+                "thread_id": rtid,
+                "short_id": str(ref.get("short_id") or rtid[:8]),
+                "title": truncate_text(str(ref.get("title") or rtid[:8]), 48),
+                "status": rstatus,
+                "status_label": SESSION_STATUS_LABELS.get(rstatus, rstatus),
+                "project": str(ref.get("project") or ""),
+            }
+        )
+    normalized_explicit_refs = [
+        str(tid) for tid in explicit_refs_raw if str(tid) in seen_ref_ids
+    ]
+    if isinstance(default_new_refs_raw, list):
+        normalized_default_new_refs = [
+            str(tid) for tid in default_new_refs_raw if str(tid) in seen_ref_ids
+        ]
+    else:
+        normalized_default_new_refs = [
+            item["thread_id"] for item in normalized_references
+        ]
     initial_target_val = (
         "__new_session__"
         if recommended_target == "new_session" or not normalized_candidates
@@ -1132,6 +1165,61 @@ def render_dispatch_card_html(
     color: color-mix(in srgb, var(--card-foreground) 76%, var(--card));
     overflow-wrap: anywhere;
   }}
+  #{root_id} .crd-refs-head {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }}
+  #{root_id} .crd-refs-title {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }}
+  #{root_id} .crd-refs-label {{
+    margin: 0;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--card-foreground);
+  }}
+  #{root_id} .crd-refs-actions {{
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }}
+  #{root_id} .crd-refs-action {{
+    padding: 2px 8px;
+    font-size: 12px;
+  }}
+  #{root_id} .crd-refs-list {{
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }}
+  #{root_id} .crd-ref-item {{
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--card-foreground) 2%, var(--card));
+  }}
+  #{root_id} .crd-ref-item.is-checked {{
+    border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+    background: color-mix(in srgb, var(--primary) 6%, var(--card));
+  }}
+  #{root_id} .crd-ref-body {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    font-size: 13px;
+  }}
   #{root_id} .crd-feedback {{
     margin-top: 10px;
     padding: 8px 10px;
@@ -1239,6 +1327,9 @@ def render_dispatch_card_html(
         "initialTarget": initial_target_val,
         "candidates": normalized_candidates,
         "projects": normalized_projects,
+        "referenceSessions": normalized_references,
+        "explicitReferenceIds": normalized_explicit_refs,
+        "defaultReferenceIdsForNew": normalized_default_new_refs,
         "strategyMeta": STRATEGY_META,
         "newSession": {
             "recommendedCwd": recommended_cwd,
@@ -1262,6 +1353,11 @@ def render_dispatch_card_html(
   const cfg = JSON.parse(dataEl.textContent || "{{}}");
   const candidates = Array.isArray(cfg.candidates) ? cfg.candidates : [];
   const candMap = new Map(candidates.map((c) => [c.thread_id, c]));
+  const referenceSessions = Array.isArray(cfg.referenceSessions) ? cfg.referenceSessions : [];
+  const explicitReferenceIds = Array.isArray(cfg.explicitReferenceIds) ? cfg.explicitReferenceIds : [];
+  const defaultReferenceIdsForNew = Array.isArray(cfg.defaultReferenceIdsForNew)
+    ? cfg.defaultReferenceIdsForNew
+    : referenceSessions.map((r) => r.thread_id);
   const strategyMeta = cfg.strategyMeta || {{}};
 
   const pill = root.querySelector('[data-role="status-pill"]');
@@ -1275,6 +1371,12 @@ def render_dispatch_card_html(
   const customCwdInput = document.getElementById({json.dumps(custom_cwd_id)});
   const titleInput = document.getElementById({json.dumps(title_input_id)});
   const worktreeCheck = document.getElementById({json.dumps(worktree_check_id)});
+  const refsPanel = root.querySelector('[data-role="refs-panel"]');
+  const refsCount = root.querySelector('[data-role="refs-count"]');
+  const refsHint = root.querySelector('[data-role="refs-hint"]');
+  const refsList = root.querySelector('[data-role="refs-list"]');
+  const btnRefsAll = root.querySelector('[data-role="btn-refs-all"]');
+  const btnRefsNone = root.querySelector('[data-role="btn-refs-none"]');
   const btnConfirm = root.querySelector('[data-role="btn-confirm"]');
   const btnCancel = root.querySelector('[data-role="btn-cancel"]');
   const btnReopen = root.querySelector('[data-role="btn-reopen"]');
@@ -1285,6 +1387,7 @@ def render_dispatch_card_html(
     status: "pending",
     target: cfg.initialTarget || "__new_session__",
     strategyByTarget: {{}},
+    refsByTarget: {{}},
     projectChoice: (cfg.projects && cfg.projects.length > 0)
       ? ((cfg.newSession && cfg.newSession.recommendedCwd) || cfg.projects[0].cwd)
       : "__custom__",
@@ -1293,9 +1396,28 @@ def render_dispatch_card_html(
     useWorktree: Boolean(cfg.newSession && cfg.newSession.defaultUseWorktree),
     feedbackText: "",
   }};
+  state.refsByTarget["__new_session__"] = defaultReferenceIdsForNew.slice();
   candidates.forEach((c) => {{
     state.strategyByTarget[c.thread_id] = c.default_strategy;
+    state.refsByTarget[c.thread_id] = explicitReferenceIds.filter((id) => id !== c.thread_id);
   }});
+
+  function visibleReferencesForTarget(targetVal) {{
+    if (!referenceSessions.length) return [];
+    if (targetVal === "__new_session__") return referenceSessions;
+    return referenceSessions.filter((r) => r.thread_id !== targetVal);
+  }}
+
+  function getSelectedRefsForTarget(targetVal) {{
+    const visible = visibleReferencesForTarget(targetVal);
+    if (!visible.length) return [];
+    const allowed = new Set(visible.map((r) => r.thread_id));
+    const raw = Array.isArray(state.refsByTarget[targetVal])
+      ? state.refsByTarget[targetVal]
+      : (targetVal === "__new_session__" ? defaultReferenceIdsForNew : explicitReferenceIds);
+    const picked = new Set(raw.filter((id) => allowed.has(id)));
+    return visible.map((r) => r.thread_id).filter((id) => picked.has(id));
+  }}
 
   function normalizeState(raw) {{
     const src = raw && raw.privateContent ? raw.privateContent : raw;
@@ -1309,6 +1431,15 @@ def render_dispatch_card_html(
     }}
     if (src.strategyByTarget && typeof src.strategyByTarget === "object") {{
       next.strategyByTarget = {{ ...next.strategyByTarget, ...src.strategyByTarget }};
+    }}
+    if (src.refsByTarget && typeof src.refsByTarget === "object") {{
+      const mergedRefs = {{ ...next.refsByTarget }};
+      Object.keys(src.refsByTarget).forEach((k) => {{
+        if (Array.isArray(src.refsByTarget[k])) {{
+          mergedRefs[k] = src.refsByTarget[k].filter((id) => typeof id === "string");
+        }}
+      }});
+      next.refsByTarget = mergedRefs;
     }}
     if (typeof src.projectChoice === "string") next.projectChoice = src.projectChoice;
     if (typeof src.customCwd === "string") next.customCwd = src.customCwd;
@@ -1412,6 +1543,71 @@ def render_dispatch_card_html(
       }}
     }}
 
+    if (refsPanel && refsList) {{
+      const visibleRefs = visibleReferencesForTarget(state.target);
+      if (!visibleRefs.length) {{
+        refsPanel.hidden = true;
+        refsList.textContent = "";
+      }} else {{
+        refsPanel.hidden = false;
+        const selectedIds = getSelectedRefsForTarget(state.target);
+        const selectedSet = new Set(selectedIds);
+        if (refsCount) {{
+          refsCount.textContent = "已选 " + selectedIds.length + "/" + visibleRefs.length;
+        }}
+        if (refsHint) {{
+          refsHint.textContent = isNew
+            ? "新建会话将自动附带已勾选参考会话的可点击链接，并静默提供工作目录与原始日志路径；点击「清空」可彻底另起炉灶。"
+            : "可选：勾选后会把以下相关会话的可点击链接一并附带进本次派发指令（已自动排除当前目标会话自身）。";
+        }}
+        if (btnRefsAll) {{
+          btnRefsAll.hidden = isLocked;
+          btnRefsAll.disabled = isLocked || selectedIds.length === visibleRefs.length;
+        }}
+        if (btnRefsNone) {{
+          btnRefsNone.hidden = isLocked;
+          btnRefsNone.disabled = isLocked || selectedIds.length === 0;
+        }}
+        refsList.textContent = "";
+        visibleRefs.forEach((ref) => {{
+          const checked = selectedSet.has(ref.thread_id);
+          const row = document.createElement("label");
+          row.className = "crd-ref-item cursor-interaction" + (checked ? " is-checked" : "");
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.className = "form-check-input";
+          cb.dataset.refId = ref.thread_id;
+          cb.checked = checked;
+          cb.disabled = isLocked;
+          const body = document.createElement("span");
+          body.className = "crd-ref-body";
+          const titleSpan = document.createElement("span");
+          titleSpan.className = "crd-option-title";
+          titleSpan.textContent = ref.title;
+          body.appendChild(titleSpan);
+          const codeSpan = document.createElement("span");
+          codeSpan.className = "crd-code";
+          codeSpan.textContent = ref.short_id;
+          body.appendChild(codeSpan);
+          if (ref.status_label) {{
+            const stBadge = document.createElement("span");
+            stBadge.className = "viz-badge";
+            stBadge.textContent = ref.status_label;
+            body.appendChild(stBadge);
+          }}
+          if (ref.project) {{
+            const projBadge = document.createElement("span");
+            projBadge.className = "viz-badge";
+            projBadge.textContent = ref.project;
+            body.appendChild(projBadge);
+          }}
+          row.appendChild(cb);
+          row.appendChild(body);
+          refsList.appendChild(row);
+        }});
+      }}
+    }}
+
     if (btnConfirm) {{
       btnConfirm.hidden = isLocked;
       btnConfirm.disabled = isLocked;
@@ -1465,8 +1661,39 @@ def render_dispatch_card_html(
     }} else if (el === worktreeCheck) {{
       state.useWorktree = Boolean(el.checked);
       persist();
+    }} else if (el.type === "checkbox" && el.dataset && el.dataset.refId) {{
+      const rid = el.dataset.refId;
+      const cur = new Set(getSelectedRefsForTarget(state.target));
+      if (el.checked) {{
+        cur.add(rid);
+      }} else {{
+        cur.delete(rid);
+      }}
+      state.refsByTarget[state.target] = visibleReferencesForTarget(state.target)
+        .map((r) => r.thread_id)
+        .filter((id) => cur.has(id));
+      render();
+      persist();
     }}
   }});
+
+  if (btnRefsAll) {{
+    btnRefsAll.addEventListener("click", () => {{
+      if (state.status !== "pending") return;
+      state.refsByTarget[state.target] = visibleReferencesForTarget(state.target).map((r) => r.thread_id);
+      render();
+      persist();
+    }});
+  }}
+
+  if (btnRefsNone) {{
+    btnRefsNone.addEventListener("click", () => {{
+      if (state.status !== "pending") return;
+      state.refsByTarget[state.target] = [];
+      render();
+      persist();
+    }});
+  }}
 
   if (customCwdInput) {{
     customCwdInput.addEventListener("input", () => {{
@@ -1513,6 +1740,14 @@ def render_dispatch_card_html(
       if (state.status !== "pending") return;
       setError("");
       const isNew = state.target === "__new_session__";
+      const visibleRefs = visibleReferencesForTarget(state.target);
+      const selectedRefs = getSelectedRefsForTarget(state.target);
+      const refsHeaderPart = visibleRefs.length > 0
+        ? " reference_thread_ids=" + JSON.stringify(selectedRefs)
+        : "";
+      const refsCallPart = visibleRefs.length > 0
+        ? ", reference_thread_ids=" + JSON.stringify(selectedRefs)
+        : "";
       let followUpPrompt = "";
       let followUpTitle = "";
 
@@ -1536,10 +1771,12 @@ def render_dispatch_card_html(
           " strategy=create_new cwd=" + JSON.stringify(effectiveCwd) +
           " use_worktree=" + worktreeFlag +
           (cleanTitle ? " name=" + JSON.stringify(cleanTitle) : "") +
+          refsHeaderPart +
           "\\n请立即调用 session_dispatch(confirmation_token=" + JSON.stringify(cfg.token) +
           ', chosen_strategy="create_new", cwd=' + JSON.stringify(effectiveCwd) +
           ", use_worktree=" + worktreeFlag +
           (cleanTitle ? ", name=" + JSON.stringify(cleanTitle) : "") +
+          refsCallPart +
           ") 执行新建并派发。";
       }} else {{
         const cand = candMap.get(state.target);
@@ -1553,9 +1790,11 @@ def render_dispatch_card_html(
           "[Router派发确认] token=" + cfg.token +
           " target_thread_id=" + cand.thread_id +
           " strategy=" + chosenStrategy +
+          refsHeaderPart +
           "\\n请立即调用 session_dispatch(confirmation_token=" + JSON.stringify(cfg.token) +
           ", thread_id=" + JSON.stringify(cand.thread_id) +
           ", chosen_strategy=" + JSON.stringify(chosenStrategy) +
+          refsCallPart +
           ") 完成派发。";
       }}
 
@@ -1654,6 +1893,20 @@ def render_dispatch_card_html(
         f'          <input type="checkbox" class="form-check-input" id="{worktree_check_id}"{" checked" if default_use_worktree else ""}>\n'
         f'          <span class="form-check-label">创建独立 Git Worktree 隔离目录</span>\n'
         f"        </label>\n"
+        f"      </div>\n"
+        f'      <div class="crd-panel" data-role="refs-panel" hidden>\n'
+        f'        <div class="crd-refs-head">\n'
+        f'          <div class="crd-refs-title">\n'
+        f'            <span class="crd-refs-label">附带参考会话链接</span>\n'
+        f'            <span class="viz-badge" data-role="refs-count">已选 0/0</span>\n'
+        f"          </div>\n"
+        f'          <div class="crd-refs-actions">\n'
+        f'            <button type="button" class="btn btn-ghost crd-refs-action" data-role="btn-refs-all">全选</button>\n'
+        f'            <button type="button" class="btn btn-ghost crd-refs-action" data-role="btn-refs-none">清空</button>\n'
+        f"          </div>\n"
+        f"        </div>\n"
+        f'        <div class="crd-hint" data-role="refs-hint"></div>\n'
+        f'        <div class="crd-refs-list" data-role="refs-list"></div>\n'
         f"      </div>\n"
         f'      <div class="text-destructive text-small" data-role="error-box" role="alert" hidden></div>\n'
         f"    </div>\n"

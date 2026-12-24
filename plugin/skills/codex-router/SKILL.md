@@ -17,14 +17,16 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 
 ## 2. 跨会话任务派发与统一交互确认卡片（空闲与忙态统一生效）
 
-- 派发前先通过 `sessions_list` 检索候选会话与 `projects_summary`。无论命中 1 个会话、存在多个候选会话、还是更适合新建会话，**统一先调用 `session_dispatch`**（可同时传入 `thread_id`、`candidate_thread_ids`、`recommended_target`（会话 ID 或 `"new_session"`）、`recommended_mode`、`fork_worktree`、`reason`、`recommended_cwd`、`recommended_title`）生成统一交互派发确认卡片：
+- 派发前先通过 `sessions_list` 检索候选会话与 `projects_summary`。无论命中 1 个会话、存在多个候选会话、还是更适合新建会话，**统一先调用 `session_dispatch`**（可同时传入 `thread_id`、`candidate_thread_ids`、`reference_thread_ids`、`recommended_target`（会话 ID 或 `"new_session"`）、`recommended_mode`、`fork_worktree`、`reason`、`recommended_cwd`、`recommended_title`）生成统一交互派发确认卡片，并**精准研判目标与策略**：
+  - **跨会话综合 / 对比 / 另起独立任务**：任务需综合 ≥2 个并行会话产出/证据（如汇总多条监控会话结果），或基于既有会话开启独立新交付物 → 推荐 `recommended_target="new_session"`，并仅将**真正直接相关**的上游会话传入 `reference_thread_ids`（严禁混入无关同项目会话）
+  - **单会话延续**：明显属于某 1 个会话的直接延续、追问、纠偏或续改同一 PR/Bug → 仍推荐该单一会话（不盲目新建，也不胡乱附带无关会话）
   - 新任务修改/纠偏正在做的事 → 推荐 `steer`
+  - 新任务是只读调研/排查/日志分析/汇总（不改仓库代码）→ 推荐 `fork` + `fork_worktree: false`（`fork_shared`，避免滥建 Worktree）
   - 新任务是独立改代码且不依赖原会话未提交改动 → 推荐 `fork` + `fork_worktree: true`（提示不包含原会话未提交改动）
-  - 新任务是只读调研/排查 → 推荐 `fork` + `fork_worktree: false`
   - 新任务明确依赖当前未提交改动落盘后再做 → 推荐 `queue`
   - 原任务已跑偏或作废 → 推荐 `interrupt`
-- **统一非阻塞交互卡片（首选，正文不重复）**：当 `session_dispatch` 返回 `status: "confirmation_required"` 且包含 `card_reference` 时，仅输出 **1 句简短引导**（推荐已有会话时可附 1 个可点击链接，严禁在正文重复展开候选列表、策略说明或待派发指令），并在回复末尾另起独立一行**一字不差原样输出 `card_reference`**（绝不放进代码块/反引号，也不再叠加调用 `request_user_input`）。
-- **确认后执行**：收到卡片点击回传的 `[Router派发确认] token=cfm_...` 或用户纯文本回复后，立即携 `confirmation_token` 与选定参数（已有会话传 `thread_id` + `chosen_strategy`；新建会话传 `chosen_strategy: "create_new"` + `cwd` + `name` + `use_worktree`）再次调用 `session_dispatch` 完成派发并回传完整任务凭证（含可点击链接、项目 `project` 与工作目录 `cwd`）。
+- **统一非阻塞交互卡片（首选，正文不重复）**：当 `session_dispatch` 返回 `status: "confirmation_required"` 且包含 `card_reference` 时，仅输出 **1 句简短引导**（推荐已有会话时可附 1 个可点击链接，严禁在正文重复展开候选列表、参考会话清单、策略说明或待派发指令），并在回复末尾另起独立一行**一字不差原样输出 `card_reference`**（绝不放进代码块/反引号，也不再叠加调用 `request_user_input`）。
+- **确认后执行**：收到卡片点击回传的 `[Router派发确认] token=cfm_...` 或用户纯文本回复后，立即携 `confirmation_token` 与选定参数（已有会话传 `thread_id` + `chosen_strategy`；新建会话传 `chosen_strategy: "create_new"` + `cwd` + `name` + `use_worktree`；若含 `reference_thread_ids` 含空数组 `[]` 须原样透传）再次调用 `session_dispatch` 完成派发并回传完整任务凭证（含可点击链接、项目 `project`、工作目录 `cwd` 与已附带的 `referenced_sessions` 参考会话链接）。
 - 仅当未返回 `card_reference` 时，降级调用 `request_user_input`（2~3 个按钮，推荐项放第 1 项并附 ` (Recommended)`）或简洁编号文本确认；绝不提示用户关闭「完全访问」或切回按需审批。
 
 ## 3. 新建会话自动标题规范（`session_create`）

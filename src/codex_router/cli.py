@@ -235,7 +235,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--name",
         type=str,
         default="Codex Router",
-        help="Router 会话与置顶分组展示名（默认 Codex Router）",
+        help="Router 会话展示名（默认 Codex Router）",
     )
     install_cmd.add_argument(
         "--config-only",
@@ -250,7 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
     install_cmd.add_argument(
         "--no-pin",
         action="store_true",
-        help="跳过创建/移入独立侧边栏分组（threadSection）",
+        help="跳过自动置顶到侧边栏内置「置顶（Pinned）」区域",
     )
     install_cmd.add_argument(
         "--force-recreate",
@@ -282,7 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
     init_cmd.add_argument(
         "--no-pin",
         action="store_true",
-        help="跳过创建/移入独立侧边栏分组（threadSection）",
+        help="跳过自动置顶到侧边栏内置「置顶（Pinned）」区域",
     )
     init_cmd.add_argument(
         "--no-attach-mcp",
@@ -310,7 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--name",
         type=str,
         default="Codex Router",
-        help="Router 会话与置顶分组展示名（默认 Codex Router）",
+        help="Router 会话展示名（默认 Codex Router）",
     )
     init_cmd.add_argument(
         "--json",
@@ -496,6 +496,24 @@ def _render_setup_guide(config: RouterConfig, section: str) -> str:
     return "\n\n".join(blocks)
 
 
+def _format_pin_label(section_info: Optional[dict[str, Any]], *, no_pin: bool) -> str:
+    """格式化 CLI 展示的侧边栏置顶状态文案。"""
+    info = section_info or {}
+    if info.get("pinned"):
+        section_name = info.get("section_name") or "Pinned"
+        base = (
+            f"已在侧边栏置顶区（{section_name}）"
+            if info.get("already_pinned")
+            else f"已自动置顶到侧边栏（{section_name}）"
+        )
+        if info.get("cleaned_legacy_section_id"):
+            base += "，并已清理旧空分区"
+        return base
+    if no_pin:
+        return "已跳过置顶（--no-pin）"
+    return "未置顶（未检测到内置 Pinned 置顶区或暂不支持）"
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """解析参数并分发到对应子命令。"""
     parser = build_parser()
@@ -610,7 +628,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "install":
         config.router_session_name = args.name
-        config.router_section_name = args.name
         router_cwd = (args.cwd or config.router_cwd).expanduser()
         config.router_cwd = router_cwd
         store = RouterStore(config.db_path)
@@ -696,10 +713,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if router_res.get("healed")
                     else ("已创建" if router_res.get("created") else "已复用现有单实例")
                 )
-                pin_label = (
-                    f"已置顶到分组「{router_res['section']['section_name']}」"
-                    if (router_res.get("section") or {}).get("pinned")
-                    else "未置顶分组（仅按名称展示）"
+                pin_label = _format_pin_label(
+                    router_res.get("section"), no_pin=bool(args.no_pin)
                 )
                 print(
                     f"Codex Router {state_label}：{router_res['name']} ({router_res['short_id']}) | "
@@ -709,7 +724,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "init-router":
         config.router_session_name = args.name
-        config.router_section_name = args.name
         router_cwd = (args.cwd or config.router_cwd).expanduser()
         config.router_cwd = router_cwd
         store = RouterStore(config.db_path)
@@ -760,10 +774,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if result.get("healed")
                 else ("已创建" if result.get("created") else "已复用现有单实例")
             )
-            pin_label = (
-                f"已置顶到分组「{result['section']['section_name']}」"
-                if (result.get("section") or {}).get("pinned")
-                else "未置顶分组（仅按名称展示）"
+            pin_label = _format_pin_label(
+                result.get("section"), no_pin=bool(args.no_pin)
             )
             print(
                 f"Codex Router {state_label}：{result['name']} ({result['short_id']}) | "

@@ -12,7 +12,11 @@ from codex_router.app_server import RpcError
 from codex_router.config import RouterConfig
 from codex_router.daemon import RouterDaemon
 from codex_router.pusher import ProactivePusher, format_push_user_line
-from codex_router.router_session import RouterSessionManager
+from codex_router.router_session import (
+    BUILTIN_PINNED_SECTION_ID,
+    BUILTIN_PINNED_SECTION_NAME,
+    RouterSessionManager,
+)
 from codex_router.store import RouterStore
 
 
@@ -70,7 +74,18 @@ class FakePushClient:
         if method in ("thread/name/set", "thread/section/move"):
             return {}
         if method == "threadSection/list":
-            return {"data": [{"id": "sec-1", "name": "Codex Router"}], "nextCursor": None}
+            return {
+                "data": [
+                    {
+                        "id": BUILTIN_PINNED_SECTION_ID,
+                        "name": BUILTIN_PINNED_SECTION_NAME,
+                        "appearance": None,
+                    }
+                ],
+                "nextCursor": None,
+            }
+        if method == "thread/list":
+            return {"data": [], "nextCursor": None}
         if method == "plugin/installed":
             return {
                 "marketplaces": [

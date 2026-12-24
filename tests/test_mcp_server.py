@@ -33,6 +33,7 @@ class FakeAppClient:
                     "id": params["threadId"],
                     "name": "主工作会话",
                     "cwd": self.target_cwd,
+                    "path": f"/tmp/rollouts/{params['threadId']}.jsonl",
                     "status": {"type": self.target_status, "activeFlags": []},
                 }
             }
@@ -73,6 +74,8 @@ class FakeAppClient:
             return {}
         if method == "thread/resume":
             return {"thread": {"id": params["threadId"]}}
+        if method == "thread/inject_items":
+            return {}
         if method == "thread/list":
             return {
                 "data": [
@@ -471,6 +474,62 @@ class RouterMcpServerTest(unittest.TestCase):
         )
         self.assertTrue(res["options"][0]["recommended"])
         self.assertFalse(res["options"][1]["recommended"])
+
+    def test_auto_busy_readonly_prefers_fork_shared_and_session_create_references(
+        self,
+    ) -> None:
+        """忙态自动研判且标记只读（fork_worktree=False）时优先 fork_shared；直接 session_create 支持附带参考会话链接。"""
+        fake_app = FakeAppClient(target_status="active", target_cwd=str(self.repo_dir))
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+        # 1. recommended_mode="auto" + fork_worktree=False 在 Git 仓库下应选 fork_shared 而非 fork_worktree
+        res = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "target-busy-0001",
+                "prompt": "只读汇总当前会话排查出的日志结论",
+                "recommended_mode": "auto",
+                "fork_worktree": False,
+            },
+        )
+        self.assertEqual(res["status"], "confirmation_required")
+        self.assertEqual(res["default_strategy"], "fork_shared")
+
+        # 2. 直接 session_create 支持通过短前缀附带参考会话链接与隐形 developer 位置索引
+        fake_app.calls.clear()
+        created = server.dispatch_tool(
+            "session_create",
+            {
+                "cwd": str(self.repo_dir),
+                "prompt": "汇总上游监控结果并产出结论",
+                "name": "汇总上游监控结果",
+                "reference_thread_ids": ["target-busy"],
+            },
+        )
+        self.assertEqual(created["status"], "created")
+        self.assertTrue(created["reference_context_injected"])
+        self.assertEqual(
+            [r["thread_id"] for r in created["referenced_sessions"]],
+            ["target-busy-0001"],
+        )
+        methods = [m for m, _ in fake_app.calls]
+        self.assertIn("thread/inject_items", methods)
+        self.assertLess(methods.index("thread/inject_items"), methods.index("turn/start"))
+        inject_text = next(p for m, p in fake_app.calls if m == "thread/inject_items")[
+            "items"
+        ][0]["content"][0]["text"]
+        self.assertIn("/tmp/rollouts/target-busy-0001.jsonl", inject_text)
+        start_prompt = next(p for m, p in fake_app.calls if m == "turn/start")[
+            "input"
+        ][0]["text"]
+        self.assertIn(
+            "[主工作会话](codex://threads/target-busy-0001)",
+            start_prompt,
+        )
 
     def test_idle_dispatch_target_became_busy_reprompts_instead_of_overwriting(self) -> None:
         """用户确认等待期间若空闲目标突变为 active，拒绝盲目 direct_turn_start 并改发忙态确认。"""

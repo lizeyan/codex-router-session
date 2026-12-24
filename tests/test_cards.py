@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from codex_router.app_server import RpcError
 from codex_router.cards import (
     VISUALIZE_REF_END,
     VISUALIZE_REF_START,
@@ -60,9 +61,15 @@ def _init_git_repo(repo_dir: Path) -> None:
 class _FakeMultiTargetAppClient:
     """支持多候选会话读取、分叉、续跑与新建会话的轻量 Mock app-server 客户端。"""
 
-    def __init__(self, threads: dict[str, dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        threads: dict[str, dict[str, Any]],
+        *,
+        fail_inject_items: bool = False,
+    ) -> None:
         self.is_connected = True
         self.threads = threads
+        self.fail_inject_items = fail_inject_items
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._seq = 0
 
@@ -78,6 +85,7 @@ class _FakeMultiTargetAppClient:
                     "id": tid,
                     "name": info["name"],
                     "cwd": info["cwd"],
+                    "path": info.get("path", ""),
                     "archived": False,
                     "status": {"type": info["status"], "activeFlags": []},
                     "createdAt": info.get("created_at", 1766280000),
@@ -137,6 +145,11 @@ class _FakeMultiTargetAppClient:
         if method == "thread/settings/update":
             return {}
         if method == "thread/inject_items":
+            if self.fail_inject_items:
+                raise RpcError(
+                    "thread/inject_items",
+                    {"code": -32601, "message": "Method not found"},
+                )
             return {}
         raise AssertionError(f"Unexpected RPC: {method} {params}")
 
@@ -724,6 +737,263 @@ class InteractiveCardsTest(unittest.TestCase):
             race_turn2["confirmation_token"], race_turn1["confirmation_token"]
         )
         self._assert_visualize_check_passes(Path(race_turn2["card_path"]))
+
+    def test_dispatch_card_cross_session_references_synthesis_exclusion_and_injection(
+        self,
+    ) -> None:
+        """多会话汇总新建自动附带参考链接与 rollout 位置索引、排除无关填充，支持清空/自排除/去重与注入降级。"""
+        now = time.time()
+        self.store.set_meta("thread_link_host_id", "remote-ssh-discovered:devbox")
+
+        # 写入 3 个相关监控会话（含 1 个带 XSS 特殊字符的标题）和 1 个无关同窗口近期会话
+        sessions_spec = [
+            (
+                "mon-0001-aaaa-1111",
+                "监控发布批次 A",
+                "active",
+                str(self.repo_a),
+                "/home/dev/.codex/sessions/2026/12/24/rollout-mon-0001.jsonl",
+                "监控批次 A 误报率",
+                "已采集 20 条样本",
+            ),
+            (
+                "mon-0002-bbbb-2222",
+                '监控批次 B <img src=x onerror="alert(1)">',
+                "idle",
+                str(self.repo_a),
+                "/home/dev/.codex/sessions/2026/12/24/rollout-mon-0002.jsonl",
+                "监控批次 B 漏报情况",
+                "已确认 2 例漏报",
+            ),
+            (
+                "mon-0003-cccc-3333",
+                "监控发布批次 C",
+                "idle",
+                str(self.repo_a),
+                "/home/dev/.codex/sessions/2026/12/24/rollout-mon-0003.jsonl",
+                "监控批次 C 告警噪声",
+                "基线对比已完成",
+            ),
+            (
+                "unrelated-9999-zzzz",
+                "无关前端样式调整",
+                "idle",
+                str(self.repo_b),
+                "/home/dev/.codex/sessions/2026/12/24/rollout-unrelated.jsonl",
+                "调整导航栏配色",
+                "已提 PR",
+            ),
+        ]
+        fake_threads: dict[str, dict[str, Any]] = {}
+        for idx, (tid, title, status, cwd_val, rollout_path, mission, progress) in enumerate(
+            sessions_spec
+        ):
+            self.store.upsert_session_facts(
+                thread_id=tid,
+                parent_thread_id=None,
+                name=title,
+                preview=title,
+                cwd=cwd_val,
+                git_branch="main",
+                source_kind="vscode",
+                status=status,
+                active_flags=[],
+                active_turn_id="turn-mon-live-1" if status == "active" else None,
+                has_unread=False,
+                last_activity_at=int(now) - idx * 5,
+                consecutive_fails=0,
+                last_seen_item_id=f"item-{idx}",
+                facts={},
+            )
+            self.store.save_session_summary(
+                tid,
+                mission=mission,
+                progress_short=progress,
+                progress_detail="二手摘要细节不应直接灌入 developer 注入",
+                blocker_or_risk="无",
+                next_step="等待汇总",
+                glossary={},
+            )
+            fake_threads[tid] = {
+                "name": title,
+                "cwd": cwd_val,
+                "path": rollout_path,
+                "status": status,
+                "active_turn_id": "turn-mon-live-1",
+            }
+
+        fake_app = _FakeMultiTargetAppClient(fake_threads)
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_app,
+            worktree_root=self.worktree_root,
+        )
+
+        # 场景 1：跨 3 个监控会话综合汇总 -> 推荐新建会话 + 严格仅保留 3 个参考会话（排除 supplement_recent 无关会话）
+        synth_prompt = "基于三个发布监控会话，汇总本次发布后的误报与漏报效果"
+        turn1 = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "prompt": synth_prompt,
+                "recommended_target": "new_session",
+                "reference_thread_ids": [
+                    "mon-0001",
+                    "mon-0002-bbbb-2222",
+                    "mon-0003-cccc-3333",
+                ],
+                "recommended_title": "汇总发布误报漏报效果",
+            },
+        )
+        self.assertEqual(turn1["status"], "confirmation_required")
+        self.assertEqual(turn1["recommended_target"], "new_session")
+        self.assertEqual(turn1["default_strategy"], "create_new")
+        self.assertEqual(
+            [item["thread_id"] for item in turn1["reference_sessions"]],
+            ["mon-0001-aaaa-1111", "mon-0002-bbbb-2222", "mon-0003-cccc-3333"],
+        )
+        self.assertEqual(
+            turn1["default_reference_ids_for_new"],
+            ["mon-0001-aaaa-1111", "mon-0002-bbbb-2222", "mon-0003-cccc-3333"],
+        )
+        # 无关近期会话可能出现在候选填充列表里，但绝不能混入 reference_sessions
+        cand_ids = [c["thread_id"] for c in turn1["candidates"]]
+        self.assertIn("unrelated-9999-zzzz", cand_ids)
+        self.assertNotIn("unrelated-9999-zzzz", turn1["default_reference_ids_for_new"])
+
+        card_path = Path(turn1["card_path"])
+        card_html = card_path.read_text(encoding="utf-8")
+        self.assertIn('data-role="refs-panel"', card_html)
+        self.assertIn("defaultReferenceIdsForNew", card_html)
+        self.assertNotIn('<img src=x onerror="alert(1)">', card_html)
+        self._assert_visualize_check_passes(card_path)
+
+        # Turn 2：确认新建并附带全部 3 个参考会话 -> 校验 Markdown 链接、developer 注入顺序与无二手摘要
+        fake_app.calls.clear()
+        turn2 = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "confirmation_token": turn1["confirmation_token"],
+                "chosen_strategy": "create_new",
+                "cwd": str(self.repo_a),
+                "name": "汇总发布误报漏报效果",
+                "use_worktree": False,
+                "reference_thread_ids": [
+                    "mon-0001-aaaa-1111",
+                    "mon-0002-bbbb-2222",
+                    "mon-0003-cccc-3333",
+                ],
+            },
+        )
+        self.assertEqual(turn2["status"], "created")
+        self.assertTrue(turn2["reference_context_injected"])
+        self.assertEqual(len(turn2["referenced_sessions"]), 3)
+        methods = [m for m, _ in fake_app.calls]
+        self.assertIn("thread/inject_items", methods)
+        self.assertLess(methods.index("thread/inject_items"), methods.index("turn/start"))
+
+        inject_params = next(p for m, p in fake_app.calls if m == "thread/inject_items")
+        self.assertEqual(inject_params["threadId"], turn2["thread_id"])
+        self.assertEqual(inject_params["items"][0]["role"], "developer")
+        dev_text = inject_params["items"][0]["content"][0]["text"]
+        self.assertIn("rollout-mon-0001.jsonl", dev_text)
+        self.assertIn("rollout-mon-0002.jsonl", dev_text)
+        self.assertIn("rollout-mon-0003.jsonl", dev_text)
+        self.assertIn(str(self.repo_a), dev_text)
+        self.assertNotIn("二手摘要细节不应直接灌入", dev_text)
+
+        start_params = next(p for m, p in fake_app.calls if m == "turn/start")
+        sent_prompt = start_params["input"][0]["text"]
+        self.assertIn("参考会话：", sent_prompt)
+        for tid in ("mon-0001-aaaa-1111", "mon-0002-bbbb-2222", "mon-0003-cccc-3333"):
+            self.assertIn(
+                f"codex://threads/{tid}?hostId=remote-ssh-discovered%3Adevbox",
+                sent_prompt,
+            )
+
+        # 场景 2：用户在卡片点「清空」传 reference_thread_ids=[] -> 彻底另起炉灶，不附链接、不注入
+        clear_t1 = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "prompt": "完全独立的新调研任务",
+                "recommended_target": "new_session",
+                "reference_thread_ids": ["mon-0001-aaaa-1111"],
+            },
+        )
+        fake_app.calls.clear()
+        clear_t2 = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "confirmation_token": clear_t1["confirmation_token"],
+                "chosen_strategy": "create_new",
+                "cwd": str(self.repo_a),
+                "reference_thread_ids": [],
+            },
+        )
+        self.assertEqual(clear_t2["status"], "created")
+        self.assertNotIn("referenced_sessions", clear_t2)
+        self.assertFalse(any(m == "thread/inject_items" for m, _ in fake_app.calls))
+        clear_prompt = next(p for m, p in fake_app.calls if m == "turn/start")["input"][0]["text"]
+        self.assertEqual(clear_prompt, "完全独立的新调研任务")
+
+        # 场景 3（选项 A）：单会话 Turn 1 手动切到 create_new 且 Turn 2 未传 reference_thread_ids -> 自动继承默认参考会话
+        switch_t1 = server.dispatch_tool(
+            "session_dispatch",
+            {"thread_id": "mon-0001-aaaa-1111", "prompt": "另开一个独立复盘会话"},
+        )
+        self.assertEqual(
+            switch_t1["default_reference_ids_for_new"], ["mon-0001-aaaa-1111"]
+        )
+        fake_app.calls.clear()
+        switch_t2 = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "confirmation_token": switch_t1["confirmation_token"],
+                "chosen_strategy": "create_new",
+                "cwd": str(self.repo_a),
+            },
+        )
+        self.assertEqual(switch_t2["status"], "created")
+        self.assertEqual(
+            [r["thread_id"] for r in switch_t2["referenced_sessions"]],
+            ["mon-0001-aaaa-1111"],
+        )
+        self.assertTrue(switch_t2["reference_context_injected"])
+
+        # 场景 4：派往已有会话时自动排除自身、正文已有同 thread_id 自动去重、且 thread/inject_items 失败温和降级
+        fake_app.fail_inject_items = True
+        existing_prompt = "对比 mon-0002-bbbb-2222 与另外一批次的误报差异"
+        exist_t1 = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "mon-0003-cccc-3333",
+                "prompt": existing_prompt,
+                "reference_thread_ids": [
+                    "mon-0003-cccc-3333",
+                    "mon-0002-bbbb-2222",
+                    "mon-0001-aaaa-1111",
+                ],
+            },
+        )
+        fake_app.calls.clear()
+        exist_t2 = server.dispatch_tool(
+            "session_dispatch",
+            {
+                "confirmation_token": exist_t1["confirmation_token"],
+                "thread_id": "mon-0003-cccc-3333",
+                "chosen_strategy": "direct_turn_start",
+            },
+        )
+        self.assertEqual(exist_t2["status"], "dispatched")
+        self.assertFalse(exist_t2["reference_context_injected"])
+        self.assertEqual(
+            [r["thread_id"] for r in exist_t2["referenced_sessions"]],
+            ["mon-0002-bbbb-2222", "mon-0001-aaaa-1111"],
+        )
+        exist_sent = next(p for m, p in fake_app.calls if m == "turn/start")["input"][0]["text"]
+        self.assertEqual(exist_sent.count("mon-0002-bbbb-2222"), 1)
+        self.assertIn("codex://threads/mon-0001-aaaa-1111", exist_sent)
+        self.assertNotIn("codex://threads/mon-0003-cccc-3333", exist_sent)
 
     def test_cli_no_cards_flag_and_mcp_env_propagation(self) -> None:
         """验证 CLI --no-cards 开关与线程级 MCP env 透传 CODEX_ROUTER_ENABLE_CARDS=0。"""

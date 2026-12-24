@@ -953,19 +953,19 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D4 · 忙态派发策略</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">目标 session 正忙时不盲目排队，由 Router 自动研判新任务与当前/排队任务的关系，在 <code>steer</code> / <code>fork</code> / <code>interrupt</code> / <code>queue</code> 中给出推荐，并以「需用户确认的 Action」交由用户决定。</div>
+            <div class="d-val">目标 session 正忙时不盲目排队，由 Router 自动研判新任务与当前/排队任务的关系，在 <code>steer</code> / <code>fork</code> / <code>interrupt</code> / <code>queue</code> 中给出推荐（只读调研/汇总类忙态优先 <code>fork_shared</code> 而非 <code>fork_worktree</code>）；当诉求需综合/对比 ≥2 个并行会话或基于既有会话另起独立交付物时，推荐 <code>new_session</code> 并携带直接相关的 <code>reference_thread_ids</code>，均交由用户确认。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D5 · 忙态 Fork 工作区隔离</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">只读/调研类任务可共享原 <code>cwd</code> 直接 <code>thread/fork</code>；涉及改代码默认建独立 Git worktree 后 fork（并声明不含未提交改动）；依赖未提交改动时改推荐 <code>steer</code> 或 <code>queue</code>。</div>
+            <div class="d-val">只读调研/汇总类任务优先共享原 <code>cwd</code> 直接 <code>thread/fork</code>（<code>fork_shared</code>）；涉及改代码默认建独立 Git worktree 后 fork（并声明不含未提交改动）；依赖未提交改动时改推荐 <code>steer</code> 或 <code>queue</code>。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D6 · 交互确认承载形态</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">采用<strong>三层渐进式交互确认体系（v1.7 升级）</strong>：① <strong>首选「原生非阻塞交互式派发卡片」</strong>（基于 Codex Desktop <code>visualize</code> 沙盒 HTML 片段 + <code>window.openai.sendFollowUpMessage</code>），突破 3 按钮上限，一卡容纳 Top 5 候选会话进展、单会话执行策略切换与「同卡新建会话（项目目录 + 自定义路径 + worktree 开关 + 标题编辑）」，原文与单次令牌存于 SQLite <code>dispatch_proposals</code>；② 启用 <code>--no-cards</code> 或非卡片模式时，回退至单字段 MCP Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮卡片（兼容 Desktop「完全访问」）；③ 无卡片环境统一降级为简洁文本编号确认 + 可点击 <code>codex://threads/...</code> 深链。</div>
+            <div class="d-val">采用<strong>三层渐进式交互确认体系（v1.7–v1.8 升级）</strong>：① <strong>首选「原生非阻塞交互式派发卡片」</strong>（基于 Codex Desktop <code>visualize</code> 沙盒 HTML 片段 + <code>window.openai.sendFollowUpMessage</code>），突破 3 按钮上限，一卡容纳 Top 5 候选会话进展、单会话执行策略切换、「同卡新建会话（项目目录 + 自定义路径 + worktree 开关 + 标题编辑）」以及可勾选「附带参考会话链接」面板（支持全选/清空，严格排除补位会话），原文与单次令牌存于 SQLite <code>dispatch_proposals</code>；② 启用 <code>--no-cards</code> 或非卡片模式时，回退至单字段 MCP Elicitation + 同回合 Default Mode <code>request_user_input</code> 3 按钮卡片（兼容 Desktop「完全访问」）；③ 无卡片环境统一降级为简洁文本编号确认 + 可点击 <code>codex://threads/...</code> 深链。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D7 · 写操作确认与 V1 审批边界</span><span class="badge ok">已确认</span></div>
-            <div class="d-val"><strong>全量派发与同卡新建确认（v1.3–v1.7 升级）</strong>：向任何已有会话或新建会话执行 <code>session_dispatch</code> 前（无论 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>），均先生成带单次防重放令牌的统一确认卡片并做双向 TOCTOU 实时校验（闲转忙自动重弹忙态卡片）；用户可在同一卡片内切换候选目标、修改策略或直接选择目标项目 <code>cwd</code>/<code>worktree</code> 新建会话，创建与派发回执明确包含 <code>project</code>、<code>cwd</code> 与可点击深链。V1 对原会话等待审批/输入仅做告警与指引，不做远程代审批（留 V2）。</div>
+            <div class="d-val"><strong>全量派发、同卡新建与参考会话附带（v1.3–v1.8 升级）</strong>：向任何已有会话或新建会话执行 <code>session_dispatch</code> 前（无论 <code>idle</code> / <code>notLoaded</code> 还是 <code>active</code>），均先生成带单次防重放令牌的统一确认卡片并做双向 TOCTOU 实时校验（闲转忙自动重弹忙态卡片）；用户可在同一卡片内切换候选目标、修改策略、直接选择目标项目 <code>cwd</code>/<code>worktree</code> 新建会话并勾选需要附带的参考会话链接（后端确定性拼接 Markdown 深链 + 隐形 <code>developer</code> 位置索引 <code>cwd</code>/<code>rollout_path</code>），创建与派发回执明确包含 <code>project</code>、<code>cwd</code>、可点击深链与 <code>referenced_sessions</code>。V1 对原会话等待审批/输入仅做告警与指引，不做远程代审批（留 V2）。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D8 · 双层自动总结与成本</span><span class="badge ok">已确认</span></div>
@@ -977,7 +977,7 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D10 · 单一 Router 生命周期</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">SQLite 持久绑定唯一 <code>router_thread_id</code>，置顶至独立侧边栏分组并由 Daemon 常驻订阅保活；通过极简持久化 <code>baseInstructions</code> + <code>&lt;router_cwd&gt;/AGENTS.md</code>、物理裁剪 <code>shell/multi_agent/apps</code> 等无关特性与 <code>effort="low"</code> 实现秒级响应与职责硬边界；误删/归档自动自愈；直接依赖 Codex 原生上下文压缩。</div>
+            <div class="d-val">SQLite 持久绑定唯一 <code>router_thread_id</code>，直接置顶至 Codex 原生内置「Pinned」区域顶部（不创建独立自定义分区）并由 Daemon 常驻订阅保活；通过极简持久化 <code>baseInstructions</code> + <code>&lt;router_cwd&gt;/AGENTS.md</code>、物理裁剪 <code>shell/multi_agent/apps</code> 等无关特性与 <code>effort="low"</code> 实现秒级响应与职责硬边界；误删/归档自动自愈；直接依赖 Codex 原生上下文压缩。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D11 · 通用定时与延迟任务（v1.5）</span><span class="badge ok">已确认</span></div>
@@ -989,7 +989,7 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D13 · 全通知与统一派发交互卡片（v1.7）</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">全面启用 Codex Desktop 原生内嵌交互卡片（<code>cards.py</code> 确定性 HTML 模板，零 LLM 生成 token、通过官方 <code>render.py --check</code> 校验，<strong>正文与卡片零重复，无卡自动回退完整文本兜底</strong>）：① <strong>全 7 类通知推送</strong>在卡片内完整展示会话项目、分支、大方向（<code>mission</code>）、当前进展（<code>progress_short</code>）、非空阻塞风险、去重事件详情与 <code>next_step</code>；卡片标题与<code>前往会话</code>均采用原生 <code>codex://threads/...</code> 深链直接跳转，控制按钮按事件类型差异化挂载（屏蔽本轮/永久、发起分叉续接、静默 1 小时、确认已知晓），卡片上方正文仅保留 1 行原生可点击直达链接；② <strong>任务派发</strong>升级为单一非阻塞「统一派发确认卡片」，正文仅保留 1 句简短引导，一卡支持多候选会话与「同卡新建会话」一次确认，令牌持久化于 SQLite 第 7 张表 <code>dispatch_proposals</code>（TTL 30m，原子消费防双击）；③ Router 插件白名单自动放行 <code>visualize</code> 官方插件，可用 <code>--no-cards</code> 全局关闭。</div>
+            <div class="d-val">全面启用 Codex Desktop 原生内嵌交互卡片（<code>cards.py</code> 确定性 HTML 模板，零 LLM 生成 token、通过官方 <code>render.py --check</code> 校验，<strong>正文与卡片零重复，无卡自动回退完整文本兜底</strong>）：① <strong>全 7 类通知推送</strong>在卡片内完整展示会话项目、分支、大方向（<code>mission</code>）、当前进展（<code>progress_short</code>）、非空阻塞风险、去重事件详情与 <code>next_step</code>；卡片标题与<code>前往会话</code>均采用原生 <code>codex://threads/...</code> 深链直接跳转，控制按钮按事件类型差异化挂载（屏蔽本轮/永久、发起分叉续接、静默 1 小时、确认已知晓），卡片上方正文仅保留 1 行原生可点击直达链接；② <strong>任务派发</strong>升级为单一非阻塞「统一派发确认卡片」，正文仅保留 1 句简短引导，一卡支持多候选会话、「同卡新建会话」与可勾选「附带参考会话链接（全选/清空、选项 A 默认勾选、严格排除 <code>supplement_recent</code> 补位会话）」一次确认，令牌持久化于 SQLite 第 7 张表 <code>dispatch_proposals</code>（TTL 30m，原子消费防双击）；③ Router 插件白名单自动放行 <code>visualize</code> 官方插件，可用 <code>--no-cards</code> 全局关闭。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D14 · 桌面端离线/休眠保活与实时在途工具透出（v1.8）</span><span class="badge ok">已确认</span></div>
@@ -1200,7 +1200,7 @@
             <text x="145" y="211" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e3a8a">Router Session（单实例）</text>
             <text x="145" y="229" text-anchor="middle" font-size="11" fill="#334155">普通 Thread + Router Skill</text>
             <text x="145" y="246" text-anchor="middle" font-size="10.5" fill="#475569">调用 6 个 MCP 工具 + 弹确认卡片</text>
-            <text x="145" y="261" text-anchor="middle" font-size="10.5" fill="#2563eb">Codex 原生压缩 · 独立分组置顶</text>
+            <text x="145" y="261" text-anchor="middle" font-size="10.5" fill="#2563eb">Codex 原生压缩 · 原生置顶（Pinned）</text>
 
             <rect x="274" y="190" width="268" height="80" rx="9" fill="#f8fafc" stroke="#94a3b8" />
             <text x="408" y="211" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">被管业务 Sessions（1..N）</text>
@@ -1296,7 +1296,7 @@
 
         <h3>4.1 组件职责、通信方向与故障边界说明</h3>
         <ul>
-          <li><strong>① 原生用户交互层（Codex Desktop / CLI / VSCode）</strong>：所有前端客户端仅与本地共享 <code>codex app-server</code> 双向通信，不直接感知 Router Daemon 的存在。用户在侧边栏的独立置顶分组中打开 <code>Codex Router</code> 会话，体验与普通会话完全一致。</li>
+          <li><strong>① 原生用户交互层（Codex Desktop / CLI / VSCode）</strong>：所有前端客户端仅与本地共享 <code>codex app-server</code> 双向通信，不直接感知 Router Daemon 的存在。用户在侧边栏原生「置顶（Pinned）」区域中打开 <code>Codex Router</code> 会话，体验与普通会话完全一致，无需额外分区。</li>
           <li><strong>② 本地共享 <code>codex app-server</code></strong>：作为唯一事实来源（Source of Truth）托管全部会话的运行态、对话历史与权限流。它通过本机 Unix Domain Socket（<code>app-server-control.sock</code>，WebSocket + JSON-RPC 2.0）同时服务于桌面端、CLI 与 Router Daemon。</li>
           <li><strong>③ Codex 插件壳（<code>.codex-plugin</code>）</strong>：负责“安装即生效”的集成胶水，包含三项静态声明：
             (a) <strong>Router Skill</strong>（约束 <code>router session</code> 的汇报风格、忙态分析方法与播报格式）；
@@ -1821,7 +1821,7 @@
         <div class="tab-panel active" data-panel="sc-busy" data-tab-group="scenarios">
           <div class="chat-frame">
             <div class="chat-topbar">
-              <div class="chat-topbar-left"><span class="dot"></span> Codex Router <span class="badge teal">独立分组置顶</span></div>
+              <div class="chat-topbar-left"><span class="dot"></span> Codex Router <span class="badge teal">原生置顶 · Pinned</span></div>
               <div style="color: var(--ink-muted); font-size: 12px;">Codex Desktop · 同回合原生可点击确认卡片（request_user_input / Elicitation）</div>
             </div>
             <div class="chat-body">
@@ -1981,10 +1981,10 @@
                 <td>备选 <code>steer</code>。明确提示“将中止当前运行中的命令并开始新回合”，必须经用户确认。</td>
               </tr>
               <tr>
-                <td><strong>独立新任务 · 只读/调研类</strong><br/>（需要原会话历史上下文，但不改写工作区文件）</td>
+                <td><strong>独立新任务 · 只读调研/汇总类</strong><br/>（需要原会话历史上下文，但不改写工作区文件）</td>
                 <td><span class="badge teal"><code>fork</code>（同目录）</span></td>
                 <td>调用 <code>thread/fork(beforeTurnId: activeTurnId, deferGoalContinuation: true)</code>，可直接共享原 <code>cwd</code>（建议 <code>sandbox: read-only</code>）。</td>
-                <td>备选 <code>queue</code> / <code>steer</code>。说明分叉点为上一个已完成回合，立即可并行执行，无须等待排队。</td>
+                <td>备选 <code>queue</code> / <code>steer</code>。优先推荐 <code>fork_shared</code>（<code>fork_worktree=False</code>）而非 <code>fork_worktree</code>，分叉点为上一个已完成回合，立即可并行执行。</td>
               </tr>
               <tr>
                 <td><strong>独立新任务 · 涉及代码修改</strong><br/>（目标在 Git 仓库中且不依赖原会话未提交改动）</td>
@@ -2070,13 +2070,17 @@
           <div class="diagram-caption">图 3：派发语义研判与双层原生确认时序（Elicitation 允许时由步骤 4–5 工具内直出；Desktop「完全访问」下工具返回 <code>confirmation_required</code> 与 <code>confirmation_token</code>，Router 同回合调用 <code>request_user_input</code> 弹出 3 按钮可点击卡片，点选后同回合携令牌完成 <code>session_dispatch</code>）</div>
         </div>
 
-        <h3>8.3 统一派发确认交互卡片、安全边界与双向 TOCTOU 保护（v1.3–v1.7 升级）</h3>
+        <h3>8.3 统一派发确认交互卡片、跨会话参考链接与双向 TOCTOU 保护（v1.3–v1.8 升级）</h3>
         <ul>
           <li><strong>v1.7 统一非阻塞派发确认卡片（默认首选）</strong>：传统 3 按钮卡片（<code>request_user_input</code>）在存在多个候选会话或需要同时决定“选哪个会话 + 用什么策略 + 要不要在某个项目新建会话”时受按钮上限与阻塞态限制。v1.7 将 <code>session_dispatch</code> 升级为<strong>单一非阻塞原生 HTML 交互卡片</strong>：
             (1) 顶部清晰预览完整待派发任务指令与 Router 的研判理由，且不让 Router 进入阻塞态（用户点选期间仍可随时插话）；
             (2) <strong>多候选会话切换（Top 5）</strong>：并排展示全部关联候选会话（推荐项默认选中），每项自带实时状态、所属项目、分支、Git 工作区是否脏（<code>git_dirty</code>）、<code>mission</code> 与 <code>progress_short</code>，以及独立适配该会话实时状态的策略下拉（空闲：<code>direct_turn_start</code> / <code>fork_shared</code> / <code>fork_worktree</code>；忙态：<code>steer</code> / <code>fork_worktree</code> / <code>fork_shared</code> / <code>queue</code> / <code>interrupt</code>）；
             (3) <strong>同卡「新建会话」选项</strong>：无需二次来回确认，直接在卡片内切换至「新建会话」，通过下拉选择最近活跃项目的 <code>cwd</code>（自动来自 <code>projects_summary</code>）或手填自定义路径、勾选是否创建隔离 Git worktree、并可编辑规范化的会话标题；
             (4) 点击「确认派发」后通过 <code>window.openai.sendFollowUpMessage</code> 发回精简 <code>[Router派发确认]</code> 参数（仅携带 <code>confirmation_token</code> + 目标/策略/新建选项），点击「取消派发」则取消令牌。</li>
+          <li><strong>跨会话汇总研判与可勾选「附带参考会话链接」（v1.8 增强）</strong>：针对多会话并行监控后另起新会话做汇总/对比或基于既有会话派生新交付物的场景：
+            (1) <strong>精准路由研判</strong>：当诉求需综合/汇总/对比 ≥2 个并行会话产出，或基于既有会话开启独立新主题/交付物时，Router 推荐 <code>recommended_target="new_session"</code> 并仅将真正直接相关的上游会话写入 <code>reference_thread_ids</code>；单会话延续仍落原会话，忙态只读调研/汇总优先 <code>fork_shared</code>（<code>fork_worktree=False</code>）；
+            (2) <strong>卡片可勾选清单与选项 A 默认策略</strong>：提案在 <code>dispatch_proposals</code> 中仅持久化 Router 显式识别的相关会话（严格排除卡片为凑满 Top 5 而自动填充的 <code>supplement_recent</code> 近期会话，杜绝无关上下文污染）。卡片内展示可勾选的「附带参考会话链接」清单与一键「全选 / 清空」按钮：切到「新建会话」（无论 Router 推荐新建还是用户从单会话手动切换）时默认全选，一键清空即可彻底另起炉灶；派往已有会话时自动排除目标会话自身；
+            (3) <strong>确定性深链拼接 + 隐形路径索引注入</strong>：确认执行时由后端确定性将勾选会话的干净 Markdown 链接 <code>[标题](codex://threads/&lt;id&gt;[?hostId=...])</code> 拼入派发消息（按 <code>thread_id</code> 自动去重防重复拼接），并在 <code>turn/start</code> 前经 UI 不可见的 <code>thread/inject_items(role="developer")</code> 静默附带各参考会话的 <code>cwd</code> 与本地 <code>rollout_path</code> 位置索引（绝不灌入二手摘要避免失真；若服务端不支持注入则自动跳过降级，仅靠链接里的 <code>thread_id</code> 亦可正常查阅），派发回执同步返回 <code>referenced_sessions</code> 与 <code>reference_context_injected</code>。</li>
           <li><strong>原指令持久化与原子防重放（<code>dispatch_proposals</code>）</strong>：为避免长任务原指令经前端 HTML 往返丢失或被篡改，<code>session_dispatch</code> 生成卡片时将完整原 <code>prompt</code>、候选上下文与单次 <code>confirmation_token</code> 持久化至 SQLite 第 7 张表 <code>dispatch_proposals</code>（默认 TTL <code>30 分钟</code>）。二次确认执行时以单条条件 <code>UPDATE ... WHERE state='pending'</code> 原子消费令牌：从库中恢复原始 <code>prompt</code> 执行实际派发或 <code>session_create</code>，若用户手抖双击同一按钮，第二次调用直接命中 <code>already_executed</code> 并安全跳过，绝不重复下发任务。</li>
           <li><strong>无损多级兜底（兼容 CLI / VSCode / <code>--no-cards</code> 与 Desktop「完全访问」）</strong>：当卡片功能关闭（<code>--no-cards</code>）或尚未解析到 Router 可视化目录时，自动回退至原有的双层确认机制（单字段 MCP Elicitation → 同回合 Default Mode <code>request_user_input</code> 3 按钮可点击卡片 → 简洁文本编号确认），全程不要求用户关闭 Desktop「完全访问」；涉及高风险权限（<code>danger-full-access</code> / <code>approvalPolicy: "never"</code>）仍须经确认审批。</li>
           <li><strong>双向并发防重（TOCTOU 实时校验）</strong>：
@@ -2095,7 +2099,7 @@
         <div class="grid-3">
           <div class="card">
             <div class="card-title">① 单实例绑定与侧边栏置顶</div>
-            <p>首次初始化（<code>codex-router init-router</code>）时，通过 <code>thread/start</code> 在专属目录 <code>~/.codex/router</code> 创建单实例会话，锁定 <code>sandbox: "read-only"</code> + <code>approvalPolicy: "on-request"</code>，自动开启 <code>features.default_mode_request_user_input=True</code>，命名 <code>Codex Router</code> 并置顶至独立侧边栏分组，将 <code>router_thread_id</code> 持久化写入 SQLite。<br/><small>注（v1.3 实机解决）：面对 Desktop「完全访问」覆盖 <code>approvalPolicy="never"</code> 的场景，已不再提示用户切权限，而是由 Default Mode 内置 <code>request_user_input</code> 无缝承接原生可点击卡片；注意旧线程无法通过热 <code>thread/resume</code> 补开该特性，升级已有 Router 需执行 <code>init-router --force-recreate</code>。</small></p>
+            <p>首次初始化（<code>codex-router install</code> / <code>init-router</code>）时，通过 <code>thread/start</code> 在专属目录 <code>~/.codex/router</code> 创建单实例会话，锁定 <code>sandbox: "read-only"</code> + <code>approvalPolicy: "on-request"</code>，自动开启 <code>features.default_mode_request_user_input=True</code>，命名 <code>Codex Router</code> 并自动移入 Codex 原生内置 <code>Pinned</code> 区域顶部（不创建独立自定义分区；复用已有置顶会话时保留用户排序，若检测到旧版空分区则安全清理），将 <code>router_thread_id</code> 持久化写入 SQLite。<br/><small>注（v1.3 实机解决）：面对 Desktop「完全访问」覆盖 <code>approvalPolicy="never"</code> 的场景，已不再提示用户切权限，而是由 Default Mode 内置 <code>request_user_input</code> 无缝承接原生可点击卡片；注意旧线程无法通过热 <code>thread/resume</code> 补开该特性，升级已有 Router 需执行 <code>init-router --force-recreate</code>。</small></p>
           </div>
           <div class="card">
             <div class="card-title">② 误删/归档自动自愈</div>
@@ -2148,14 +2152,14 @@
               <tr>
                 <td><code>session_dispatch</code></td>
                 <td><span class="badge p1">写操作</span></td>
-                <td><code>prompt: string</code>, <code>thread_id?: string</code><br/><code>candidate_thread_ids?: string[]</code>, <code>recommended_target?: string</code><br/><code>recommended_mode?: "auto" | "steer" | "fork" | "interrupt" | "queue"</code><br/><code>recommended_cwd?: string</code>, <code>recommended_title?: string</code><br/><code>reason?: string</code>, <code>fork_worktree?: boolean</code><br/><code>confirmation_token?: string</code>, <code>chosen_strategy?: string</code><br/><code>cwd?: string</code>, <code>name?: string</code>, <code>use_worktree?: boolean</code></td>
-                <td>统一跨会话任务派发与新建确认入口（声明 <code>annotations.readOnlyHint: true</code>）。<strong>无论单目标、多候选还是拟新建会话，首次调用均先生成确认</strong>：开启卡片模式时落盘单一非阻塞 HTML「统一派发确认卡片」（含 Top 5 候选会话进度/脏态/单会话策略选择 + 同卡新建会话含项目目录/worktree/标题）并返回 <code>confirmation_mode="interactive_card"</code>、<code>card_reference</code> 与持久化于 <code>dispatch_proposals</code> 的单次 <code>confirmation_token</code>（TTL 30m，原子消费防双击）；关闭卡片模式时自动回退至 MCP Elicitation / Default Mode <code>request_user_input</code> / 文本编号确认。二次确认携 <code>confirmation_token</code> 与 <code>chosen_strategy</code> 即可按用户所选执行已有会话派发或 <code>chosen_strategy="create_new"</code> 新建会话，执行双向 TOCTOU 校验（闲转忙自动重弹忙态卡片）并附带 <code>target_thread_url</code> / <code>source_thread_url</code> / <code>result_thread_url</code> / <code>project</code> / <code>cwd</code>。</td>
+                <td><code>prompt: string</code>, <code>thread_id?: string</code><br/><code>candidate_thread_ids?: string[]</code>, <code>reference_thread_ids?: string[]</code><br/><code>recommended_target?: string</code><br/><code>recommended_mode?: "auto" | "steer" | "fork" | "interrupt" | "queue"</code><br/><code>recommended_cwd?: string</code>, <code>recommended_title?: string</code><br/><code>reason?: string</code>, <code>fork_worktree?: boolean</code><br/><code>confirmation_token?: string</code>, <code>chosen_strategy?: string</code><br/><code>cwd?: string</code>, <code>name?: string</code>, <code>use_worktree?: boolean</code></td>
+                <td>统一跨会话任务派发与新建确认入口（声明 <code>annotations.readOnlyHint: true</code>）。<strong>无论单目标、多候选还是拟新建会话，首次调用均先生成确认</strong>：开启卡片模式时落盘单一非阻塞 HTML「统一派发确认卡片」（含 Top 5 候选会话进度/脏态/单会话策略选择 + 同卡新建会话含项目目录/worktree/标题 + 可勾选「附带参考会话链接」面板，最多支持 8 个 <code>reference_thread_ids</code> 完整 ID 或短前缀，并严格排除 <code>supplement_recent</code> 补位会话）并返回 <code>confirmation_mode="interactive_card"</code>、<code>card_reference</code> 与持久化于 <code>dispatch_proposals</code> 的单次 <code>confirmation_token</code>（TTL 30m，原子消费防双击）；关闭卡片模式时自动回退至 MCP Elicitation / Default Mode <code>request_user_input</code> / 文本编号确认。二次确认携 <code>confirmation_token</code>、<code>chosen_strategy</code> 与用户最终勾选的 <code>reference_thread_ids</code>（含空数组 <code>[]</code>）执行已有会话派发或 <code>chosen_strategy="create_new"</code> 新建会话，由后端确定性拼接去重后的 Markdown 深链清单并静默通过 <code>thread/inject_items(role="developer")</code> 注入各参考会话 <code>cwd</code> 与 <code>rollout_path</code>（不含二手摘要，不支持时温和跳过），同时完成双向 TOCTOU 校验并返回 <code>target_thread_url</code> / <code>source_thread_url</code> / <code>result_thread_url</code> / <code>project</code> / <code>cwd</code> / <code>referenced_sessions</code> / <code>reference_context_injected</code>。</td>
               </tr>
               <tr>
                 <td><code>session_create</code></td>
                 <td><span class="badge p1">写操作</span></td>
-                <td><code>cwd: string</code>, <code>prompt: string</code><br/><code>name?: string</code>, <code>use_worktree?: boolean</code><br/><code>sandbox?: string</code>, <code>approval_policy?: string</code></td>
-                <td>在指定工作目录（或通过通用 Git 命令新建的 worktree）调用 <code>thread/start</code> + <code>turn/start</code> 开启新会话并立即可纳入监控，回执明确包含可点击深链 <code>thread_url</code>、<code>project</code>（经 <code>infer_project_name</code> 推导）与 <code>cwd</code>（声明 <code>readOnlyHint: true</code>，仅高危权限申请时弹单字段 Elicitation 确认）。</td>
+                <td><code>cwd: string</code>, <code>prompt: string</code><br/><code>name?: string</code>, <code>use_worktree?: boolean</code><br/><code>reference_thread_ids?: string[]</code><br/><code>sandbox?: string</code>, <code>approval_policy?: string</code></td>
+                <td>在指定工作目录（或通过通用 Git 命令新建的 worktree）调用 <code>thread/start</code> + <code>turn/start</code> 开启新会话并立即可纳入监控；支持可选传入 <code>reference_thread_ids</code>（最多 8 个完整 ID 或短前缀），由后端确定性附带可点击 Markdown 参考会话链接并经 <code>thread/inject_items(role="developer")</code> 静默注入 <code>cwd</code> + <code>rollout_path</code> 位置索引。回执明确包含可点击深链 <code>thread_url</code>、<code>project</code>（经 <code>infer_project_name</code> 推导）、<code>cwd</code>、<code>referenced_sessions</code> 与 <code>reference_context_injected</code>（声明 <code>readOnlyHint: true</code>，仅高危权限申请时弹单字段 Elicitation 确认）。</td>
               </tr>
               <tr>
                 <td><code>alerts_control</code></td>
@@ -2275,10 +2279,10 @@
               </tr>
               <tr>
                 <td>初始化与置顶 Router</td>
-                <td><code>thread/start</code><br/><code>thread/name/set</code><br/><code>threadSection/create</code><br/><code>thread/section/move</code></td>
+                <td><code>thread/start</code><br/><code>thread/name/set</code><br/><code>threadSection/list</code><br/><code>thread/list</code><br/><code>thread/section/move</code></td>
                 <td><code>sandbox: "read-only"</code>, <code>approvalPolicy: "on-request"</code>, <code>baseInstructions</code>, <code>config</code>（<code>features.default_mode_request_user_input=True</code>、关闭 <code>shell/multi_agent/apps</code> 等、<code>model_reasoning_effort="low"</code>）, <code>disabledPluginIds</code></td>
                 <td><span class="badge ok">Stable</span></td>
-                <td><code>baseInstructions</code> 持久化入 <code>session_meta</code>；<code>default_mode_request_user_input</code> 须在建线程时开启（旧线程热 <code>resume</code> 不生效）；不支持 section 时退化为普通置顶命名。</td>
+                <td><code>baseInstructions</code> 持久化入 <code>session_meta</code>；<code>default_mode_request_user_input</code> 须在建线程时开启（旧线程热 <code>resume</code> 不生效）；固定定位内置 <code>Pinned</code> 分区（<code>01984de2-8f74-7c91-a3b2-5c5e937cf318</code>）并取首条作为 <code>beforeThreadId</code> 插到顶部，绝不调用 <code>threadSection/create</code>，不支持时温和降级。</td>
               </tr>
               <tr>
                 <td>空闲派发 / 主动推送</td>
@@ -2477,7 +2481,7 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
 
         <h3>10.3 真机 Spike 实测验证结果与设计校准记录（codex-cli 0.174.0）</h3>
         <div class="callout green">
-          <strong>全部 7 项真机验证及 v1.5 通用定时调度、v1.6 完成后滞留跟进提醒、v1.7 原生交互卡片与 v1.8 桌面端离线/休眠保活全链路验证（含真机 devbox 上线观测 3 个卡死子代理 1.00s 自动解卡恢复命令执行、在线桌面端零抢占以及 <code>waitingOnUserInput</code> 人工等待会话 100% 未受影响）均已完成，所有发现与校准规则均已固化进本 v1.8 文档与仓库代码（87/87 单元测试通过）。</strong>
+          <strong>全部 7 项真机验证及 v1.5 通用定时调度、v1.6 完成后滞留跟进提醒、v1.7 原生交互卡片、v1.8 桌面端离线/休眠保活、原生内置 <code>Pinned</code> 自动置顶与跨会话参考链接全链路验证（含真机 devbox 上线观测 3 个卡死子代理 1.00s 自动解卡恢复命令执行、在线桌面端零抢占以及 <code>waitingOnUserInput</code> 人工等待会话 100% 未受影响）均已完成，所有发现与校准规则均已固化进本 v1.8 文档与仓库代码（101/101 单元测试通过）。</strong>
         </div>
         <div class="table-wrap">
           <table>
@@ -2556,6 +2560,12 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
                 <td>新增 9 项保活与工具透出单元测试（总计 87/87 通过）：① 验证 <code>AppServerClient</code> 读循环分发 <code>ServerRequest</code> 与 <code>respond_server_request</code> 帧格式；② 验证在线桌面 <code>item/completed</code> 立即取消定时器零抢占、顶层 5s / 子代理 1s / 其他 <code>codex_app.*</code> 15s 宽限期（含 <code>thread/resume</code> 瞬间重放与重复 <code>callId</code> 刷新 <code>request_id</code>）、全部离线兜底均返回语义诚实 <code>success=True</code>；③ 验证严格忽略审批/用户输入/确认卡片及非 <code>codex_app</code> 工具、离场自动 <code>thread/unsubscribe</code> 且永不退订 Router、Router 自身线程先走保活撤回、<code>live_in_progress_item</code> 精准透出 <code>silent_hang</code> 卡滞工具名及 <code>--no-keepalive</code> 开关。<strong>devbox 真机线上实测</strong>：新版 Daemon 启动即动态订阅全部 15 个非临时活跃线程（8 顶层 + 7 子代理，<code>keepalive_sub=15</code>），首分钟内精准捕获并放行 3 个卡在 <code>codex_app.update_running_summary</code> 的 <code>01a2a192</code> 子代理（各等待 <code>1.00s</code>，<code>keepalive_ans=3</code>），3 个子代理随即恢复真实 <code>commandExecution</code>；同时在线桌面顶层会话零干扰，且 2 个 <code>waitingOnUserInput</code> 人工等待会话（<code>01a29824</code>、<code>01a2984f</code>）100% 保持原样未受影响。</td>
                 <td><strong>新增能力（v1.8）</strong>：上线 <code>keepalive.py</code>（<code>DesktopKeepAliveManager</code>）并扩展 <code>AppServerClient</code> 支持反向 <code>ServerRequest</code> 回包；彻底消除 MacBook 休眠、Remote SSH 断连或子代理无人订阅导致的 <code>codex_app.*</code> 假卡死，同时为 <code>silent_hang</code> 告警补齐实时卡滞工具名（支持 <code>--no-keepalive</code> 显式关闭，<code>sync-once</code> 保持零订阅只读）。</td>
               </tr>
+              <tr>
+                <td><strong>原生 <code>Pinned</code> 置顶与跨会话参考链接验证</strong><br/><code>router_session.py</code> + <code>cards.py</code> + <code>mcp_server.py</code> 回归</td>
+                <td><span class="badge ok">已通过</span></td>
+                <td>新增 14 项单元测试（总计 <strong>101/101</strong> 通过，含官方 <code>visualize</code> <code>render.py --check</code> 校验）：① 验证 <code>ensure_router_session</code> 固定定位内置 <code>Pinned</code> 分区（<code>01984de2-8f74-7c91-a3b2-5c5e937cf318</code>）并置顶至首位、已有置顶会话保持原排序、自动清理空旧自定义分区且绝不新建独立分区；② 验证派发卡片可勾选「附带参考会话链接」面板（全选/清空、选项 A 新建默认勾选、派往已有会话自动排除自身）严格隔离 <code>supplement_recent</code> 补位会话；③ 验证后端确定性拼接去重后的 Markdown <code>codex://threads/...</code> 深链与 <code>thread/inject_items(role="developer")</code> 注入 <code>cwd</code> + <code>rollout_path</code>（不支持时温和降级）以及 <code>referenced_sessions</code> 回执透出。</td>
+                <td><strong>体验完善（v1.8）</strong>：取消多余的独立 Router 自定义分区改用 Codex 原生置顶区；打通多会话汇总/派生新任务时的可勾选上游参考会话深链附带与隐形路径索引，避免新会话盲搜日志或丢失上游上下文。</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -2575,7 +2585,7 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
               <li>实现 Router Daemon 与共享 <code>app-server</code> Unix Socket 的稳健长连与断线重连。</li>
               <li>完成状态采集底座：全局 WebSocket 广播主总线 + 插件 Async Hooks（<code>Stop</code>/<code>Interrupt</code>/<code>PermissionRequest</code>）+ 增量分页对账 + SQLite 状态库。</li>
               <li>实现关键节点轻量 LLM 增量摘要器（复用 Codex 既有 provider）。</li>
-              <li>完成单实例 <code>Codex Router</code> 会话初始化（锁定 <code>approvalPolicy: "on-request"</code>）、侧边栏独立分组置顶与误删自愈。</li>
+              <li>完成单实例 <code>Codex Router</code> 会话初始化（锁定 <code>approvalPolicy: "on-request"</code>）、侧边栏原生置顶（<code>Pinned</code>）与误删自愈。</li>
               <li>交付 6 个稳定 MCP 工具（含 v1.5 <code>schedules_control</code>）与 Router Harness 物理瘦身（持久化 <code>baseInstructions</code>、关闭无关内置特性、<code>effort="low"</code> 与 <code>~4KB</code> 精简总览）。</li>
             </ul>
           </div>
@@ -2593,6 +2603,7 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
               <li>上线 <strong>v1.6 完成后滞留跟进提醒</strong>（<code>followup.py</code> + Layer 2 <code>followup_status</code> + <code>alerts_control</code> 本轮/永久屏蔽，替代默认 30s 无条件完成推送，覆盖 15m 未读滞留限 1 次、30m 已读未续 5 次阶梯退避、冷启动零刷屏与 <code>23:00–09:00</code> 夜间静默）。</li>
               <li>上线 <strong>v1.7 全通知与统一派发原生交互卡片</strong>（<code>cards.py</code> 确定性 HTML 卡片、<code>dispatch_proposals</code> SQLite 持久化防双击、全 7 类通知完整进展展示 + 差异化快捷按钮、多候选与同卡新建会话一卡确认、<code>visualize</code> 插件白名单放行与文本/<code>--no-cards</code> 无损兜底）。</li>
               <li>上线 <strong>v1.8 桌面端离线/休眠保活与实时在途工具透出</strong>（<code>keepalive.py</code> 动态按需订阅活跃顶层会话与子代理、5s/1s/15s 零抢占宽限期、<code>codex_app.*</code> 语义诚实 <code>success=True</code> 放行、绝不代答审批/用户输入边界与 <code>silent_hang</code> 精准卡滞工具名透出）。</li>
+              <li>完善 <strong>原生 <code>Pinned</code> 置顶与跨会话参考会话链接</strong>（直接置顶至内置 <code>Pinned</code> 顶部并清理空旧分区；统一派发卡片支持可勾选「附带参考会话链接」+ 选项 A 默认勾选 + 严格隔离 <code>supplement_recent</code> + 后端确定性深链拼接与 <code>developer</code> <code>cwd</code>/<code>rollout_path</code> 静默注入）。</li>
             </ul>
           </div>
 
@@ -2644,7 +2655,7 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
               </tr>
               <tr>
                 <td><strong>原生交互卡片体验与防重放可靠性（v1.7）</strong></td>
-                <td>全部 7 类主动推送卡片完整展示目标会话项目、大方向、当前进展、非空阻塞风险、去重事件详情与建议下一步，标题与<code>前往会话</code>直接挂载原生 <code>codex://</code> 深链，有卡时正文仅保留 1 行直达链接（零重复）且全部通过官方 <code>visualize</code> <code>render.py --check</code> 校验；统一派发卡片单卡覆盖 Top 5 候选会话与「同卡新建会话（项目目录 + worktree + 标题）」，原指令存于 <code>dispatch_proposals</code> 且双击同一按钮 100% 命中 <code>already_executed</code> 不重复执行；客户端不支持卡片或传入 <code>--no-cards</code> 时完整保留分点文本 + 深链 + Elicitation/<code>request_user_input</code> 兜底。</td>
+                <td>全部 7 类主动推送卡片完整展示目标会话项目、大方向、当前进展、非空阻塞风险、去重事件详情与建议下一步，标题与<code>前往会话</code>直接挂载原生 <code>codex://</code> 深链，有卡时正文仅保留 1 行直达链接（零重复）且全部通过官方 <code>visualize</code> <code>render.py --check</code> 校验；统一派发卡片单卡覆盖 Top 5 候选会话、「同卡新建会话（项目目录 + worktree + 标题）」与可勾选「附带参考会话链接（全选/清空、选项 A 默认勾选、严格排除 <code>supplement_recent</code>、后端确定性深链去重拼接 + 隐形 <code>cwd</code>/<code>rollout_path</code> 注入）」，原指令存于 <code>dispatch_proposals</code> 且双击同一按钮 100% 命中 <code>already_executed</code> 不重复执行；客户端不支持卡片或传入 <code>--no-cards</code> 时完整保留分点文本 + 深链 + Elicitation/<code>request_user_input</code> 兜底。</td>
               </tr>
               <tr>
                 <td><strong>桌面端离线/休眠保活与安全边界（v1.8）</strong></td>
@@ -2656,7 +2667,7 @@ CREATE INDEX idx_dispatch_proposals_state ON dispatch_proposals(state, expires_a
       </section>
 
       <div class="footer-note">
-        Codex Session Router 产品与架构设计文档 v1.8 · 已完成 <code>codex-cli 0.174.0</code> 全量真机验证、桌面端离线/休眠保活与实时在途工具透出、原生交互通知与统一派发卡片、完成后滞留跟进提醒、通用定时/延迟调度、四级自动修复状态机与隔夜稳定性根治 · 自包含离线单页 HTML
+        Codex Session Router 产品与架构设计文档 v1.8 · 已完成 <code>codex-cli 0.174.0</code> 全量真机验证、桌面端离线/休眠保活与实时在途工具透出、原生内置 <code>Pinned</code> 置顶与跨会话参考会话链接、原生交互通知与统一派发卡片、完成后滞留跟进提醒、通用定时/延迟调度、四级自动修复状态机与隔夜稳定性根治 · 自包含离线单页 HTML
       </div>
     </main>
   </div>

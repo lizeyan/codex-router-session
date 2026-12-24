@@ -95,7 +95,8 @@ class RouterConfig:
     fast_decline_threshold_ms: float = 100.0
     # MVP 2：单一 Router Session 与空闲主动推送配置
     router_session_name: str = "Codex Router"
-    router_section_name: str = "Codex Router"
+    # 兼容保留字段：Router 现固定置顶到 Codex 内置 Pinned 区域，不再创建独立自定义分区
+    router_section_name: str = "Pinned"
     router_cwd: Path = field(default_factory=default_router_cwd)
     # 第二道防线：默认仅允许进程 cwd 与 router_cwd 一致时暴露/执行 MCP 工具，防普通会话误调
     mcp_restrict_to_router_cwd: bool = field(

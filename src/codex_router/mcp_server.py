@@ -38,6 +38,7 @@ from codex_router.extractor import (
     clean_user_prompt,
     extract_user_text_from_item,
     format_duration,
+    format_thread_markdown_link,
     infer_project_name,
     short_cwd,
     truncate_text,
@@ -171,6 +172,16 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
                     "maxItems": 5,
                     "description": "可选：展示在统一确认卡片中的候选会话 thread_id/短前缀列表（最多 5 个，不足时自动从近期受管会话补充）",
                 },
+                "reference_thread_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 8,
+                    "description": (
+                        "可选：本次派发需附带参考的上游会话 thread_id/短前缀列表（仅填真正相关的会话，如跨会话汇总/对比/承接来源）。"
+                        "首次确认时在卡片中展示为可勾选「附带参考会话链接」；二次携 confirmation_token 执行时若显式传入（含空数组 []），"
+                        "按用户最终勾选结果确定性地将可点击 Markdown 链接拼入派发指令并静默注入 cwd 与 rollout 日志路径。"
+                    ),
+                },
                 "recommended_target": {
                     "type": "string",
                     "description": "可选：卡片默认预选目标（候选 thread_id/短前缀，或 'new_session' 表示推荐新建会话）",
@@ -258,6 +269,12 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
                 "use_worktree": {
                     "type": "boolean",
                     "description": "是否为该仓库自动创建独立 Git worktree 隔离目录",
+                },
+                "reference_thread_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 8,
+                    "description": "可选：需附带给新会话参考的上游会话 thread_id/短前缀列表（自动拼接可点击 Markdown 链接并静默注入 cwd 与 rollout 日志路径）",
                 },
                 "sandbox": {
                     "type": "string",
@@ -1151,9 +1168,215 @@ class RouterMcpServer:
             "active_flags": list(status_obj.get("activeFlags") or []),
             "active_turn_id": active_turn_id,
             "cwd": thread_obj.get("cwd") or (stored.get("cwd") if stored else None),
+            "rollout_path": str(thread_obj.get("path") or "").strip(),
             "mission": str(stored_summary.get("mission") or ""),
             "progress_short": str(stored_summary.get("progress_short") or ""),
         }
+
+    def _normalize_thread_id_list(
+        self,
+        raw_ids: Any,
+        *,
+        max_items: int = 8,
+        exclude_thread_ids: Optional[set[str]] = None,
+    ) -> list[str]:
+        """解析并去重会话 ID/短前缀列表，自动排除 Router 自身与指定目标会话。"""
+        if not isinstance(raw_ids, list):
+            return []
+        router_tid = self.store.get_meta("router_thread_id")
+        excluded = set(exclude_thread_ids or set())
+        if router_tid:
+            excluded.add(router_tid)
+        resolved: list[str] = []
+        seen: set[str] = set()
+        for item in raw_ids:
+            raw = str(item or "").strip()
+            if not raw:
+                continue
+            stored = self.store.get_session(raw)
+            tid = str(stored["thread_id"]) if stored is not None else raw
+            if not tid or tid in excluded or tid in seen:
+                continue
+            seen.add(tid)
+            resolved.append(tid)
+            if len(resolved) >= max_items:
+                break
+        return resolved
+
+    def _resolve_reference_sessions(
+        self,
+        raw_ids: list[str],
+        *,
+        exclude_thread_id: Optional[str] = None,
+        fetch_live: bool = True,
+        resolved_cache: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
+        """解析参考会话的展示标题、深链、cwd 与 rollout 日志路径，缺失时温和降级至 SQLite 缓存。"""
+        excluded = {exclude_thread_id} if exclude_thread_id else set()
+        normalized_ids = self._normalize_thread_id_list(
+            raw_ids, max_items=8, exclude_thread_ids=excluded
+        )
+        if not normalized_ids:
+            return []
+        effective_host_id = resolve_thread_link_host_id(self.config, self.store)
+        client = self._get_app_client() if fetch_live else None
+        refs: list[dict[str, Any]] = []
+        for tid in normalized_ids:
+            cached = (resolved_cache or {}).get(tid)
+            stored = self.store.get_session(tid)
+            title = ""
+            cwd_val = ""
+            status_val = "unknown"
+            rollout_path = ""
+
+            if cached is not None:
+                title = str(cached.get("title") or "")
+                cwd_val = str(cached.get("cwd") or "")
+                status_val = str(cached.get("status") or "unknown")
+                rollout_path = str(cached.get("rollout_path") or "")
+
+            if stored is not None:
+                if not title:
+                    title = str(stored.get("display_title") or "")
+                if not cwd_val:
+                    cwd_val = str(stored.get("cwd") or "")
+                if status_val == "unknown":
+                    status_val = str(stored.get("status") or "unknown")
+
+            if fetch_live and client is not None and (not rollout_path or not title or not cwd_val):
+                try:
+                    read_resp = client.request(
+                        "thread/read", {"threadId": tid, "includeTurns": False}
+                    )
+                    thread_obj = read_resp.get("thread") or {}
+                    if not title:
+                        title = str(thread_obj.get("name") or "")
+                    if not cwd_val:
+                        cwd_val = str(thread_obj.get("cwd") or "")
+                    if not rollout_path:
+                        rollout_path = str(thread_obj.get("path") or "").strip()
+                    status_obj = thread_obj.get("status") or {}
+                    if status_obj.get("type"):
+                        status_val = str(status_obj["type"])
+                except Exception as exc:
+                    LOGGER.debug("读取参考会话元数据失败，降级使用缓存: %s (%s)", tid, exc)
+
+            final_title = title or tid[:8]
+            thread_url = build_thread_url(tid, host_id=effective_host_id)
+            markdown_link = format_thread_markdown_link(
+                final_title, tid, host_id=effective_host_id
+            )
+            refs.append(
+                {
+                    "thread_id": tid,
+                    "short_id": tid[:8],
+                    "title": final_title,
+                    "thread_url": thread_url,
+                    "markdown_link": markdown_link,
+                    "status": status_val,
+                    "project": infer_project_name(cwd_val),
+                    "cwd": cwd_val,
+                    "rollout_path": rollout_path,
+                }
+            )
+        return refs
+
+    @staticmethod
+    def _attach_reference_links_to_prompt(
+        prompt_text: str, referenced_sessions: list[dict[str, Any]]
+    ) -> str:
+        """确定性地将参考会话的可点击 Markdown 链接拼入派发指令末尾（已有同 thread_id 时自动去重）。"""
+        if not referenced_sessions:
+            return prompt_text
+        pending_links: list[str] = []
+        for ref in referenced_sessions:
+            tid = str(ref.get("thread_id") or "")
+            link = str(ref.get("markdown_link") or "").strip()
+            if not tid or not link:
+                continue
+            if tid in prompt_text:
+                continue
+            pending_links.append(f"- {link}")
+        if not pending_links:
+            return prompt_text
+        return f"{prompt_text.rstrip()}\n\n参考会话：\n" + "\n".join(pending_links)
+
+    @staticmethod
+    def _format_reference_developer_context(
+        referenced_sessions: list[dict[str, Any]],
+    ) -> Optional[str]:
+        """构造 UI 不可见的参考会话位置索引（仅含 cwd 与 rollout 日志路径，不灌入二手摘要避免失真）。"""
+        lines: list[str] = []
+        for ref in referenced_sessions:
+            cwd_val = str(ref.get("cwd") or "").strip()
+            rollout_path = str(ref.get("rollout_path") or "").strip()
+            if not cwd_val and not rollout_path:
+                continue
+            title = str(ref.get("title") or ref.get("short_id") or "")
+            tid = str(ref.get("thread_id") or "")
+            lines.append(f"- {title} (thread_id={tid})")
+            if cwd_val:
+                lines.append(f"  cwd: {cwd_val}")
+            if rollout_path:
+                lines.append(f"  rollout_path: {rollout_path}")
+        if not lines:
+            return None
+        return (
+            "[Codex Router 参考会话位置索引（仅供直接定位原始上下文，不含二手摘要）]\n"
+            "本次派发引用了以下上游会话。如需核查其完整执行过程、证据或结论，可直接读取对应的本地 rollout JSONL 日志，"
+            "无需盲搜 ~/.codex/sessions：\n"
+            + "\n".join(lines)
+        )
+
+    def _inject_reference_sessions_context(
+        self,
+        client: AppServerClient,
+        dest_thread_id: str,
+        referenced_sessions: list[dict[str, Any]],
+    ) -> bool:
+        """通过 UI 不可见的 thread/inject_items(role=developer) 静默提供参考会话 cwd 与 rollout 路径；不支持时温和跳过。"""
+        dev_text = self._format_reference_developer_context(referenced_sessions)
+        if not dev_text:
+            return False
+        try:
+            client.request(
+                "thread/inject_items",
+                {
+                    "threadId": dest_thread_id,
+                    "items": [
+                        {
+                            "type": "message",
+                            "role": "developer",
+                            "content": [{"type": "input_text", "text": dev_text}],
+                        }
+                    ],
+                },
+            )
+            return True
+        except RpcError as exc:
+            LOGGER.warning(
+                "向目标会话 %s 注入参考会话位置索引失败，仅保留正文可点击链接继续派发: %s",
+                dest_thread_id,
+                exc,
+            )
+            return False
+
+    @staticmethod
+    def _build_reference_receipt(
+        referenced_sessions: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """构造返回给 Router 的精简已附带参考会话回执清单。"""
+        return [
+            {
+                "thread_id": str(ref["thread_id"]),
+                "short_id": str(ref["short_id"]),
+                "title": str(ref["title"]),
+                "thread_url": str(ref["thread_url"]),
+                "cwd": str(ref.get("cwd") or ""),
+                "rollout_path": str(ref.get("rollout_path") or ""),
+            }
+            for ref in referenced_sessions
+        ]
 
     def _collect_recent_sessions_and_projects(
         self, *, recommended_cwd: Optional[str] = None
@@ -1201,6 +1424,7 @@ class RouterMcpServer:
         fork_worktree: Optional[bool],
         recent_sessions: list[dict[str, Any]],
         supplement_recent: bool,
+        resolved_cache: Optional[dict[str, dict[str, Any]]] = None,
     ) -> list[dict[str, Any]]:
         """组装统一确认卡片所需的候选会话列表（最多 5 个，携带实时状态、Git 脏态与默认策略）。"""
         git_cache: dict[str, dict[str, Any]] = {}
@@ -1231,6 +1455,7 @@ class RouterMcpServer:
             mission: str,
             progress_short: str,
             use_recommended_mode: bool,
+            is_relevant: bool,
         ) -> None:
             if not tid or tid in seen_tids or (router_tid and tid == router_tid):
                 return
@@ -1250,8 +1475,10 @@ class RouterMcpServer:
                     )
                 )
             else:
+                # 若 Router 显式标记只读不建 worktree（fork_worktree=False），切到其他忙态候选时也优先沿用 fork_shared
+                fallback_fw = False if fork_worktree is False else None
                 default_strat = (
-                    self._pick_default_busy_strategy("auto", None, git_ws)
+                    self._pick_default_busy_strategy("auto", fallback_fw, git_ws)
                     if is_busy
                     else "direct_turn_start"
                 )
@@ -1270,10 +1497,13 @@ class RouterMcpServer:
                     "mission": mission,
                     "progress_short": progress_short,
                     "default_strategy": default_strat,
+                    "is_relevant": is_relevant,
                 }
             )
 
         if primary_target is not None:
+            if resolved_cache is not None:
+                resolved_cache[str(primary_target["thread_id"])] = primary_target
             _append_candidate(
                 tid=str(primary_target["thread_id"]),
                 title=str(primary_target.get("title") or primary_target["short_id"]),
@@ -1282,6 +1512,7 @@ class RouterMcpServer:
                 mission=str(primary_target.get("mission") or ""),
                 progress_short=str(primary_target.get("progress_short") or ""),
                 use_recommended_mode=True,
+                is_relevant=True,
             )
 
         for raw_cid in candidate_thread_ids:
@@ -1294,6 +1525,8 @@ class RouterMcpServer:
                 continue
             try:
                 live_info = self._resolve_live_target(resolved_cid)
+                if resolved_cache is not None:
+                    resolved_cache[str(live_info["thread_id"])] = live_info
                 _append_candidate(
                     tid=str(live_info["thread_id"]),
                     title=str(live_info.get("title") or live_info["short_id"]),
@@ -1302,6 +1535,7 @@ class RouterMcpServer:
                     mission=str(live_info.get("mission") or ""),
                     progress_short=str(live_info.get("progress_short") or ""),
                     use_recommended_mode=len(candidates) == 0,
+                    is_relevant=True,
                 )
             except Exception as exc:
                 LOGGER.debug("读取候选会话实时状态失败，回退 SQLite 缓存: %s (%s)", cid, exc)
@@ -1315,6 +1549,7 @@ class RouterMcpServer:
                         mission=str(summary.get("mission") or ""),
                         progress_short=str(summary.get("progress_short") or ""),
                         use_recommended_mode=len(candidates) == 0,
+                        is_relevant=True,
                     )
 
         if supplement_recent:
@@ -1330,6 +1565,7 @@ class RouterMcpServer:
                     mission=str(summary.get("mission") or ""),
                     progress_short=str(summary.get("progress_short") or ""),
                     use_recommended_mode=False,
+                    is_relevant=False,
                 )
 
         return candidates
@@ -1356,7 +1592,10 @@ class RouterMcpServer:
             if git_workspace.get("dirty") or git_workspace.get("is_git_repo"):
                 return "fork_worktree"
             return "fork_shared"
-        # recommended_mode == "auto"：有 Git 仓库默认优先隔离 worktree 分叉，避免新任务默默排队或覆盖脏工作区
+        # recommended_mode == "auto"：若显式标记 fork_worktree=False（只读调研/汇总）优先共享目录分叉；
+        # 否则在 Git 仓库下默认优先隔离 worktree 分叉，避免新任务默默排队或覆盖脏工作区
+        if fork_worktree is False:
+            return "fork_shared"
         if git_workspace.get("is_git_repo"):
             return "fork_worktree"
         return "steer"
@@ -1421,14 +1660,44 @@ class RouterMcpServer:
         default_use_worktree: bool = False,
         allow_any_target: bool = False,
         render_interactive_card: bool = False,
+        reference_sessions: Optional[list[dict[str, Any]]] = None,
+        explicit_reference_ids: Optional[list[str]] = None,
+        default_reference_ids_for_new: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """持久化确认提案并生成统一派发确认载荷（优先附带原生交互卡片，保留完整文本兜底）。"""
+        normalized_refs = [
+            {
+                "thread_id": str(ref["thread_id"]),
+                "short_id": str(ref.get("short_id") or str(ref["thread_id"])[:8]),
+                "title": str(ref.get("title") or str(ref["thread_id"])[:8]),
+                "thread_url": str(ref.get("thread_url") or self._thread_url(str(ref["thread_id"]))),
+                "status": str(ref.get("status") or "unknown"),
+                "project": str(ref.get("project") or ""),
+                "cwd": str(ref.get("cwd") or ""),
+            }
+            for ref in (reference_sessions or [])
+            if str(ref.get("thread_id") or "").strip()
+        ]
+        ref_id_set = {item["thread_id"] for item in normalized_refs}
+        clean_explicit_refs = [
+            tid for tid in (explicit_reference_ids or []) if tid in ref_id_set
+        ]
+        clean_default_new_refs = (
+            [tid for tid in default_reference_ids_for_new if tid in ref_id_set]
+            if default_reference_ids_for_new is not None
+            else [item["thread_id"] for item in normalized_refs]
+        )
         effective_rec_target = recommended_target or (
             str(target["thread_id"]) if target is not None else "new_session"
         )
         effective_rec_cwd = (recommended_cwd or "").strip() or (
             str(target.get("cwd") or "").strip() if target is not None else ""
         )
+        if not effective_rec_cwd:
+            for ref_item in normalized_refs:
+                if ref_item.get("cwd"):
+                    effective_rec_cwd = str(ref_item["cwd"])
+                    break
         if not effective_rec_cwd and projects:
             effective_rec_cwd = str(projects[0].get("cwd") or "")
         effective_rec_title = (
@@ -1443,6 +1712,9 @@ class RouterMcpServer:
             "recommended_title": effective_rec_title,
             "default_use_worktree": bool(default_use_worktree),
             "confirmation_mode": confirmation_mode,
+            "reference_sessions": normalized_refs,
+            "explicit_reference_ids": clean_explicit_refs,
+            "default_reference_ids_for_new": clean_default_new_refs,
         }
         token = self._issue_confirmation_token(
             kind="dispatch",
@@ -1461,7 +1733,7 @@ class RouterMcpServer:
             }
             for idx, choice_id in enumerate(curated_strategies)
         ]
-        if target is None and not numbered_options:
+        if not numbered_options:
             numbered_options = [
                 {
                     "number": 1,
@@ -1490,6 +1762,9 @@ class RouterMcpServer:
                         "candidates": list(candidates or []),
                         "projects": list(projects or []),
                         "new_session": new_session_cfg,
+                        "reference_sessions": normalized_refs,
+                        "explicit_reference_ids": clean_explicit_refs,
+                        "default_reference_ids_for_new": clean_default_new_refs,
                     },
                     config=self.config,
                     store=self.store,
@@ -1521,6 +1796,9 @@ class RouterMcpServer:
             result["candidates"] = candidates
         if projects is not None:
             result["projects"] = projects
+        if normalized_refs:
+            result["reference_sessions"] = normalized_refs
+            result["default_reference_ids_for_new"] = clean_default_new_refs
 
         if card_info is not None:
             result["card_path"] = card_info["card_path"]
@@ -1528,9 +1806,10 @@ class RouterMcpServer:
             result["next_call_hint"] = (
                 "已生成统一交互式派发确认卡片：为避免与卡片内容重复，请仅输出 1 句简短引导"
                 "（若推荐已有会话可附 1 个可点击 Markdown 链接 `[会话标题](thread_url)` (`短ID`)，"
-                "严禁在正文中重复展开候选列表、策略说明、待派发指令或新建目录表单），"
+                "严禁在正文中重复展开候选列表、参考会话清单、策略说明、待派发指令或新建目录表单），"
                 "并在回复末尾另起独立一行一字不差原样输出 card_reference（绝不包进反引号或代码块，也不再调用 request_user_input）；"
-                "待用户点击卡片回传 [Router派发确认] 后，携 confirmation_token 与所选参数再次调用 session_dispatch 完成派发。"
+                "待用户点击卡片回传 [Router派发确认] 后，携 confirmation_token 与所选参数（若含 reference_thread_ids 含空数组 [] 须原样透传）"
+                "再次调用 session_dispatch 完成派发，并在回执中列出已附带的 referenced_sessions 可点击链接。"
             )
         else:
             result["next_call_hint"] = (
@@ -1553,6 +1832,7 @@ class RouterMcpServer:
         prompt_text: str,
         strategy: str,
         confirmation_mode: str,
+        reference_thread_ids: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """真正向 app-server 执行已确认的派发策略，并写入 dispatch_audit 审计记录。"""
         client = self._get_app_client()
@@ -1560,6 +1840,15 @@ class RouterMcpServer:
         target_url = self._thread_url(target_tid)
         active_turn_id = target.get("active_turn_id")
         target_cwd = target.get("cwd")
+        referenced_sessions = self._resolve_reference_sessions(
+            list(reference_thread_ids or []),
+            exclude_thread_id=target_tid,
+            fetch_live=True,
+        )
+        effective_prompt = self._attach_reference_links_to_prompt(
+            prompt_text, referenced_sessions
+        )
+        reference_receipt = self._build_reference_receipt(referenced_sessions)
 
         if strategy == "direct_turn_start":
             if target["status"] == "active":
@@ -1588,6 +1877,15 @@ class RouterMcpServer:
                     recent_sessions=recent_sessions,
                     supplement_recent=cards_dir is not None,
                 )
+                reprompt_refs = self._resolve_reference_sessions(
+                    [target_tid, *list(reference_thread_ids or [])],
+                    fetch_live=False,
+                    resolved_cache={target_tid: target},
+                )
+                reprompt_explicit_refs = self._normalize_thread_id_list(
+                    list(reference_thread_ids or []),
+                    exclude_thread_ids={target_tid},
+                )
                 return self._build_text_fallback_payload(
                     target=target,
                     prompt_text=prompt_text,
@@ -1607,12 +1905,21 @@ class RouterMcpServer:
                         cards_dir is not None
                         and self.config.prefer_interactive_dispatch_card
                     ),
+                    reference_sessions=reprompt_refs,
+                    explicit_reference_ids=reprompt_explicit_refs,
                 )
             if target["status"] == "notLoaded":
                 client.request("thread/resume", {"threadId": target_tid})
+            injected_ok = (
+                self._inject_reference_sessions_context(
+                    client, target_tid, referenced_sessions
+                )
+                if referenced_sessions
+                else False
+            )
             turn_resp = client.request(
                 "turn/start",
-                {"threadId": target_tid, "input": build_text_input(prompt_text)},
+                {"threadId": target_tid, "input": build_text_input(effective_prompt)},
             )
             turn_id = turn_resp["turn"]["id"]
             dispatch_id = self.store.record_dispatch_audit(
@@ -1622,8 +1929,13 @@ class RouterMcpServer:
                 result_thread_id=target_tid,
                 result_turn_id=turn_id,
                 status="dispatched",
+                detail=(
+                    {"referenced_thread_ids": [r["thread_id"] for r in referenced_sessions]}
+                    if referenced_sessions
+                    else None
+                ),
             )
-            return {
+            resp: dict[str, Any] = {
                 "status": "dispatched",
                 "dispatch_id": dispatch_id,
                 "strategy": "direct_turn_start",
@@ -1634,6 +1946,10 @@ class RouterMcpServer:
                 "result_thread_url": target_url,
                 "result_turn_id": turn_id,
             }
+            if reference_receipt:
+                resp["referenced_sessions"] = reference_receipt
+                resp["reference_context_injected"] = injected_ok
+            return resp
 
         if strategy == "steer":
             if not active_turn_id:
@@ -1643,6 +1959,7 @@ class RouterMcpServer:
                     prompt_text=prompt_text,
                     strategy="direct_turn_start",
                     confirmation_mode=confirmation_mode,
+                    reference_thread_ids=reference_thread_ids,
                 )
             try:
                 steer_resp = client.request(
@@ -1650,7 +1967,7 @@ class RouterMcpServer:
                     {
                         "threadId": target_tid,
                         "expectedTurnId": active_turn_id,
-                        "input": build_text_input(prompt_text),
+                        "input": build_text_input(effective_prompt),
                     },
                 )
             except RpcError as exc:
@@ -1677,8 +1994,13 @@ class RouterMcpServer:
                 result_thread_id=target_tid,
                 result_turn_id=turn_id,
                 status="dispatched",
+                detail=(
+                    {"referenced_thread_ids": [r["thread_id"] for r in referenced_sessions]}
+                    if referenced_sessions
+                    else None
+                ),
             )
-            return {
+            resp = {
                 "status": "dispatched",
                 "dispatch_id": dispatch_id,
                 "strategy": "steer",
@@ -1688,6 +2010,10 @@ class RouterMcpServer:
                 "expected_turn_id": active_turn_id,
                 "result_turn_id": turn_id,
             }
+            if reference_receipt:
+                resp["referenced_sessions"] = reference_receipt
+                resp["reference_context_injected"] = False
+            return resp
 
         if strategy in ("fork_worktree", "fork_shared"):
             worktree_info: Optional[dict[str, Any]] = None
@@ -1721,9 +2047,16 @@ class RouterMcpServer:
             except RpcError:
                 pass
 
+            injected_ok = (
+                self._inject_reference_sessions_context(
+                    client, forked_tid, referenced_sessions
+                )
+                if referenced_sessions
+                else False
+            )
             turn_resp = client.request(
                 "turn/start",
-                {"threadId": forked_tid, "input": build_text_input(prompt_text)},
+                {"threadId": forked_tid, "input": build_text_input(effective_prompt)},
             )
             turn_id = turn_resp["turn"]["id"]
             self.store.upsert_session_facts(
@@ -1752,9 +2085,17 @@ class RouterMcpServer:
                 result_turn_id=turn_id,
                 worktree_path=worktree_info["worktree_path"] if worktree_info else None,
                 status="dispatched",
-                detail={"before_turn_id": active_turn_id, "worktree": worktree_info},
+                detail={
+                    "before_turn_id": active_turn_id,
+                    "worktree": worktree_info,
+                    **(
+                        {"referenced_thread_ids": [r["thread_id"] for r in referenced_sessions]}
+                        if referenced_sessions
+                        else {}
+                    ),
+                },
             )
-            return {
+            resp = {
                 "status": "dispatched",
                 "dispatch_id": dispatch_id,
                 "strategy": strategy,
@@ -1769,6 +2110,10 @@ class RouterMcpServer:
                 "before_turn_id": active_turn_id,
                 "worktree": worktree_info,
             }
+            if reference_receipt:
+                resp["referenced_sessions"] = reference_receipt
+                resp["reference_context_injected"] = injected_ok
+            return resp
 
         if strategy == "interrupt":
             if active_turn_id:
@@ -1776,9 +2121,16 @@ class RouterMcpServer:
                     "turn/interrupt",
                     {"threadId": target_tid, "turnId": active_turn_id},
                 )
+            injected_ok = (
+                self._inject_reference_sessions_context(
+                    client, target_tid, referenced_sessions
+                )
+                if referenced_sessions
+                else False
+            )
             turn_resp = client.request(
                 "turn/start",
-                {"threadId": target_tid, "input": build_text_input(prompt_text)},
+                {"threadId": target_tid, "input": build_text_input(effective_prompt)},
             )
             turn_id = turn_resp["turn"]["id"]
             dispatch_id = self.store.record_dispatch_audit(
@@ -1788,9 +2140,16 @@ class RouterMcpServer:
                 result_thread_id=target_tid,
                 result_turn_id=turn_id,
                 status="dispatched",
-                detail={"interrupted_turn_id": active_turn_id},
+                detail={
+                    "interrupted_turn_id": active_turn_id,
+                    **(
+                        {"referenced_thread_ids": [r["thread_id"] for r in referenced_sessions]}
+                        if referenced_sessions
+                        else {}
+                    ),
+                },
             )
-            return {
+            resp = {
                 "status": "dispatched",
                 "dispatch_id": dispatch_id,
                 "strategy": "interrupt",
@@ -1800,6 +2159,10 @@ class RouterMcpServer:
                 "interrupted_turn_id": active_turn_id,
                 "result_turn_id": turn_id,
             }
+            if reference_receipt:
+                resp["referenced_sessions"] = reference_receipt
+                resp["reference_context_injected"] = injected_ok
+            return resp
 
         if strategy == "queue":
             if not active_turn_id and target["status"] != "active":
@@ -1809,6 +2172,7 @@ class RouterMcpServer:
                     prompt_text=prompt_text,
                     strategy="direct_turn_start",
                     confirmation_mode=confirmation_mode,
+                    reference_thread_ids=reference_thread_ids,
                 )
             msg_id = f"router-q-{uuid.uuid4().hex[:12]}"
             try:
@@ -1816,7 +2180,7 @@ class RouterMcpServer:
                     "thread/queue/add",
                     {
                         "threadId": target_tid,
-                        "input": build_text_input(prompt_text),
+                        "input": build_text_input(effective_prompt),
                         "clientUserMessageId": msg_id,
                     },
                 )
@@ -1826,9 +2190,17 @@ class RouterMcpServer:
                     confirmation_mode=confirmation_mode,
                     result_thread_id=target_tid,
                     status="queued",
-                    detail={"client_user_message_id": msg_id, "queue_resp": queue_resp},
+                    detail={
+                        "client_user_message_id": msg_id,
+                        "queue_resp": queue_resp,
+                        **(
+                            {"referenced_thread_ids": [r["thread_id"] for r in referenced_sessions]}
+                            if referenced_sessions
+                            else {}
+                        ),
+                    },
                 )
-                return {
+                resp = {
                     "status": "queued",
                     "dispatch_id": dispatch_id,
                     "strategy": "queue",
@@ -1837,6 +2209,10 @@ class RouterMcpServer:
                     "target_thread_url": target_url,
                     "client_user_message_id": msg_id,
                 }
+                if reference_receipt:
+                    resp["referenced_sessions"] = reference_receipt
+                    resp["reference_context_injected"] = False
+                return resp
             except RpcError as exc:
                 # experimental thread/queue/add 若不可用，回传清晰说明供改选或待后续本地队列承接
                 self.store.record_dispatch_audit(
@@ -1866,6 +2242,12 @@ class RouterMcpServer:
             [str(item).strip() for item in raw_candidates if str(item or "").strip()]
             if isinstance(raw_candidates, list)
             else []
+        )
+        has_explicit_refs_arg = "reference_thread_ids" in args and isinstance(
+            args.get("reference_thread_ids"), list
+        )
+        explicit_reference_ids = self._normalize_thread_id_list(
+            args.get("reference_thread_ids"), max_items=8
         )
         recommended_target_arg = str(args.get("recommended_target") or "").strip()
         recommended_cwd_arg = str(args.get("recommended_cwd") or "").strip()
@@ -1926,12 +2308,20 @@ class RouterMcpServer:
                     args.get("name") or proposal_payload.get("recommended_title") or ""
                 ).strip()
                 create_worktree = bool(args.get("use_worktree"))
+                # 若调用方（如交互卡片）显式传入 reference_thread_ids（含空数组 []），严格以用户最终勾选为准；
+                # 否则继承提案落盘的 default_reference_ids_for_new（兜底文本确认也不丢参考会话链接）。
+                create_ref_ids = (
+                    explicit_reference_ids
+                    if has_explicit_refs_arg
+                    else list(proposal_payload.get("default_reference_ids_for_new") or [])
+                )
                 created_res = self._tool_session_create(
                     {
                         "cwd": create_cwd,
                         "prompt": verbatim_prompt,
                         "name": create_name,
                         "use_worktree": create_worktree,
+                        "reference_thread_ids": create_ref_ids,
                         "_confirmation_mode": proposal_mode,
                     }
                 )
@@ -1961,11 +2351,17 @@ class RouterMcpServer:
                 if chosen_strategy in VALID_STRATEGIES
                 else str(proposal_payload.get("default_strategy") or fallback_default)
             )
+            existing_ref_ids = (
+                explicit_reference_ids
+                if has_explicit_refs_arg
+                else list(proposal_payload.get("explicit_reference_ids") or [])
+            )
             return self._execute_strategy(
                 target=target,
                 prompt_text=verbatim_prompt,
                 strategy=effective_strategy,
                 confirmation_mode=proposal_mode,
+                reference_thread_ids=existing_ref_ids,
             )
 
         if not prompt_text:
@@ -1984,7 +2380,11 @@ class RouterMcpServer:
         primary_tid_input = raw_tid
         if not primary_tid_input and recommended_target_arg and recommended_target_arg != "new_session":
             primary_tid_input = recommended_target_arg
-        if not primary_tid_input and candidate_thread_ids:
+        if (
+            not primary_tid_input
+            and candidate_thread_ids
+            and recommended_target_arg != "new_session"
+        ):
             primary_tid_input = candidate_thread_ids[0]
 
         if not primary_tid_input and recommended_target_arg != "new_session" and not use_unified_card:
@@ -1995,22 +2395,55 @@ class RouterMcpServer:
         )
 
         # 场景 1：显式推荐新建会话（无特定主目标）或统一交互卡片模式
-        if use_unified_card or not primary_tid_input or bool(candidate_thread_ids) or recommended_target_arg == "new_session":
+        if (
+            use_unified_card
+            or not primary_tid_input
+            or bool(candidate_thread_ids)
+            or bool(explicit_reference_ids)
+            or recommended_target_arg == "new_session"
+        ):
             primary_target: Optional[dict[str, Any]] = None
             primary_git_ws: Optional[dict[str, Any]] = None
+            resolved_cache: dict[str, dict[str, Any]] = {}
             if primary_tid_input:
                 primary_target = self._resolve_live_target(primary_tid_input)
                 primary_git_ws = inspect_git_workspace(primary_target.get("cwd"))
+                resolved_cache[str(primary_target["thread_id"])] = primary_target
+
+            # 将 Router 显式传入的 reference_thread_ids 一并纳入候选列表（优先于 supplement_recent）
+            merged_explicit_candidates = list(candidate_thread_ids)
+            for ref_tid in explicit_reference_ids:
+                if ref_tid not in merged_explicit_candidates:
+                    merged_explicit_candidates.append(ref_tid)
 
             candidates = self._build_dispatch_candidates(
                 primary_target=primary_target,
                 primary_git_ws=primary_git_ws,
-                candidate_thread_ids=candidate_thread_ids,
+                candidate_thread_ids=merged_explicit_candidates,
                 recommended_mode=recommended_mode,
                 fork_worktree=fork_worktree,
                 recent_sessions=recent_sessions,
                 supplement_recent=True,
+                resolved_cache=resolved_cache,
             )
+
+            # 严格仅收集 Router 显式识别的相关会话（reference_thread_ids / thread_id / candidate_thread_ids），
+            # 绝不把 supplement_recent 自动填充的无关近期会话混入「附带参考会话链接」清单
+            relevant_raw_ids: list[str] = []
+            relevant_raw_ids.extend(explicit_reference_ids)
+            if raw_tid:
+                relevant_raw_ids.append(raw_tid)
+            if recommended_target_arg and recommended_target_arg != "new_session":
+                relevant_raw_ids.append(recommended_target_arg)
+            relevant_raw_ids.extend(candidate_thread_ids)
+            reference_sessions = self._resolve_reference_sessions(
+                relevant_raw_ids,
+                fetch_live=True,
+                resolved_cache=resolved_cache,
+            )
+            default_reference_ids_for_new = [
+                item["thread_id"] for item in reference_sessions
+            ]
 
             resolved_rec_target = recommended_target_arg
             if resolved_rec_target and resolved_rec_target != "new_session":
@@ -2028,7 +2461,11 @@ class RouterMcpServer:
                     )
                 )
 
-            if primary_target is not None and primary_git_ws is not None:
+            if (
+                resolved_rec_target != "new_session"
+                and primary_target is not None
+                and primary_git_ws is not None
+            ):
                 is_busy = primary_target["status"] == "active"
                 default_strategy = (
                     self._pick_default_busy_strategy(
@@ -2053,7 +2490,12 @@ class RouterMcpServer:
 
             if not reason_text:
                 if resolved_rec_target == "new_session":
-                    reason_text = "未命中高度匹配的历史会话，推荐在目标项目新建独立会话（也可直接切换为下方任一候选会话）。"
+                    if reference_sessions:
+                        reason_text = (
+                            f"本次任务需综合或承接 {len(reference_sessions)} 个相关上游会话，推荐新建独立会话并自动附带参考会话链接（也可勾选调整或切换为下方任一候选会话）。"
+                        )
+                    else:
+                        reason_text = "未命中高度匹配的历史会话，推荐在目标项目新建独立会话（也可直接切换为下方任一候选会话）。"
                 elif is_busy:
                     reason_text = (
                         f"目标会话正忙，优先建议 {DISPATCH_SHORT_LABELS[default_strategy]}；"
@@ -2067,7 +2509,13 @@ class RouterMcpServer:
 
             # 仅在卡片可用，或确属多候选/新建会话场景时直接走统一确认载荷；
             # 若卡片不可用且为标准单目标派发，继续沿用下方单字段 MCP Elicitation 路径
-            if use_unified_card or primary_target is None or recommended_target_arg == "new_session" or len(candidate_thread_ids) > 1:
+            if (
+                use_unified_card
+                or primary_target is None
+                or recommended_target_arg == "new_session"
+                or len(candidate_thread_ids) > 1
+                or bool(explicit_reference_ids)
+            ):
                 return self._build_text_fallback_payload(
                     target=primary_target,
                     prompt_text=prompt_text,
@@ -2090,6 +2538,9 @@ class RouterMcpServer:
                     default_use_worktree=bool(fork_worktree),
                     allow_any_target=True,
                     render_interactive_card=use_unified_card,
+                    reference_sessions=reference_sessions,
+                    explicit_reference_ids=explicit_reference_ids,
+                    default_reference_ids_for_new=default_reference_ids_for_new,
                 )
 
         target = self._resolve_live_target(raw_tid)
@@ -2205,6 +2656,12 @@ class RouterMcpServer:
         approval_policy = str(args.get("approval_policy") or "on-request")
         confirmation_token = str(args.get("confirmation_token") or "").strip()
         decision = str(args.get("decision") or "").strip()
+        has_explicit_refs_arg = "reference_thread_ids" in args and isinstance(
+            args.get("reference_thread_ids"), list
+        )
+        create_reference_ids = self._normalize_thread_id_list(
+            args.get("reference_thread_ids"), max_items=8
+        )
 
         is_high_risk = sandbox == "danger-full-access" or approval_policy == "never"
         confirmation_mode = str(args.get("_confirmation_mode") or "none")
@@ -2228,6 +2685,14 @@ class RouterMcpServer:
                     }
                 confirmation_mode = "text_fallback"
                 chosen_decision = decision or "downgrade_safe"
+                if not has_explicit_refs_arg:
+                    stored_refs = (token_record.get("payload") or {}).get(
+                        "reference_thread_ids"
+                    )
+                    if isinstance(stored_refs, list):
+                        create_reference_ids = self._normalize_thread_id_list(
+                            stored_refs, max_items=8
+                        )
             else:
                 elicit_params = self.build_high_risk_create_elicitation(
                     cwd=cwd_path,
@@ -2257,7 +2722,10 @@ class RouterMcpServer:
                         kind="high_risk_create",
                         prompt=prompt_text,
                         target_thread_id=cwd_path,
-                        payload={"allow_any_target": False},
+                        payload={
+                            "allow_any_target": False,
+                            "reference_thread_ids": create_reference_ids,
+                        },
                     )
                     is_fast_decline = (
                         outcome_status == "decline"
@@ -2318,6 +2786,13 @@ class RouterMcpServer:
             effective_cwd = worktree_info["worktree_path"]
 
         client = self._get_app_client()
+        referenced_sessions = self._resolve_reference_sessions(
+            create_reference_ids, fetch_live=True
+        )
+        effective_prompt = self._attach_reference_links_to_prompt(
+            prompt_text, referenced_sessions
+        )
+        reference_receipt = self._build_reference_receipt(referenced_sessions)
         start_resp = client.request(
             "thread/start",
             {
@@ -2333,9 +2808,16 @@ class RouterMcpServer:
         except RpcError:
             pass
 
+        injected_ok = (
+            self._inject_reference_sessions_context(
+                client, new_tid, referenced_sessions
+            )
+            if referenced_sessions
+            else False
+        )
         turn_resp = client.request(
             "turn/start",
-            {"threadId": new_tid, "input": build_text_input(prompt_text)},
+            {"threadId": new_tid, "input": build_text_input(effective_prompt)},
         )
         turn_id = turn_resp["turn"]["id"]
 
@@ -2366,9 +2848,17 @@ class RouterMcpServer:
             result_turn_id=turn_id,
             worktree_path=worktree_info["worktree_path"] if worktree_info else None,
             status="dispatched",
-            detail={"sandbox": sandbox, "approval_policy": approval_policy},
+            detail={
+                "sandbox": sandbox,
+                "approval_policy": approval_policy,
+                **(
+                    {"referenced_thread_ids": [r["thread_id"] for r in referenced_sessions]}
+                    if referenced_sessions
+                    else {}
+                ),
+            },
         )
-        return {
+        created_payload: dict[str, Any] = {
             "status": "created",
             "dispatch_id": dispatch_id,
             "thread_id": new_tid,
@@ -2383,6 +2873,10 @@ class RouterMcpServer:
             "worktree": worktree_info,
             "turn_id": turn_id,
         }
+        if reference_receipt:
+            created_payload["referenced_sessions"] = reference_receipt
+            created_payload["reference_context_injected"] = injected_ok
+        return created_payload
 
     def _tool_alerts_control(self, args: dict[str, Any]) -> dict[str, Any]:
         """实现 alerts_control：查询、确认（ack）、静默（mute/unmute）告警，以及屏蔽/恢复滞留跟进提醒。"""

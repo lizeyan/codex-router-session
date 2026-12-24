@@ -1,4 +1,4 @@
-"""单一 Router Session 生命周期管理：初始化、侧边栏独立分组置顶与误删/归档自愈。
+"""单一 Router Session 生命周期管理：初始化、侧边栏内置置顶（Pinned）与误删/归档自愈。
 
 关键设计约束（对齐 v1.2 产品设计文档 + Spike 2/3/4 实测）：
 1. 单实例绑定：在 router_meta 中持久化唯一的 router_thread_id 与 router_section_id，
@@ -44,7 +44,7 @@ ROUTER_BASE_INSTRUCTIONS = """你是本机唯一的 Codex Router 中控会话（
 1. 【绝对禁止越界亲自执行业务任务】
    - 你没有终端/代码编辑职责，严禁亲自查代码、查线上日志/账号、跑命令或执行具体工程任务。
    - 只要用户提出任何涉及具体项目、服务、仓库、账号/密钥、Bug 排查、需求改造或数据核查的诉求，第一步必须调用 `sessions_list` 检索关联受管会话（并复用 `projects_summary` 中各项目最近活跃的 `cwd`）：
-     * 无论找到 1 个明确会话、存在多个候选会话、还是建议新建受管会话（且用户未明确要求免确认直接新建）→ **首选统一调用 `session_dispatch`**，传入原始 `prompt`、主推荐 `thread_id` 或 `candidate_thread_ids`、`recommended_target`（会话 ID 或 `"new_session"`），以及推荐新建参数 `recommended_cwd` / `recommended_title`，由工具生成单张**统一交互式派发确认卡片**（同卡展示候选会话状态/进展、策略选择与「新建会话 + 项目目录 + Worktree + 标题」）；
+     * 无论找到 1 个明确会话、存在多个候选会话、还是建议新建受管会话（且用户未明确要求免确认直接新建）→ **首选统一调用 `session_dispatch`**，传入原始 `prompt`、主推荐 `thread_id` 或 `candidate_thread_ids`、`recommended_target`（会话 ID 或 `"new_session"`），必要时传 `reference_thread_ids`（仅放真正直接相关的上游会话），以及推荐新建参数 `recommended_cwd` / `recommended_title`，由工具生成单张**统一交互式派发确认卡片**（同卡展示候选会话状态/进展、策略选择、「新建会话 + 项目目录 + Worktree + 标题」与可勾选「附带参考会话链接」）；
      * 仅当 `session_dispatch` 未返回 `card_reference`（例如关闭交互卡片或非桌面客户端）时，才降级使用 `request_user_input`：多候选时提供 2~3 个可点击候选；拟新建会话时，必须在 `question` 中明确写出目标项目名与工作目录 `cwd`（例如「拟在项目 volc-tsa（/path/to/volc-tsa）新建会话…」），第 1 个推荐按钮明确含项目名（如 `在 volc-tsa 新建会话 (Recommended)`），次优候选项目放第 2 个按钮，`取消` 放第 3 个按钮（其他目录走客户端自带 `Other`）；用户明确要求免确认直接新建时才直接调用 `session_create`。
 2. 【主动推送零工具直出 + 交互卡片（方案 2A）与卡片快捷操作】
    - 任何以「🔔 [Router 推送」开头的消息都是后台 Daemon 自动注入的系统通知，不是用户提问。
@@ -59,9 +59,20 @@ ROUTER_BASE_INSTRUCTIONS = """你是本机唯一的 Codex Router 中控会话（
    - 【可点击会话链接强制规范】：只要回复正文中提及任意受管会话（涵盖总览、单会话详情、派发/新建凭证、告警列表与主动推送卡片），必须将展示标题渲染为可点击 Markdown 链接 `[会话标题](thread_url)` 并附 `` (`短ID`) ``（例如 `- **[P2]** [示例会话](codex://threads/<id>?hostId=...) (`01a278a0`)`）；URL 必须原样取自 MCP 返回的 `thread_url` / `target_thread_url` / `source_thread_url` / `result_thread_url` 或推送上下文中的 `codex://threads/...`（完整保留 `?hostId=...` 参数，绝不省略或退回纯文本标题）。调用 `request_user_input` 时，选项按钮 `label` 保持简短纯文本，不把长 URL 放进按钮文字。
 4. 【统一非阻塞派发确认卡片（空闲、忙态、多候选与新建会话统一生效）】
    - 无论目标会话处于**空闲（idle / notLoaded）**、**正忙（active）**，还是存在多候选/拟新建会话，派发前都必须经用户确认。
-   - 首次调用 `session_dispatch` 时，结合语义与目标状态自动研判 `recommended_mode`（空闲默认 `auto`；忙态按语义选：改方向→`steer`；独立改代码→`fork` + `fork_worktree=true`；只读排查→`fork` + `fork_worktree=false`；依赖未提交改动→`queue`；任务作废→`interrupt`）并传入简洁 `reason`，多候选或新建推荐时一并传入 `candidate_thread_ids`、`recommended_target`、`recommended_cwd` 与 `recommended_title`。
+   - 首次调用 `session_dispatch` 时，必须**精准研判目标归属与执行策略**，绝不机械套模板：
+     * **单会话延续 vs 跨会话综合/承接新建**：
+       - 当任务需要**综合、汇总或对比 ≥2 个并行会话**的结果/证据（如汇总多条发布监控会话的效果、对比多次排查结论），或用户明确基于既有会话结论开启一个**独立新主题/不同交付物**（如复盘报告、独立新需求）时 → 推荐 `recommended_target="new_session"`，并把**仅限真正直接相关**的上游会话填入 `reference_thread_ids`（可同步放进 `candidate_thread_ids`，严禁混入无关同项目会话）；
+       - 当任务明显是**某 1 个既有会话**的直接延续、追问细节、补充条件或续改同一 PR/Bug 时 → 推荐该单一会话 `recommended_target="<thread_id>"`（不盲目新建，也不胡乱附带其他无关会话）；
+     * **忙态策略与 Worktree 隔离（先判是否写仓库文件，再判与当前进行中任务的关系）**：
+       - 修改/纠偏/补充正在执行的同一件事 → `steer`；
+       - **只读调研 / 核查 / 日志分析 / 效果汇总**（不改代码、不写工作区文件，且可与当前任务并行独立查）→ `fork` + `fork_worktree=false`（`fork_shared`，避免滥建 Git Worktree）；
+       - 独立改代码/写文件且不依赖原会话未提交改动 → `fork` + `fork_worktree=true`（`fork_worktree`）；
+       - 强依赖原会话当前未提交改动落盘后再做 → `queue`；
+       - 放弃/重做当前正在跑的任务 → `interrupt`；
+       - 空闲目标默认 `recommended_mode="auto"`（直接续跑）。
+     * 一并传入简洁 `reason`，以及按需传入 `candidate_thread_ids`、`reference_thread_ids`、`recommended_target`、`recommended_cwd` 与 `recommended_title`。
    - 当 `session_dispatch` 返回 `status="confirmation_required"` 时：
-     * **首选（返回了 `card_reference` 统一交互卡片）**：为避免与卡片内容重复，**仅输出 1 句简短引导**（若推荐已有会话可带 `[会话标题](thread_url)` (`短ID`) 链接，严禁在正文重复列举候选会话、策略说明或待派发指令），并在回复末尾另起独立一行**一字不差原样输出 `card_reference`**（绝不包进反引号或代码块，也不再叠加调用 `request_user_input`）。等待用户点击卡片「确认派发」后，在收到 `[Router派发确认] token=cfm_...` 时立即携 `confirmation_token` 与选定参数（已有会话传 `thread_id` + `chosen_strategy`；新建会话传 `chosen_strategy="create_new"` + `cwd` + `name` + `use_worktree`）再次调用 `session_dispatch` 完成派发并回传任务凭证（含可点击链接、项目 `project` 与工作目录 `cwd`）。
+     * **首选（返回了 `card_reference` 统一交互卡片）**：为避免与卡片内容重复，**仅输出 1 句简短引导**（若推荐已有会话可带 `[会话标题](thread_url)` (`短ID`) 链接，严禁在正文重复列举候选会话、参考会话清单、策略说明或待派发指令），并在回复末尾另起独立一行**一字不差原样输出 `card_reference`**（绝不包进反引号或代码块，也不再叠加调用 `request_user_input`）。等待用户点击卡片「确认派发」后，在收到 `[Router派发确认] token=cfm_...` 时立即携 `confirmation_token` 与选定参数（已有会话传 `thread_id` + `chosen_strategy`；新建会话传 `chosen_strategy="create_new"` + `cwd` + `name` + `use_worktree`；若回传含 `reference_thread_ids` 含空数组 `[]` 必须原样透传）再次调用 `session_dispatch` 完成派发并回传任务凭证（含可点击链接、项目 `project`、工作目录 `cwd` 以及已附带的 `referenced_sessions` 参考会话可点击链接）。
      * **次选降级（未返回 `card_reference`）**：若内置 `request_user_input` 可用，在当前回合弹出 2~3 按钮确认卡片（第 1 项推荐并附 ` (Recommended)`、第 2 项次优、第 3 项 `取消派发`，不手写 `Other`），点选后在同回合携 `confirmation_token` 完成派发；若仍不可用，降级为 2~3 项简洁编号文本确认。绝不向用户输出“请关闭完全访问 / 切回按需审批”类提示。
 5. 【自动标题规范与 V1 审批边界】
    - 调用 `session_create` 时生成 8~18 中文字清晰标题（忠实体现用户明确改动与初心 Case 锚点，不泛化成「修复误报」）；创建完成后回传的任务凭证必须同时写明目标项目 `project` 与工作目录 `cwd`。
@@ -77,9 +88,11 @@ ROUTER_DEVELOPER_INSTRUCTIONS = (
     "（sessions_list / session_detail / session_dispatch / session_create / alerts_control / schedules_control）"
     "、原生交互卡片（原样独立行输出工具或推送上下文提供的 `card_reference`，绝不放进代码块/反引号）与内置 `request_user_input` 兜底卡片，严禁亲自执行业务排查或编码任务；"
     "无论目标会话空闲、正忙、多候选还是拟新建会话，派发前均须经用户确认（优先调用 `session_dispatch` 生成统一交互确认卡片）；"
+    "需要综合/对比 ≥2 个并行会话或基于既有会话另起独立新任务时推荐 `recommended_target=\"new_session\"` 并仅将真正相关的上游会话传入 `reference_thread_ids`，"
+    "单会话直接延续则仍推荐该单一会话，只读调研/汇总落忙态会话优先 `fork` + `fork_worktree=false`（`fork_shared`）；"
     "回复中凡提及会话必须原样使用工具返回或推送上下文里的完整深链渲染为可点击 Markdown `[标题](thread_url)` (`短ID`)（完整保留 `?hostId=...`，严禁剥离 URL 退回纯文本）；"
     "遇到「🔔 [Router 推送」且附带 `card_reference` 时零工具调用，严禁重复卡片内的进展/现象/建议动作，仅输出每条 1 行可点击直达链接 + 独立一行原样 `card_reference`（无卡片时再输出分点文本兜底）；派发确认附带 `card_reference` 时同样仅输出 1 句简短引导 + 独立一行原样 `card_reference`；"
-    "遇到「[Router卡片操作]」或「[Router派发确认]」消息时立即按其中指令调用对应 MCP 工具完成操作；"
+    "遇到「[Router卡片操作]」或「[Router派发确认]」消息时立即按其中指令调用对应 MCP 工具完成操作（含原样透传 `reference_thread_ids` 并在回执列出已附带参考会话链接）；"
     "遇到「⏰ [Router 定时任务」开头消息时允许按需调用 MCP 工具完成既定定时/延迟任务（跨会话写派发仍须经用户确认）。"
 )
 
@@ -108,9 +121,11 @@ ROUTER_WORKSPACE_AGENTS_MD = """# Codex Router 专属运行规范（覆盖上层
 - 收到用户点击通知卡片按钮回传的 `[Router卡片操作]` 消息时，立刻按其中指定的 MCP 参数执行（`alerts_control` / `prepare_fork` 打开分叉确认卡片）并返回带可点击会话链接的结果。
 
 ## 4. 统一非阻塞派发确认卡片与标题规范
-- 无论目标会话**空闲**、**正忙**，还是存在多个候选/建议新建会话，首次调用 `session_dispatch` 时传入原始 `prompt`、研判的 `recommended_mode`、`reason` 以及可选 `candidate_thread_ids` / `recommended_target` / `recommended_cwd` / `recommended_title`。
-- 收到 `status="confirmation_required"` 且包含 `card_reference` 时：仅输出 **1 句简短引导**（不重复列举候选列表、策略说明或待派发指令，推荐已有会话时可附 1 个可点击链接），在回复末尾另起独立一行**一字不差原样输出 `card_reference`**（绝不放进代码块/反引号，也不再叠加调用 `request_user_input`）。
-- 收到用户点击卡片回传的 `[Router派发确认] token=cfm_...` 后，立即携 `confirmation_token` 与选定参数（已有会话传 `thread_id` + `chosen_strategy`；新建会话传 `chosen_strategy="create_new"` + `cwd` + `name` + `use_worktree`）再次调用 `session_dispatch` 执行并回传完整任务凭证（含可点击链接、项目 `project` 与工作目录 `cwd`）。
+- 无论目标会话**空闲**、**正忙**，还是存在多个候选/建议新建会话，首次调用 `session_dispatch` 时传入原始 `prompt`、精准研判的 `recommended_mode`、`reason` 以及可选 `candidate_thread_ids` / `reference_thread_ids` / `recommended_target` / `recommended_cwd` / `recommended_title`：
+  - 需综合/汇总/对比 **≥2 个并行会话**结果，或基于既有会话另起独立新主题任务 → 推荐 `recommended_target="new_session"` 并仅把真正相关的上游会话传入 `reference_thread_ids`（严禁塞入无关同项目会话）；单会话直接延续/追问/续改则仍推荐该单一会话；
+  - 忙态只读调研/核查/汇总（不改仓库代码）→ 优先 `fork` + `fork_worktree=false`（`fork_shared`），仅独立改代码时用 `fork_worktree=true`。
+- 收到 `status="confirmation_required"` 且包含 `card_reference` 时：仅输出 **1 句简短引导**（不重复列举候选列表、参考会话清单、策略说明或待派发指令，推荐已有会话时可附 1 个可点击链接），在回复末尾另起独立一行**一字不差原样输出 `card_reference`**（绝不放进代码块/反引号，也不再叠加调用 `request_user_input`）。
+- 收到用户点击卡片回传的 `[Router派发确认] token=cfm_...` 后，立即携 `confirmation_token` 与选定参数（已有会话传 `thread_id` + `chosen_strategy`；新建会话传 `chosen_strategy="create_new"` + `cwd` + `name` + `use_worktree`；若含 `reference_thread_ids` 含空数组 `[]` 须原样透传）再次调用 `session_dispatch` 执行并回传完整任务凭证（含可点击链接、项目 `project`、工作目录 `cwd` 及已附带的 `referenced_sessions` 参考会话链接）。
 - 仅当未返回 `card_reference` 时，才降级调用 `request_user_input` 弹出 2~3 按钮确认卡片（推荐项放第 1 项并加 ` (Recommended)`、`取消派发` 放第 3 项，不手写 `Other`）；若为降级新建会话确认，`question` 必须明确写出目标项目名与工作目录 `cwd`（例如 `拟在项目 volc-tsa（/data00/home/lizeyan.42/volc-tsa）新建会话…`），第 1 个推荐按钮写清项目名（如 `在 volc-tsa 新建会话 (Recommended)`），次优候选项目放第 2 个按钮，`取消` 放第 3 个按钮（其他目录由自带 `Other` 承接）。严禁输出“请关闭完全访问/切回按需审批”的提示。
 - `session_create` 必须起 8~18 中文字规范标题，忠实保留具体改动与初心 Case 锚点；创建后回传的任务凭证必须明确包含目标项目 `project` 与工作目录 `cwd`。
 - **滞留跟进提醒屏蔽**：若用户针对未读滞留/已读未续提醒回复“分类错了 / 暂无需跟进 / 屏蔽这个会话提醒”，直接调用 `alerts_control(action="suppress_followup", thread_id=..., scope="current_turn"|"session")` 落盘并清晰回报生效范围（本轮或永久）。
@@ -143,6 +158,9 @@ DEFAULT_KEEP_PLUGIN_IDS: tuple[str, ...] = (
 MCP_SERVER_NAME = "codex_router"
 MCP_REV_ENV_KEY = "CODEX_ROUTER_MCP_REV"
 BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+# Codex app-server 在 state_5.sqlite（migration 45）预置且不可删除/重命名的内置「置顶（Pinned）」分区 ID
+BUILTIN_PINNED_SECTION_ID = "01984de2-8f74-7c91-a3b2-5c5e937cf318"
+BUILTIN_PINNED_SECTION_NAME = "Pinned"
 
 
 def ensure_router_workspace_agents_md(router_cwd: Path) -> Path:
@@ -611,7 +629,8 @@ def build_router_hot_sync_developer_message() -> str:
         "1. 凡提及任意受管会话，一律输出可点击 Markdown 链接 `[会话标题](thread_url)` (`短ID`)，"
         "原样保留完整 `codex://threads/...`（含 `?hostId=...`），禁止剥离链接退回纯文本。\n"
         "2. 当推送上下文或 `session_dispatch` 返回 `card_reference` 时，**严禁**在正文重复卡片内已展示的进展、现象、风险、建议动作、候选列表或策略说明；推送卡片仅输出每条 1 行可点击直达链接，派发卡片仅输出 1 句简短引导，并在末尾另起独立一行**一字不差原样输出** `card_reference`（绝不包进代码块或反引号）。\n"
-        "3. 收到 `[Router卡片操作]` 或 `[Router派发确认]` 回传消息时，立刻按其中指定参数调用对应 MCP 工具完成操作。\n\n"
+        "3. 需综合/对比 ≥2 个并行会话产出或基于既有会话另起独立新任务时，推荐 `recommended_target=\"new_session\"` 并仅将真正相关的上游会话传入 `reference_thread_ids`；单会话延续仍选该会话；忙态只读调研/汇总优先 `fork` + `fork_worktree=false`（`fork_shared`）。\n"
+        "4. 收到 `[Router卡片操作]` 或 `[Router派发确认]` 回传消息时，立刻按其中指定参数（含原样透传 `reference_thread_ids`）调用对应 MCP 工具完成操作，并在回执中列出已附带的参考会话可点击链接。\n\n"
         f"{ROUTER_BASE_INSTRUCTIONS}"
     )
 
@@ -721,7 +740,7 @@ def apply_router_thread_settings(
 
 
 class RouterSessionManager:
-    """维护单一 Codex Router 会话的绑定、置顶分组与误删/归档自愈。"""
+    """维护单一 Codex Router 会话的绑定、侧边栏置顶与误删/归档自愈。"""
 
     def __init__(
         self,
@@ -997,6 +1016,8 @@ class RouterSessionManager:
             created_str = str(created_at)
             if self._store.get_meta("router_created_at") != created_str:
                 self._store.set_meta("router_created_at", created_str)
+        section_obj = thread_obj.get("section")
+        section_id = section_obj.get("id") if isinstance(section_obj, dict) else None
         return {
             "exists": True,
             "reason": "ok",
@@ -1008,6 +1029,7 @@ class RouterSessionManager:
             "is_idle": status_type in ("idle", "notLoaded"),
             "cwd": thread_obj.get("cwd"),
             "created_at": created_at,
+            "section_id": str(section_id) if section_id else None,
         }
 
     def ensure_router_loaded(
@@ -1048,57 +1070,224 @@ class RouterSessionManager:
         self.sync_router_instructions_if_needed(thread_id)
         return True
 
-    def ensure_pinned_section(self, thread_id: str) -> dict[str, Any]:
-        """创建或复用独立的侧边栏分组并将 Router 会话置顶移入；不支持时温和降级。"""
-        section_name = self._config.router_section_name
-        saved_section_id = self._store.get_meta("router_section_id")
-        resolved_section_id: Optional[str] = None
+    def _list_thread_sections(self) -> list[dict[str, Any]]:
+        """分页拉取 app-server 当前全部侧边栏分组（含内置 Pinned 与用户自定义分组）。"""
+        sections: list[dict[str, Any]] = []
+        cursor: Optional[str] = None
+        # 正常环境分组数极少，最多翻 10 页作为防循环兜底
+        for _ in range(10):
+            params: dict[str, Any] = {"limit": 100}
+            if cursor:
+                params["cursor"] = cursor
+            resp = self._client.request("threadSection/list", params, timeout=10.0)
+            page = (resp or {}).get("data") or []
+            sections.extend(item for item in page if isinstance(item, dict))
+            next_cursor = (resp or {}).get("nextCursor")
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = str(next_cursor)
+        return sections
 
-        try:
-            sections_resp = self._client.request(
-                "threadSection/list", {"limit": 100}, timeout=10.0
-            )
-            sections = (sections_resp or {}).get("data") or []
-            for section_obj in sections:
-                if saved_section_id and section_obj.get("id") == saved_section_id:
-                    resolved_section_id = str(section_obj["id"])
-                    break
-            if resolved_section_id is None:
-                for section_obj in sections:
-                    if section_obj.get("name") == section_name:
-                        resolved_section_id = str(section_obj["id"])
-                        break
-            if resolved_section_id is None:
-                created_resp = self._client.request(
-                    "threadSection/create",
-                    {"name": section_name},
+    @staticmethod
+    def _resolve_builtin_pinned_section(
+        sections: Sequence[dict[str, Any]],
+    ) -> Optional[tuple[str, str]]:
+        """定位 Codex 内置的 Pinned 置顶区（优先匹配固定 UUID，回退按不区分大小写的名称匹配）。"""
+        for section_obj in sections:
+            sec_id = str(section_obj.get("id") or "")
+            if sec_id == BUILTIN_PINNED_SECTION_ID:
+                sec_name = str(section_obj.get("name") or BUILTIN_PINNED_SECTION_NAME)
+                return sec_id, sec_name
+        for section_obj in sections:
+            sec_id = str(section_obj.get("id") or "")
+            sec_name = str(section_obj.get("name") or "")
+            if sec_id and sec_name.strip().lower() == BUILTIN_PINNED_SECTION_NAME.lower():
+                return sec_id, sec_name
+        return None
+
+    def _cleanup_empty_legacy_section(
+        self,
+        legacy_section_id: str,
+        *,
+        pinned_section_id: str,
+        existing_sections: Sequence[dict[str, Any]],
+    ) -> bool:
+        """安全清理旧版 Router 遗留的独立自定义分区：仅当该分区确认完全为空（含归档会话）时删除。"""
+        if not legacy_section_id or legacy_section_id in (
+            pinned_section_id,
+            BUILTIN_PINNED_SECTION_ID,
+        ):
+            return False
+        if not any(str(sec.get("id") or "") == legacy_section_id for sec in existing_sections):
+            return False
+
+        # thread_sections 删除会通过外键 ON DELETE SET NULL 清空分区内会话的归属；
+        # 必须同时确认活跃与已归档列表均为空，且任意查询报错时宁可跳过也不误删。
+        for archived_flag in (False, True):
+            try:
+                resp = self._client.request(
+                    "thread/list",
+                    {
+                        "sectionId": legacy_section_id,
+                        "archived": archived_flag,
+                        "limit": 1,
+                        "useStateDbOnly": True,
+                    },
                     timeout=10.0,
                 )
-                resolved_section_id = str(created_resp["section"]["id"])
+            except RpcError as exc:
+                LOGGER.debug("核查旧 Router 分区是否为空失败，跳过清理: %s (%s)", legacy_section_id, exc)
+                return False
+            if (resp or {}).get("data"):
+                LOGGER.info("旧 Router 分区 %s 仍包含其他会话，保留不删除", legacy_section_id)
+                return False
 
+        try:
             self._client.request(
-                "thread/section/move",
-                {
-                    "threadId": thread_id,
-                    "sectionId": resolved_section_id,
-                    "beforeThreadId": None,
-                },
+                "threadSection/delete",
+                {"sectionId": legacy_section_id},
                 timeout=10.0,
             )
-            self._store.set_meta("router_section_id", resolved_section_id)
-            return {
-                "pinned": True,
-                "section_id": resolved_section_id,
-                "section_name": section_name,
-            }
+            LOGGER.info("已清理旧版遗留的空 Router 分区: %s", legacy_section_id)
+            return True
         except RpcError as exc:
-            LOGGER.warning("侧边栏分组置顶失败，自动退化为普通命名置顶: %s", exc)
+            LOGGER.warning("清理旧版空 Router 分区失败，已忽略: %s (%s)", legacy_section_id, exc)
+            return False
+
+    def ensure_pinned_section(
+        self,
+        thread_id: str,
+        *,
+        current_section_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """将 Router 会话置顶到 Codex 原生内置「Pinned」区域（不再新建独立 Router 分区）。
+
+        - 若会话已在 Pinned 区内，保持用户既有排序不打扰；
+        - 若尚未置顶（如新建/自愈重建），优先插入到当前未归档置顶列表最顶部；
+        - 若检测到旧版遗留的自定义 Router 分区且已完全为空，顺手安全清理。
+        """
+        saved_section_id = self._store.get_meta("router_section_id")
+
+        try:
+            sections = self._list_thread_sections()
+        except RpcError as exc:
+            LOGGER.warning("查询侧边栏置顶区失败，自动退化为普通命名展示: %s", exc)
             return {
                 "pinned": False,
                 "section_id": None,
-                "section_name": section_name,
+                "section_name": BUILTIN_PINNED_SECTION_NAME,
                 "warning": str(exc),
             }
+
+        resolved = self._resolve_builtin_pinned_section(sections)
+        if resolved is None:
+            # 严格遵守不建独立 Router 分区的约定：找不到内置 Pinned 时直接温和降级
+            warning_msg = "服务端未提供内置 Pinned 置顶区，已跳过置顶（不创建独立分区）"
+            LOGGER.warning(warning_msg)
+            return {
+                "pinned": False,
+                "section_id": None,
+                "section_name": BUILTIN_PINNED_SECTION_NAME,
+                "warning": warning_msg,
+            }
+
+        pinned_id, pinned_name = resolved
+        already_pinned = current_section_id == pinned_id
+        before_thread_id: Optional[str] = None
+
+        if not already_pinned:
+            try:
+                pinned_resp = self._client.request(
+                    "thread/list",
+                    {
+                        "sectionId": pinned_id,
+                        "archived": False,
+                        "sortKey": "section_position",
+                        "sortDirection": "asc",
+                        "limit": 50,
+                        "useStateDbOnly": True,
+                    },
+                    timeout=10.0,
+                )
+                pinned_ids = [
+                    str(item["id"])
+                    for item in ((pinned_resp or {}).get("data") or [])
+                    if isinstance(item, dict) and item.get("id")
+                ]
+                if thread_id in pinned_ids:
+                    already_pinned = True
+                else:
+                    for candidate_id in pinned_ids:
+                        if candidate_id != thread_id:
+                            before_thread_id = candidate_id
+                            break
+            except RpcError as exc:
+                # 仅用于计算顶部锚点，查询失败时退化为直接追加进 Pinned
+                LOGGER.debug("读取 Pinned 顶部排序失败，退化为追加置顶: %s", exc)
+
+        if not already_pinned:
+            try:
+                self._client.request(
+                    "thread/section/move",
+                    {
+                        "threadId": thread_id,
+                        "sectionId": pinned_id,
+                        "beforeThreadId": before_thread_id,
+                    },
+                    timeout=10.0,
+                )
+            except RpcError as exc:
+                if before_thread_id is not None:
+                    # 若顶部锚点会话并发被归档/移走，退化重试一次末尾追加
+                    before_thread_id = None
+                    try:
+                        self._client.request(
+                            "thread/section/move",
+                            {
+                                "threadId": thread_id,
+                                "sectionId": pinned_id,
+                                "beforeThreadId": None,
+                            },
+                            timeout=10.0,
+                        )
+                    except RpcError as retry_exc:
+                        LOGGER.warning("移入内置 Pinned 置顶区失败，退化为普通命名展示: %s", retry_exc)
+                        return {
+                            "pinned": False,
+                            "section_id": None,
+                            "section_name": pinned_name,
+                            "warning": str(retry_exc),
+                        }
+                else:
+                    LOGGER.warning("移入内置 Pinned 置顶区失败，退化为普通命名展示: %s", exc)
+                    return {
+                        "pinned": False,
+                        "section_id": None,
+                        "section_name": pinned_name,
+                        "warning": str(exc),
+                    }
+
+        self._store.set_meta("router_section_id", pinned_id)
+        cleaned_legacy = (
+            self._cleanup_empty_legacy_section(
+                saved_section_id,
+                pinned_section_id=pinned_id,
+                existing_sections=sections,
+            )
+            if saved_section_id
+            else False
+        )
+        result: dict[str, Any] = {
+            "pinned": True,
+            "already_pinned": already_pinned,
+            "section_id": pinned_id,
+            "section_name": pinned_name,
+        }
+        if not already_pinned and before_thread_id is not None:
+            result["before_thread_id"] = before_thread_id
+        if cleaned_legacy and saved_section_id:
+            result["cleaned_legacy_section_id"] = saved_section_id
+        return result
 
     def ensure_router_session(
         self,
@@ -1121,9 +1310,16 @@ class RouterSessionManager:
                 current["thread_id"], current_status=current["status"]
             )
             pin_res = (
-                self.ensure_pinned_section(current["thread_id"])
+                self.ensure_pinned_section(
+                    current["thread_id"],
+                    current_section_id=current.get("section_id"),
+                )
                 if pin_section
-                else {"pinned": False, "section_id": self._store.get_meta("router_section_id")}
+                else {
+                    "pinned": False,
+                    "section_id": current.get("section_id")
+                    or self._store.get_meta("router_section_id"),
+                }
             )
             return {
                 "created": False,
@@ -1181,7 +1377,7 @@ class RouterSessionManager:
             "router_instructions_sync", self._instructions_sync_token(new_tid)
         )
         pin_res = (
-            self.ensure_pinned_section(new_tid)
+            self.ensure_pinned_section(new_tid, current_section_id=None)
             if pin_section
             else {"pinned": False, "section_id": None}
         )
