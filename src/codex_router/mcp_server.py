@@ -36,10 +36,13 @@ from codex_router.config import RouterConfig, resolve_thread_link_host_id
 from codex_router.extractor import (
     build_thread_url,
     clean_user_prompt,
+    extract_source_kind,
+    extract_subagent_parent_id,
     extract_user_text_from_item,
     format_duration,
     format_thread_markdown_link,
     infer_project_name,
+    is_thread_archived,
     short_cwd,
     truncate_text,
 )
@@ -103,7 +106,7 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
         "name": "sessions_list",
         "description": (
             "获取当前受管顶层会话的实时事实态、展示标题、总览档全会话摘要（mission + <=50字 progress_short）、"
-            "子代理聚合与未处理告警。scope=search 时按需检索历史/归档会话。"
+            "子代理聚合与未处理告警。scope=archived 检索已归档会话；scope=search 联合检索非归档历史与已归档会话。"
         ),
         "annotations": TOOL_ANNOTATIONS,
         "inputSchema": {
@@ -111,16 +114,16 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
             "properties": {
                 "scope": {
                     "type": "string",
-                    "enum": ["recent", "active", "search"],
-                    "description": "recent=最近活跃窗口与已加载会话（默认）；active=仅运行中；search=检索历史会话",
+                    "enum": ["recent", "active", "archived", "search"],
+                    "description": "recent=最近活跃窗口与已加载会话（默认）；active=仅运行中；archived=仅检索已归档会话；search=联合检索历史与已归档会话",
                 },
                 "query": {
                     "type": "string",
-                    "description": "可选关键字过滤（匹配标题/摘要/路径；scope=search 时透传 app-server searchTerm）",
+                    "description": "可选关键字过滤（支持空格与中英文混合多词匹配标题、首条预览、历史摘要、术语表与目录）",
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "可选工作目录过滤子串或绝对路径",
+                    "description": "可选工作目录或项目名过滤子串（支持子串或绝对路径）",
                 },
             },
             "required": [],
@@ -129,7 +132,7 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
     {
         "name": "session_detail",
         "description": (
-            "查看单个会话的完整详版摘要（progress_detail + session_glossary）、近期时间正序轨迹、"
+            "查看单个会话（含已归档会话，只读不取消归档）的完整详版摘要（progress_detail + session_glossary）、近期时间正序轨迹、"
             "排队任务（thread/queue/list）、Git 工作区脏状态及异常诊断详情。"
         ),
         "annotations": TOOL_ANNOTATIONS,
@@ -157,6 +160,7 @@ TOOLS_DEFINITION: list[dict[str, Any]] = [
             "首次调用持久化原始 prompt 与单次 confirmation_token，优先生成非阻塞交互式确认卡片（返回 card_reference，"
             "单卡支持选候选会话/策略及「新建会话 + 项目目录 + Worktree + 标题」），不可用时自动降级为单字段 Elicitation、"
             "request_user_input 或纯文本确认；用户确认后携带 confirmation_token 与选定参数执行。"
+            "若目标为已归档会话，确认直接派发将自动取消归档并恢复续跑；选择分叉（fork）时原会话保持归档态。"
         ),
         "annotations": TOOL_ANNOTATIONS,
         "inputSchema": {
@@ -849,50 +853,318 @@ class RouterMcpServer:
 
     # ---------- 6 个 MCP 工具实现 ----------
 
+    @staticmethod
+    def _normalize_unix_ts(raw_ts: Any) -> int:
+        """统一将秒级或毫秒级时间戳归一化为整型秒级 Unix 时间戳。"""
+        try:
+            val = float(raw_ts or 0)
+        except (TypeError, ValueError):
+            return 0
+        if val <= 0:
+            return 0
+        if val > 10_000_000_000:
+            val /= 1000.0
+        return int(val)
+
+    @staticmethod
+    def _tokenize_search_query(query_text: str) -> tuple[list[str], list[str]]:
+        """将中英文混合检索词拆分为主匹配词与中文长词回退二元组，提升归档会话召回精度。"""
+        raw = query_text.strip().lower()
+        if not raw:
+            return [], []
+        segments = [
+            seg
+            for seg in re.split(
+                r"[\s,.;:!?/\\()\[\]{}<>\"'`~|，。、；：！？（）【】「」『』《》—·]+",
+                raw,
+            )
+            if seg
+        ]
+        primary: list[str] = []
+        seen_primary: set[str] = set()
+        bigrams: list[str] = []
+        seen_bigrams: set[str] = set()
+
+        def _add_primary(tok: str) -> None:
+            if not tok or tok in seen_primary:
+                return
+            seen_primary.add(tok)
+            primary.append(tok)
+
+        for seg in segments:
+            # 在 ASCII 词块与中文字符边界处自然切分（如 "agent会话修复" -> ["agent", "会话修复"]）
+            pieces = re.findall(r"[a-z0-9][a-z0-9_.-]*|[\u4e00-\u9fff]+", seg)
+            if not pieces:
+                _add_primary(seg)
+                continue
+            for piece in pieces:
+                is_cjk = bool(re.fullmatch(r"[\u4e00-\u9fff]+", piece))
+                if is_cjk:
+                    _add_primary(piece)
+                    # 长度 >=4 的连续中文词补充 2 字二元组回退，避免语序微调导致漏召回
+                    if len(piece) >= 4:
+                        for idx in range(len(piece) - 1):
+                            bg = piece[idx : idx + 2]
+                            if bg not in seen_bigrams:
+                                seen_bigrams.add(bg)
+                                bigrams.append(bg)
+                else:
+                    if len(piece) >= 2 or len(pieces) == 1:
+                        _add_primary(piece)
+                    # 含连字符/下划线的复合英文词补充拆分子词（如 tool_search -> tool, search）
+                    if "_" in piece or "-" in piece or "." in piece:
+                        for sub in re.split(r"[_.-]+", piece):
+                            if len(sub) >= 2:
+                                _add_primary(sub)
+        return primary, bigrams
+
+    def _fetch_indexed_threads(
+        self,
+        client: Any,
+        *,
+        archived: bool,
+        max_items: int = 200,
+        router_tid: Optional[str] = None,
+    ) -> list[tuple[dict[str, Any], bool]]:
+        """通过 app-server state-db 索引分页拉取近期顶层历史/归档会话，避免扫描磁盘巨型 rollout。"""
+        collected: list[tuple[dict[str, Any], bool]] = []
+        seen_ids: set[str] = set()
+        cursor: Optional[str] = None
+        max_pages = 4
+        for _ in range(max_pages):
+            if len(collected) >= max_items:
+                break
+            rpc_params: dict[str, Any] = {
+                "limit": min(100, max_items),
+                "sortKey": "updated_at",
+                "archived": bool(archived),
+                "useStateDbOnly": True,
+            }
+            if cursor:
+                rpc_params["cursor"] = cursor
+            resp = client.request("thread/list", rpc_params) or {}
+            batch = resp.get("data") or []
+            if not batch:
+                break
+            for thread_obj in batch:
+                tid = str(thread_obj.get("id") or "").strip()
+                if not tid or tid in seen_ids:
+                    continue
+                if router_tid and tid == router_tid:
+                    continue
+                if extract_source_kind(thread_obj) in ("exec", "subAgent"):
+                    continue
+                if extract_subagent_parent_id(thread_obj):
+                    continue
+                seen_ids.add(tid)
+                raw_path = str(thread_obj.get("path") or "").strip()
+                if is_thread_archived(thread_obj):
+                    eff_archived = True
+                elif raw_path and "sessions" in Path(raw_path).parts:
+                    eff_archived = False
+                else:
+                    eff_archived = bool(archived)
+                collected.append((thread_obj, eff_archived))
+                if len(collected) >= max_items:
+                    break
+            next_cursor = resp.get("nextCursor")
+            if not next_cursor or str(next_cursor) == cursor:
+                break
+            cursor = str(next_cursor)
+        return collected
+
+    def _search_indexed_threads(
+        self,
+        *,
+        scope: str,
+        query_text: str,
+        cwd_filter: str,
+        effective_host_id: str,
+        now_ts: float,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """检索归档或全量历史会话：合并 app-server 索引元数据与 SQLite 历史摘要并按多词相关性排序。"""
+        client = self._get_app_client()
+        router_tid = self.store.get_meta("router_thread_id")
+        merged: dict[str, tuple[dict[str, Any], bool]] = {}
+
+        if scope == "archived":
+            batches = [
+                self._fetch_indexed_threads(
+                    client, archived=True, max_items=200, router_tid=router_tid
+                )
+            ]
+        else:
+            batches = [
+                self._fetch_indexed_threads(
+                    client, archived=False, max_items=100, router_tid=router_tid
+                ),
+                self._fetch_indexed_threads(
+                    client, archived=True, max_items=200, router_tid=router_tid
+                ),
+            ]
+
+        for batch in batches:
+            for thread_obj, eff_archived in batch:
+                tid = str(thread_obj["id"])
+                if tid in merged:
+                    prev_obj, prev_arch = merged[tid]
+                    merged[tid] = (prev_obj, prev_arch or eff_archived)
+                else:
+                    merged[tid] = (thread_obj, eff_archived)
+
+        cached_by_id = self.store.get_sessions_by_ids(list(merged.keys()))
+        cwd_lower = cwd_filter.lower()
+        query_lower = query_text.lower()
+        primary_tokens, fallback_bigrams = self._tokenize_search_query(query_text)
+        scored_rows: list[tuple[int, int, dict[str, Any]]] = []
+
+        for tid, (thread_obj, eff_archived) in merged.items():
+            raw_cwd = str(thread_obj.get("cwd") or "")
+            project_name = infer_project_name(raw_cwd)
+            if cwd_lower and (
+                cwd_lower not in raw_cwd.lower()
+                and cwd_lower not in project_name.lower()
+            ):
+                continue
+
+            stored = cached_by_id.get(tid) or {}
+            summary = stored.get("summary") or {}
+            preview_clean = clean_user_prompt(thread_obj.get("preview"), 160)
+            display_title = (
+                stored.get("display_title")
+                or thread_obj.get("name")
+                or truncate_text(preview_clean or thread_obj.get("preview"), 32)
+                or tid[:8]
+            )
+            updated_at = self._normalize_unix_ts(
+                thread_obj.get("updatedAt") or thread_obj.get("createdAt")
+            )
+
+            score = 0
+            if query_lower:
+                title_text = f"{display_title} {thread_obj.get('name') or ''}".lower()
+                project_cwd_text = f"{project_name} {raw_cwd}".lower()
+                glossary_obj = summary.get("session_glossary") or {}
+                glossary_text = (
+                    " ".join(f"{k} {v}" for k, v in glossary_obj.items())
+                    if isinstance(glossary_obj, dict)
+                    else ""
+                )
+                summary_text = " ".join(
+                    str(part or "")
+                    for part in (
+                        summary.get("mission"),
+                        summary.get("progress_short"),
+                        summary.get("progress_detail"),
+                        summary.get("next_step"),
+                        glossary_text,
+                    )
+                ).lower()
+                preview_text = f"{preview_clean} {tid}".lower()
+
+                if query_lower in title_text:
+                    score += 12
+                elif query_lower in summary_text or query_lower in preview_text:
+                    score += 6
+
+                primary_hits = 0
+                for tok in primary_tokens:
+                    if tok in title_text:
+                        score += 10
+                        primary_hits += 1
+                    elif tok in summary_text:
+                        score += 7
+                        primary_hits += 1
+                    elif tok in project_cwd_text:
+                        score += 6
+                        primary_hits += 1
+                    elif tok in preview_text:
+                        score += 5
+                        primary_hits += 1
+
+                bigram_hits = 0
+                for bg in fallback_bigrams:
+                    if bg in title_text:
+                        score += 3
+                        bigram_hits += 1
+                    elif (
+                        bg in summary_text
+                        or bg in preview_text
+                        or bg in project_cwd_text
+                    ):
+                        score += 2
+                        bigram_hits += 1
+
+                if primary_hits > 0:
+                    score += primary_hits * 4
+                    if primary_tokens and primary_hits == len(primary_tokens):
+                        score += 10
+                elif fallback_bigrams:
+                    # 未命中主词时要求至少命中 2 个二元组，防止单泛词（如仅含“会话”）造成噪声召回
+                    min_bg = min(2, len(fallback_bigrams))
+                    if bigram_hits < min_bg:
+                        continue
+                if score <= 0:
+                    continue
+
+            status_obj = thread_obj.get("status") or {}
+            entry: dict[str, Any] = {
+                "thread_id": tid,
+                "short_id": tid[:8],
+                "thread_url": build_thread_url(tid, host_id=effective_host_id),
+                "display_title": display_title,
+                "project": project_name,
+                "status": status_obj.get("type") or "notLoaded",
+                "cwd": short_cwd(raw_cwd),
+                "archived": bool(eff_archived),
+                "updated_at": updated_at,
+                "updated_at_local": format_local_time(updated_at) if updated_at else "",
+            }
+            if summary.get("mission"):
+                entry["mission"] = summary["mission"]
+            if summary.get("progress_short"):
+                entry["progress_short"] = summary["progress_short"]
+            if preview_clean:
+                entry["preview"] = preview_clean
+            scored_rows.append((score, updated_at, entry))
+
+        if query_lower:
+            scored_rows.sort(key=lambda item: (-item[0], -item[1]))
+        else:
+            scored_rows.sort(key=lambda item: -item[1])
+
+        matched = [item[2] for item in scored_rows[:limit]]
+        result: dict[str, Any] = {
+            "scope": scope,
+            "count": len(matched),
+            "scanned_count": len(merged),
+            "now_local": format_local_time(now_ts),
+            "sessions": matched,
+        }
+        if not matched:
+            result["hint"] = (
+                "未在已扫描的会话元数据中匹配到结果，可尝试更换更短的独立关键词、放宽 cwd/项目过滤，"
+                "或不带 query 按最近归档时间浏览后再用 session_detail 核对。"
+            )
+        return result
+
     def _tool_sessions_list(self, args: dict[str, Any]) -> dict[str, Any]:
-        """实现 sessions_list：本地 SQLite 零侵入总览 + scope=search 按需历史检索。"""
+        """实现 sessions_list：本地 SQLite 零侵入总览 + scope=archived/search 按需历史与归档检索。"""
         scope = str(args.get("scope") or "recent")
         query_text = str(args.get("query") or "").strip()
         cwd_filter = str(args.get("cwd") or "").strip()
         now_ts = time.time()
         effective_host_id = resolve_thread_link_host_id(self.config, self.store)
 
-        if scope == "search":
-            client = self._get_app_client()
-            rpc_params: dict[str, Any] = {
-                "limit": 30,
-                "sortKey": "updated_at",
-                "useStateDbOnly": True,
-            }
-            if query_text:
-                rpc_params["searchTerm"] = query_text
-            if cwd_filter:
-                rpc_params["cwd"] = cwd_filter
-            raw_threads = client.request("thread/list", rpc_params).get("data") or []
-            matched: list[dict[str, Any]] = []
-            for thread_obj in raw_threads:
-                status_obj = thread_obj.get("status") or {}
-                matched.append(
-                    {
-                        "thread_id": thread_obj["id"],
-                        "short_id": thread_obj["id"][:8],
-                        "thread_url": build_thread_url(
-                            thread_obj["id"], host_id=effective_host_id
-                        ),
-                        "display_title": thread_obj.get("name")
-                        or truncate_text(thread_obj.get("preview"), 32),
-                        "project": infer_project_name(thread_obj.get("cwd")),
-                        "status": status_obj.get("type") or "notLoaded",
-                        "cwd": short_cwd(thread_obj.get("cwd")),
-                        "archived": bool(thread_obj.get("archived")),
-                        "updated_at": thread_obj.get("updatedAt"),
-                    }
-                )
-            return {
-                "scope": "search",
-                "count": len(matched),
-                "sessions": matched,
-            }
+        if scope in ("archived", "search"):
+            return self._search_indexed_threads(
+                scope=scope,
+                query_text=query_text,
+                cwd_filter=cwd_filter,
+                effective_host_id=effective_host_id,
+                now_ts=now_ts,
+            )
 
         router_tid = self.store.get_meta("router_thread_id")
         sessions = self.store.list_top_level_sessions(
@@ -1025,6 +1297,8 @@ class RouterMcpServer:
         live_queue: list[dict[str, Any]] = []
         live_turns_chronological: list[dict[str, Any]] = []
         live_status: Optional[dict[str, Any]] = None
+        live_archived = False
+        live_thread_obj: dict[str, Any] = {}
         app_server_error: Optional[str] = None
 
         try:
@@ -1033,7 +1307,9 @@ class RouterMcpServer:
                 "thread/read", {"threadId": resolved_tid, "includeTurns": False}
             )
             thread_obj = read_resp.get("thread") or {}
+            live_thread_obj = thread_obj
             live_status = thread_obj.get("status")
+            live_archived = is_thread_archived(thread_obj)
             if not cwd_path:
                 cwd_path = thread_obj.get("cwd")
 
@@ -1114,13 +1390,23 @@ class RouterMcpServer:
         git_workspace = inspect_git_workspace(cwd_path)
         open_alerts = self.store.list_events(thread_id=resolved_tid)
         auto_recovery = self.store.get_recovery_state(resolved_tid)
+        display_title = (
+            (session.get("display_title") if session else None)
+            or live_thread_obj.get("name")
+            or clean_user_prompt(live_thread_obj.get("preview"), 40)
+            or resolved_tid[:8]
+        )
 
         return {
             "thread_id": resolved_tid,
             "short_id": resolved_tid[:8],
             "thread_url": self._thread_url(resolved_tid),
+            "display_title": display_title,
+            "project": infer_project_name(cwd_path),
+            "cwd": cwd_path,
             "managed_record": session,
             "live_status": live_status,
+            "archived": live_archived,
             "git_workspace": git_workspace,
             "queued_tasks": live_queue,
             "recent_turns_chronological": live_turns_chronological,
@@ -1141,6 +1427,7 @@ class RouterMcpServer:
         thread_obj = read_resp.get("thread") or {}
         status_obj = thread_obj.get("status") or {}
         status_type = str(status_obj.get("type") or "unknown")
+        archived = is_thread_archived(thread_obj)
 
         active_turn_id: Optional[str] = None
         if status_type == "active":
@@ -1154,9 +1441,11 @@ class RouterMcpServer:
             if turns and turns[0].get("status") == "inProgress":
                 active_turn_id = str(turns[0]["id"])
 
+        preview_clean = clean_user_prompt(thread_obj.get("preview"), 40)
         title = (
             (stored.get("display_title") if stored else None)
             or thread_obj.get("name")
+            or preview_clean
             or resolved_tid[:8]
         )
         stored_summary = (stored.get("summary") or {}) if stored else {}
@@ -1164,7 +1453,11 @@ class RouterMcpServer:
             "thread_id": resolved_tid,
             "short_id": resolved_tid[:8],
             "title": title,
+            "name": thread_obj.get("name"),
+            "preview": str(thread_obj.get("preview") or ""),
+            "source_kind": extract_source_kind(thread_obj),
             "status": status_type,
+            "archived": archived,
             "active_flags": list(status_obj.get("activeFlags") or []),
             "active_turn_id": active_turn_id,
             "cwd": thread_obj.get("cwd") or (stored.get("cwd") if stored else None),
@@ -1228,12 +1521,14 @@ class RouterMcpServer:
             cwd_val = ""
             status_val = "unknown"
             rollout_path = ""
+            archived_val = False
 
             if cached is not None:
                 title = str(cached.get("title") or "")
                 cwd_val = str(cached.get("cwd") or "")
                 status_val = str(cached.get("status") or "unknown")
                 rollout_path = str(cached.get("rollout_path") or "")
+                archived_val = bool(cached.get("archived"))
 
             if stored is not None:
                 if not title:
@@ -1258,9 +1553,13 @@ class RouterMcpServer:
                     status_obj = thread_obj.get("status") or {}
                     if status_obj.get("type"):
                         status_val = str(status_obj["type"])
+                    if is_thread_archived(thread_obj):
+                        archived_val = True
                 except Exception as exc:
                     LOGGER.debug("读取参考会话元数据失败，降级使用缓存: %s (%s)", tid, exc)
 
+            if not archived_val and rollout_path:
+                archived_val = is_thread_archived({"path": rollout_path})
             final_title = title or tid[:8]
             thread_url = build_thread_url(tid, host_id=effective_host_id)
             markdown_link = format_thread_markdown_link(
@@ -1274,6 +1573,7 @@ class RouterMcpServer:
                     "thread_url": thread_url,
                     "markdown_link": markdown_link,
                     "status": status_val,
+                    "archived": archived_val,
                     "project": infer_project_name(cwd_val),
                     "cwd": cwd_val,
                     "rollout_path": rollout_path,
@@ -1456,6 +1756,7 @@ class RouterMcpServer:
             progress_short: str,
             use_recommended_mode: bool,
             is_relevant: bool,
+            archived: bool = False,
         ) -> None:
             if not tid or tid in seen_tids or (router_tid and tid == router_tid):
                 return
@@ -1489,6 +1790,7 @@ class RouterMcpServer:
                     "thread_url": self._thread_url(tid),
                     "title": title or tid[:8],
                     "status": status,
+                    "archived": bool(archived),
                     "is_busy": is_busy,
                     "project": infer_project_name(cwd_val),
                     "cwd": cwd_val or "",
@@ -1513,6 +1815,7 @@ class RouterMcpServer:
                 progress_short=str(primary_target.get("progress_short") or ""),
                 use_recommended_mode=True,
                 is_relevant=True,
+                archived=bool(primary_target.get("archived")),
             )
 
         for raw_cid in candidate_thread_ids:
@@ -1536,6 +1839,7 @@ class RouterMcpServer:
                     progress_short=str(live_info.get("progress_short") or ""),
                     use_recommended_mode=len(candidates) == 0,
                     is_relevant=True,
+                    archived=bool(live_info.get("archived")),
                 )
             except Exception as exc:
                 LOGGER.debug("读取候选会话实时状态失败，回退 SQLite 缓存: %s (%s)", cid, exc)
@@ -1672,6 +1976,7 @@ class RouterMcpServer:
                 "title": str(ref.get("title") or str(ref["thread_id"])[:8]),
                 "thread_url": str(ref.get("thread_url") or self._thread_url(str(ref["thread_id"]))),
                 "status": str(ref.get("status") or "unknown"),
+                "archived": bool(ref.get("archived")),
                 "project": str(ref.get("project") or ""),
                 "cwd": str(ref.get("cwd") or ""),
             }
@@ -1722,17 +2027,31 @@ class RouterMcpServer:
             target_thread_id=str(target["thread_id"]) if target is not None else None,
             payload=proposal_payload,
         )
-        numbered_options = [
-            {
-                "number": idx + 1,
-                "strategy": choice_id,
-                "recommended": choice_id == default_strategy,
-                "short_label": DISPATCH_SHORT_LABELS[choice_id],
-                "label": DISPATCH_STRATEGY_LABELS[choice_id],
-                "description": DISPATCH_SHORT_DESCRIPTIONS[choice_id],
-            }
-            for idx, choice_id in enumerate(curated_strategies)
-        ]
+        target_archived = bool(target.get("archived")) if target is not None else False
+        numbered_options = []
+        for idx, choice_id in enumerate(curated_strategies):
+            opt_short = DISPATCH_SHORT_LABELS[choice_id]
+            opt_label = DISPATCH_STRATEGY_LABELS[choice_id]
+            opt_desc = DISPATCH_SHORT_DESCRIPTIONS[choice_id]
+            if target_archived:
+                if choice_id == "direct_turn_start":
+                    opt_short = "取消归档并直接派发"
+                    opt_label = (
+                        "取消归档并直接派发至该会话（direct_turn_start）— 自动恢复至活跃列表并启动新回合"
+                    )
+                    opt_desc = "自动取消归档并恢复该会话，延续既有上下文启动新回合。"
+                elif choice_id in ("fork_worktree", "fork_shared"):
+                    opt_desc = f"{opt_desc}（原归档会话继续保持归档状态）"
+            numbered_options.append(
+                {
+                    "number": idx + 1,
+                    "strategy": choice_id,
+                    "recommended": choice_id == default_strategy,
+                    "short_label": opt_short,
+                    "label": opt_label,
+                    "description": opt_desc,
+                }
+            )
         if not numbered_options:
             numbered_options = [
                 {
@@ -1792,6 +2111,7 @@ class RouterMcpServer:
             result["target_thread_url"] = self._thread_url(target["thread_id"])
             result["target_title"] = target["title"]
             result["target_status"] = target["status"]
+            result["target_archived"] = target_archived
         if candidates is not None:
             result["candidates"] = candidates
         if projects is not None:
@@ -1825,6 +2145,20 @@ class RouterMcpServer:
             )
         return result
 
+    @staticmethod
+    def _unarchive_thread_if_needed(client: Any, thread_id: str) -> bool:
+        """对已归档会话执行幂等取消归档；若已被提前取消归档则静默视为已就绪。"""
+        try:
+            client.request("thread/unarchive", {"threadId": thread_id})
+            return True
+        except RpcError as exc:
+            err_msg = str(exc).lower()
+            # 实机验证：对非归档线程重复调 thread/unarchive 会返回 "no archived rollout found"
+            if "no archived rollout found" in err_msg or "not archived" in err_msg:
+                LOGGER.info("目标会话已处于非归档状态，跳过重复取消归档: %s", thread_id)
+                return False
+            raise
+
     def _execute_strategy(
         self,
         *,
@@ -1840,6 +2174,7 @@ class RouterMcpServer:
         target_url = self._thread_url(target_tid)
         active_turn_id = target.get("active_turn_id")
         target_cwd = target.get("cwd")
+        was_archived = bool(target.get("archived"))
         referenced_sessions = self._resolve_reference_sessions(
             list(reference_thread_ids or []),
             exclude_thread_id=target_tid,
@@ -1908,7 +2243,12 @@ class RouterMcpServer:
                     reference_sessions=reprompt_refs,
                     explicit_reference_ids=reprompt_explicit_refs,
                 )
-            if target["status"] == "notLoaded":
+            unarchived_now = False
+            if was_archived:
+                unarchived_now = self._unarchive_thread_if_needed(client, target_tid)
+                # 实机验证：thread/unarchive 返回的线程处于 notLoaded 态，必须先 thread/resume 再 turn/start
+                client.request("thread/resume", {"threadId": target_tid})
+            elif target["status"] == "notLoaded":
                 client.request("thread/resume", {"threadId": target_tid})
             injected_ok = (
                 self._inject_reference_sessions_context(
@@ -1922,6 +2262,50 @@ class RouterMcpServer:
                 {"threadId": target_tid, "input": build_text_input(effective_prompt)},
             )
             turn_id = turn_resp["turn"]["id"]
+            if was_archived:
+                # 立即同步写入受管事实表，使取消归档并续跑的会话无需等下次 Daemon 对账即出现在 recent 列表
+                stored_existing = self.store.get_session(target_tid)
+                self.store.upsert_session_facts(
+                    thread_id=target_tid,
+                    parent_thread_id=None,
+                    name=(
+                        target.get("name")
+                        or (stored_existing.get("name") if stored_existing else None)
+                        or target.get("title")
+                    ),
+                    preview=(
+                        target.get("preview")
+                        or (stored_existing.get("preview") if stored_existing else "")
+                        or prompt_text
+                    ),
+                    cwd=target_cwd,
+                    git_branch=(
+                        stored_existing.get("git_branch") if stored_existing else None
+                    ),
+                    source_kind=str(
+                        target.get("source_kind")
+                        or (
+                            stored_existing.get("source_kind")
+                            if stored_existing
+                            else "appServer"
+                        )
+                    ),
+                    status="active",
+                    active_flags=[],
+                    active_turn_id=turn_id,
+                    has_unread=False,
+                    last_activity_at=int(time.time()),
+                    consecutive_fails=0,
+                    last_seen_item_id=None,
+                    facts={"unarchived_by_router": True},
+                )
+            audit_detail: dict[str, Any] = {}
+            if referenced_sessions:
+                audit_detail["referenced_thread_ids"] = [
+                    r["thread_id"] for r in referenced_sessions
+                ]
+            if was_archived:
+                audit_detail["unarchived"] = unarchived_now
             dispatch_id = self.store.record_dispatch_audit(
                 target_thread_id=target_tid,
                 strategy="direct_turn_start",
@@ -1929,11 +2313,7 @@ class RouterMcpServer:
                 result_thread_id=target_tid,
                 result_turn_id=turn_id,
                 status="dispatched",
-                detail=(
-                    {"referenced_thread_ids": [r["thread_id"] for r in referenced_sessions]}
-                    if referenced_sessions
-                    else None
-                ),
+                detail=audit_detail or None,
             )
             resp: dict[str, Any] = {
                 "status": "dispatched",
@@ -1946,6 +2326,8 @@ class RouterMcpServer:
                 "result_thread_url": target_url,
                 "result_turn_id": turn_id,
             }
+            if was_archived:
+                resp["unarchived"] = unarchived_now
             if reference_receipt:
                 resp["referenced_sessions"] = reference_receipt
                 resp["reference_context_injected"] = injected_ok
@@ -2037,7 +2419,24 @@ class RouterMcpServer:
             if active_turn_id:
                 fork_params["beforeTurnId"] = active_turn_id
 
-            fork_resp = client.request("thread/fork", fork_params)
+            # 实机验证：app-server 禁止直接 fork 归档线程；此处临时取消归档完成 fork 后在 finally 内必恢复归档
+            temporarily_unarchived = False
+            source_rearchived = False
+            if was_archived:
+                temporarily_unarchived = self._unarchive_thread_if_needed(
+                    client, target_tid
+                )
+            try:
+                fork_resp = client.request("thread/fork", fork_params)
+            finally:
+                if temporarily_unarchived:
+                    try:
+                        client.request("thread/archive", {"threadId": target_tid})
+                        source_rearchived = True
+                    except RpcError as exc:
+                        LOGGER.warning(
+                            "分叉后恢复归档原会话失败: %s (%s)", target_tid, exc
+                        )
             forked_tid = fork_resp["thread"]["id"]
             fork_title = derive_fallback_title(prompt_text)
             try:
@@ -2089,6 +2488,13 @@ class RouterMcpServer:
                     "before_turn_id": active_turn_id,
                     "worktree": worktree_info,
                     **(
+                        {
+                            "source_remained_archived": bool(source_rearchived)
+                        }
+                        if was_archived
+                        else {}
+                    ),
+                    **(
                         {"referenced_thread_ids": [r["thread_id"] for r in referenced_sessions]}
                         if referenced_sessions
                         else {}
@@ -2110,12 +2516,20 @@ class RouterMcpServer:
                 "before_turn_id": active_turn_id,
                 "worktree": worktree_info,
             }
+            if was_archived:
+                resp["source_remained_archived"] = bool(source_rearchived)
             if reference_receipt:
                 resp["referenced_sessions"] = reference_receipt
                 resp["reference_context_injected"] = injected_ok
             return resp
 
         if strategy == "interrupt":
+            unarchived_now = False
+            if was_archived:
+                unarchived_now = self._unarchive_thread_if_needed(client, target_tid)
+                client.request("thread/resume", {"threadId": target_tid})
+            elif target["status"] == "notLoaded":
+                client.request("thread/resume", {"threadId": target_tid})
             if active_turn_id:
                 client.request(
                     "turn/interrupt",
@@ -2133,6 +2547,42 @@ class RouterMcpServer:
                 {"threadId": target_tid, "input": build_text_input(effective_prompt)},
             )
             turn_id = turn_resp["turn"]["id"]
+            if was_archived:
+                stored_existing = self.store.get_session(target_tid)
+                self.store.upsert_session_facts(
+                    thread_id=target_tid,
+                    parent_thread_id=None,
+                    name=(
+                        target.get("name")
+                        or (stored_existing.get("name") if stored_existing else None)
+                        or target.get("title")
+                    ),
+                    preview=(
+                        target.get("preview")
+                        or (stored_existing.get("preview") if stored_existing else "")
+                        or prompt_text
+                    ),
+                    cwd=target_cwd,
+                    git_branch=(
+                        stored_existing.get("git_branch") if stored_existing else None
+                    ),
+                    source_kind=str(
+                        target.get("source_kind")
+                        or (
+                            stored_existing.get("source_kind")
+                            if stored_existing
+                            else "appServer"
+                        )
+                    ),
+                    status="active",
+                    active_flags=[],
+                    active_turn_id=turn_id,
+                    has_unread=False,
+                    last_activity_at=int(time.time()),
+                    consecutive_fails=0,
+                    last_seen_item_id=None,
+                    facts={"unarchived_by_router": True},
+                )
             dispatch_id = self.store.record_dispatch_audit(
                 target_thread_id=target_tid,
                 strategy="interrupt",
@@ -2142,6 +2592,7 @@ class RouterMcpServer:
                 status="dispatched",
                 detail={
                     "interrupted_turn_id": active_turn_id,
+                    **({"unarchived": unarchived_now} if was_archived else {}),
                     **(
                         {"referenced_thread_ids": [r["thread_id"] for r in referenced_sessions]}
                         if referenced_sessions
@@ -2159,6 +2610,8 @@ class RouterMcpServer:
                 "interrupted_turn_id": active_turn_id,
                 "result_turn_id": turn_id,
             }
+            if was_archived:
+                resp["unarchived"] = unarchived_now
             if reference_receipt:
                 resp["referenced_sessions"] = reference_receipt
                 resp["reference_context_injected"] = injected_ok
@@ -2501,6 +2954,11 @@ class RouterMcpServer:
                         f"目标会话正忙，优先建议 {DISPATCH_SHORT_LABELS[default_strategy]}；"
                         "也可在卡内改选其他候选会话或直接新建会话。"
                     )
+                elif primary_target is not None and primary_target.get("archived"):
+                    reason_text = (
+                        "目标会话当前已归档，确认直接派发将自动取消归档并恢复续跑；"
+                        "若改选分叉（fork）或仅作为参考会话，原会话将保持归档态。"
+                    )
                 else:
                     reason_text = (
                         f"目标会话当前空闲，推荐 {DISPATCH_SHORT_LABELS[default_strategy]} 延续既有上下文；"
@@ -2564,6 +3022,11 @@ class RouterMcpServer:
                 reason_text = (
                     f"目标正忙，优先建议 {DISPATCH_SHORT_LABELS[default_strategy]} 以兼顾即时响应与工作区隔离"
                 )
+            elif target.get("archived"):
+                reason_text = (
+                    "目标会话当前已归档，确认直接派发将自动取消归档并恢复续跑；"
+                    "若改选分叉（fork），原会话将继续保持归档态。"
+                )
             else:
                 reason_text = (
                     f"目标当前空闲，推荐 {DISPATCH_SHORT_LABELS[default_strategy]} 以延续既有上下文"
@@ -2573,7 +3036,7 @@ class RouterMcpServer:
         elicit_params = self.build_dispatch_elicitation(
             target_title=target["title"],
             short_id=target["short_id"],
-            target_status=target["status"],
+            target_status="已归档" if target.get("archived") else target["status"],
             is_busy=is_busy,
             default_strategy=default_strategy,
             curated_strategies=curated_strategies,

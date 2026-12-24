@@ -14,6 +14,7 @@ from codex_router.extractor import (
     format_thread_markdown_link,
     infer_project_name,
     inspect_thread_facts,
+    is_thread_archived,
     select_spine_indices,
 )
 
@@ -389,6 +390,28 @@ class ExtractorTest(unittest.TestCase):
             format_thread_markdown_link("", tid),
             f"[01a27cc6](codex://threads/{tid})",
         )
+
+    def test_is_thread_archived_detects_rollout_path_and_explicit_flag(self) -> None:
+        """依据 rollout 路径是否位于 archived_sessions 或显式 archived 字段准确识别归档态。"""
+        self.assertTrue(
+            is_thread_archived(
+                {
+                    "id": "arch-path-1",
+                    "path": "/home/u/.codex/archived_sessions/rollout-2026-12-23.jsonl",
+                }
+            )
+        )
+        self.assertFalse(
+            is_thread_archived(
+                {
+                    "id": "active-path-1",
+                    "path": "/home/u/.codex/sessions/2026/12/24/rollout-2026-12-24.jsonl",
+                }
+            )
+        )
+        self.assertTrue(is_thread_archived({"id": "flag-1", "archived": True}))
+        self.assertFalse(is_thread_archived({"id": "empty-1"}))
+        self.assertFalse(is_thread_archived(None))
 
 if __name__ == "__main__":
     unittest.main()

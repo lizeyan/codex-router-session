@@ -945,15 +945,22 @@ def render_dispatch_card_html(
         if not tid:
             continue
         strategies = _candidate_strategies(item)
+        is_archived = bool(item.get("archived"))
+        raw_status = str(item.get("status") or "unknown")
         normalized_candidates.append(
             {
                 "thread_id": tid,
                 "short_id": str(item.get("short_id") or tid[:8]),
                 "title": truncate_text(str(item.get("title") or tid[:8]), 48),
-                "status": str(item.get("status") or "unknown"),
-                "status_label": SESSION_STATUS_LABELS.get(
-                    str(item.get("status") or "unknown"),
-                    str(item.get("status") or "未知"),
+                "status": raw_status,
+                "archived": is_archived,
+                "status_label": (
+                    "已归档"
+                    if is_archived
+                    else SESSION_STATUS_LABELS.get(
+                        raw_status,
+                        str(item.get("status") or "未知"),
+                    )
                 ),
                 "is_busy": bool(item.get("is_busy")),
                 "project": str(item.get("project") or ""),
@@ -1012,13 +1019,19 @@ def render_dispatch_card_html(
             continue
         seen_ref_ids.add(rtid)
         rstatus = str(ref.get("status") or "unknown")
+        r_archived = bool(ref.get("archived"))
         normalized_references.append(
             {
                 "thread_id": rtid,
                 "short_id": str(ref.get("short_id") or rtid[:8]),
                 "title": truncate_text(str(ref.get("title") or rtid[:8]), 48),
                 "status": rstatus,
-                "status_label": SESSION_STATUS_LABELS.get(rstatus, rstatus),
+                "archived": r_archived,
+                "status_label": (
+                    "已归档"
+                    if r_archived
+                    else SESSION_STATUS_LABELS.get(rstatus, rstatus)
+                ),
                 "project": str(ref.get("project") or ""),
             }
         )
@@ -1480,6 +1493,13 @@ def render_dispatch_card_html(
     if (strategyHint) {{
       const meta = strategyMeta[chosen] || {{}};
       let hint = meta.desc || "";
+      if (cand.archived) {{
+        if (chosen === "direct_turn_start") {{
+          hint = "将自动取消归档并恢复该会话至活跃列表，随后延续既有上下文启动新回合。";
+        }} else if (chosen === "fork_worktree" || chosen === "fork_shared") {{
+          hint += " 原归档会话在分叉后仍保持已归档状态。";
+        }}
+      }}
       if (chosen === "fork_worktree" && cand.git_dirty) {{
         hint += " 当前主工作区存在未提交改动，新建 worktree 将从 HEAD 隔离分叉。";
       }}
@@ -1611,7 +1631,18 @@ def render_dispatch_card_html(
     if (btnConfirm) {{
       btnConfirm.hidden = isLocked;
       btnConfirm.disabled = isLocked;
-      btnConfirm.textContent = isNew ? "确认新建并派发" : "确认派发";
+      if (isNew) {{
+        btnConfirm.textContent = "确认新建并派发";
+      }} else {{
+        const activeCand = candMap.get(state.target);
+        const chosenStrategy = activeCand
+          ? (state.strategyByTarget[activeCand.thread_id] || activeCand.default_strategy)
+          : "";
+        btnConfirm.textContent =
+          activeCand && activeCand.archived && chosenStrategy === "direct_turn_start"
+            ? "确认取消归档并派发"
+            : "确认派发";
+      }}
     }}
     if (btnCancel) {{
       btnCancel.hidden = isLocked;
@@ -1785,7 +1816,14 @@ def render_dispatch_card_html(
           return;
         }}
         const chosenStrategy = state.strategyByTarget[cand.thread_id] || cand.default_strategy;
-        followUpTitle = "确认派发至「" + cand.title + "」(" + chosenStrategy + ")";
+        followUpTitle =
+          (cand.archived && chosenStrategy === "direct_turn_start"
+            ? "确认取消归档并派发至「"
+            : "确认派发至「") +
+          cand.title +
+          "」(" +
+          chosenStrategy +
+          ")";
         followUpPrompt =
           "[Router派发确认] token=" + cfg.token +
           " target_thread_id=" + cand.thread_id +

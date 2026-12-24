@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from codex_router.config import RouterConfig
+from codex_router.app_server import RpcError
 from codex_router.mcp_server import RouterMcpServer
 from codex_router.store import RouterStore
 
@@ -963,6 +964,467 @@ class RouterMcpServerTest(unittest.TestCase):
         self.assertEqual(len(tool_names), 6)
         list_res = allowed_server.dispatch_tool("schedules_control", {"action": "list"})
         self.assertEqual(list_res["count"], 0)
+
+    def test_sessions_list_archived_and_search_pagination_ranking_and_enrichment(self) -> None:
+        """验证 scope=archived 与 scope=search 分页检索、多词中英文排序、SQLite 摘要融合与过滤。"""
+        self.store.set_meta("router_thread_id", "router-self-0001")
+        # 为其中一条已归档会话预置历史摘要与术语表（验证无需扫磁盘 rollout 即可命中摘要词）
+        self.store.upsert_session_facts(
+            thread_id="arch-agent-0001",
+            parent_thread_id=None,
+            name=None,
+            preview="排查 agent 会话异常",
+            cwd="/repo/agent",
+            git_branch="main",
+            source_kind="vscode",
+            status="notLoaded",
+            active_flags=[],
+            active_turn_id=None,
+            has_unread=False,
+            last_activity_at=1_734_900_000,
+            consecutive_fails=0,
+            last_seen_item_id=None,
+            facts={},
+        )
+        self.store.save_session_summary(
+            thread_id="arch-agent-0001",
+            mission="修复 Agent 会话中断并核实云网关模型 tool_search 能力",
+            progress_short="已确认云网关默认支持 tool search 配置",
+            progress_detail="核实云网关接口支持 additional tools 与 tool_search 开关。",
+            blocker_or_risk="无",
+            next_step="上线配置验证",
+            glossary={"CloudGate": "云网关推理平台"},
+        )
+
+        class PagedArchiveClient:
+            def __init__(self) -> None:
+                self.is_connected = True
+                self.calls: list[tuple[str, dict[str, Any]]] = []
+
+            def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+                self.calls.append((method, params))
+                if method != "thread/list":
+                    raise AssertionError(f"Unexpected RPC: {method} {params}")
+                if params.get("archived"):
+                    if not params.get("cursor"):
+                        return {
+                            "data": [
+                                {
+                                    "id": "router-self-0001",
+                                    "name": "Codex Router",
+                                    "cwd": "/tmp/router",
+                                    "path": "/home/u/.codex/archived_sessions/r.jsonl",
+                                    "status": {"type": "notLoaded"},
+                                    "updatedAt": 1_734_999_000,
+                                },
+                                {
+                                    "id": "sub-archived-0001",
+                                    "name": "子代理排查",
+                                    "cwd": "/repo/agent",
+                                    "path": "/home/u/.codex/archived_sessions/sub.jsonl",
+                                    "source": {
+                                        "subAgent": {
+                                            "thread_spawn": {
+                                                "parent_thread_id": "arch-agent-0001"
+                                            }
+                                        }
+                                    },
+                                    "status": {"type": "notLoaded"},
+                                    "updatedAt": 1_734_998_000,
+                                },
+                                {
+                                    "id": "exec-archived-0001",
+                                    "name": "一次性脚本",
+                                    "cwd": "/repo/agent",
+                                    "path": "/home/u/.codex/archived_sessions/exec.jsonl",
+                                    "source": "exec",
+                                    "status": {"type": "notLoaded"},
+                                    "updatedAt": 1_734_997_000,
+                                },
+                                {
+                                    "id": "arch-other-0002",
+                                    "name": "文档站点样式调整",
+                                    "preview": "更新首页导航条",
+                                    "cwd": "/repo/docs-site",
+                                    "path": "/home/u/.codex/archived_sessions/docs.jsonl",
+                                    "status": {"type": "notLoaded"},
+                                    "updatedAt": 1_734_960_000,
+                                },
+                            ],
+                            "nextCursor": "page-2",
+                        }
+                    return {
+                        "data": [
+                            {
+                                "id": "arch-agent-0001",
+                                "name": "修复 Agent 会话异常",
+                                "preview": "排查 agent 会话与模型调用",
+                                "cwd": "/repo/agent",
+                                "path": "/home/u/.codex/archived_sessions/agent.jsonl",
+                                "status": {"type": "notLoaded"},
+                                "updatedAt": 1_734_950_000_000,  # 毫秒时间戳归一化测试
+                            }
+                        ],
+                        "nextCursor": None,
+                    }
+                return {
+                    "data": [
+                        {
+                            "id": "live-agent-0003",
+                            "name": "Agent 缓存优化",
+                            "preview": "优化本地缓存",
+                            "cwd": "/repo/agent",
+                            "path": "/home/u/.codex/sessions/2026/12/24/live.jsonl",
+                            "status": {"type": "idle"},
+                            "updatedAt": 1_734_990_000,
+                        }
+                    ],
+                    "nextCursor": None,
+                }
+
+            def close(self) -> None:
+                self.is_connected = False
+
+        fake_client = PagedArchiveClient()
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_client,
+            worktree_root=self.worktree_root,
+        )
+
+        # 1. scope=archived 混合中英文词命中第 2 页归档会话（含 SQLite 摘要融合与排除 router/subagent/exec）
+        res_arch = server.dispatch_tool(
+            "sessions_list",
+            {"scope": "archived", "query": "agent会话修复 云网关 tool_search", "cwd": "agent"},
+        )
+        self.assertEqual(res_arch["scope"], "archived")
+        self.assertEqual(res_arch["count"], 1)
+        self.assertEqual(res_arch["scanned_count"], 2)
+        self.assertTrue(res_arch["now_local"])
+        hit = res_arch["sessions"][0]
+        self.assertEqual(hit["thread_id"], "arch-agent-0001")
+        self.assertTrue(hit["archived"])
+        self.assertEqual(hit["updated_at"], 1_734_950_000)
+        self.assertTrue(hit["updated_at_local"])
+        self.assertIn("tool_search", hit["mission"])
+        self.assertIn("tool search", hit["progress_short"])
+
+        # 2. scope=search 联合检索非归档历史与已归档会话，并按相关性将完整命中排在首位
+        res_search = server.dispatch_tool(
+            "sessions_list", {"scope": "search", "query": "agent tool_search"}
+        )
+        self.assertEqual(res_search["scope"], "search")
+        returned_ids = [item["thread_id"] for item in res_search["sessions"]]
+        self.assertEqual(returned_ids[0], "arch-agent-0001")
+        self.assertIn("live-agent-0003", returned_ids)
+        by_id = {item["thread_id"]: item for item in res_search["sessions"]}
+        self.assertTrue(by_id["arch-agent-0001"]["archived"])
+        self.assertFalse(by_id["live-agent-0003"]["archived"])
+
+        # 3. 无命中时返回明确 hint 提示
+        res_empty = server.dispatch_tool(
+            "sessions_list", {"scope": "archived", "query": "完全不存在的关键词xyz999"}
+        )
+        self.assertEqual(res_empty["count"], 0)
+        self.assertIn("hint", res_empty)
+
+    def test_session_detail_reads_archived_session_without_unarchiving(self) -> None:
+        """对已归档会话调用 session_detail 应严格只读返回 archived=True 与回合预览，不触发取消归档。"""
+        class ArchivedReadOnlyClient:
+            def __init__(self) -> None:
+                self.is_connected = True
+                self.calls: list[tuple[str, dict[str, Any]]] = []
+
+            def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+                self.calls.append((method, params))
+                if method == "thread/read":
+                    return {
+                        "thread": {
+                            "id": params["threadId"],
+                            "name": "归档排查会话",
+                            "preview": "原始提问预览",
+                            "cwd": "/repo/agent",
+                            "path": "/home/u/.codex/archived_sessions/arch-detail.jsonl",
+                            "status": {"type": "notLoaded"},
+                        }
+                    }
+                if method == "thread/queue/list":
+                    return {"data": []}
+                if method == "thread/turns/list":
+                    return {"data": [{"id": "t-1", "status": "completed"}]}
+                if method == "thread/items/list":
+                    if params.get("sortDirection") == "asc":
+                        return {
+                            "data": [
+                                {
+                                    "item": {
+                                        "type": "userMessage",
+                                        "content": [{"type": "text", "text": "核查配置"}],
+                                    }
+                                }
+                            ]
+                        }
+                    return {
+                        "data": [
+                            {
+                                "item": {
+                                    "type": "agentMessage",
+                                    "text": "已核查完毕，支持直接开启。",
+                                }
+                            }
+                        ]
+                    }
+                raise AssertionError(f"Unexpected RPC: {method} {params}")
+
+            def close(self) -> None:
+                self.is_connected = False
+
+        fake_client = ArchivedReadOnlyClient()
+        server = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: fake_client,
+            worktree_root=self.worktree_root,
+        )
+        detail = server.dispatch_tool("session_detail", {"thread_id": "arch-detail-0001"})
+        self.assertTrue(detail["archived"])
+        self.assertEqual(detail["display_title"], "归档排查会话")
+        self.assertEqual(detail["project"], "agent")
+        self.assertEqual(detail["cwd"], "/repo/agent")
+        self.assertEqual(len(detail["recent_turns_chronological"]), 1)
+        called_methods = [m for m, _ in fake_client.calls]
+        self.assertNotIn("thread/unarchive", called_methods)
+        self.assertNotIn("thread/resume", called_methods)
+
+    def test_dispatch_archived_direct_unarchives_resumes_and_is_idempotent(self) -> None:
+        """对已归档会话确认 direct_turn_start 应自动取消归档+resume+turn/start+即刻入库，并幂等容忍已提前取消归档。"""
+        class ArchivedDispatchClient:
+            def __init__(self, *, already_unarchived: bool = False) -> None:
+                self.is_connected = True
+                self.already_unarchived = already_unarchived
+                self.calls: list[tuple[str, dict[str, Any]]] = []
+
+            def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+                self.calls.append((method, params))
+                if method == "thread/read":
+                    return {
+                        "thread": {
+                            "id": params["threadId"],
+                            "name": "旧归档排查",
+                            "preview": "排查 agent 超时",
+                            "cwd": str(self.repo_dir) if hasattr(self, "repo_dir") else "/tmp/demo",
+                            "path": "/home/u/.codex/archived_sessions/arch-direct.jsonl",
+                            "source": "vscode",
+                            "status": {"type": "notLoaded"},
+                        }
+                    }
+                if method == "thread/unarchive":
+                    if self.already_unarchived:
+                        raise RpcError(
+                            "thread/unarchive",
+                            {"code": -32600, "message": "no archived rollout found"},
+                        )
+                    return {"thread": {"id": params["threadId"], "status": {"type": "notLoaded"}}}
+                if method == "thread/resume":
+                    return {"thread": {"id": params["threadId"]}}
+                if method == "turn/start":
+                    return {"turn": {"id": "turn-after-unarchive-1"}}
+                raise AssertionError(f"Unexpected RPC: {method} {params}")
+
+            def close(self) -> None:
+                self.is_connected = False
+
+        # 场景 1：正常取消归档 -> resume -> turn/start -> 立即出现在 recent 列表
+        client1 = ArchivedDispatchClient(already_unarchived=False)
+        client1.repo_dir = self.repo_dir
+        server1 = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: client1,
+            worktree_root=self.worktree_root,
+        )
+        cfm = server1.dispatch_tool(
+            "session_dispatch",
+            {"thread_id": "arch-direct-0001", "prompt": "接着排查日志"},
+        )
+        self.assertEqual(cfm["status"], "confirmation_required")
+        self.assertTrue(cfm["target_archived"])
+        self.assertIn("取消归档", cfm["options"][0]["short_label"])
+
+        res = server1.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "arch-direct-0001",
+                "confirmation_token": cfm["confirmation_token"],
+                "chosen_strategy": "direct_turn_start",
+            },
+        )
+        self.assertEqual(res["status"], "dispatched")
+        self.assertTrue(res["unarchived"])
+        seq = [m for m, _ in client1.calls if m in ("thread/unarchive", "thread/resume", "turn/start")]
+        self.assertEqual(seq, ["thread/unarchive", "thread/resume", "turn/start"])
+        recent = server1.dispatch_tool("sessions_list", {"scope": "recent"})
+        recent_ids = [s["thread_id"] for s in recent["sessions"]]
+        self.assertIn("arch-direct-0001", recent_ids)
+
+        # 场景 2：确认期间已被外部提前取消归档 -> 幂等容忍并继续完成派发
+        client2 = ArchivedDispatchClient(already_unarchived=True)
+        client2.repo_dir = self.repo_dir
+        server2 = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: client2,
+            worktree_root=self.worktree_root,
+        )
+        cfm2 = server2.dispatch_tool(
+            "session_dispatch",
+            {"thread_id": "arch-direct-0002", "prompt": "核对收尾"},
+        )
+        res2 = server2.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "arch-direct-0002",
+                "confirmation_token": cfm2["confirmation_token"],
+                "chosen_strategy": "direct_turn_start",
+            },
+        )
+        self.assertEqual(res2["status"], "dispatched")
+        self.assertFalse(res2["unarchived"])
+
+    def test_dispatch_archived_fork_keeps_source_archived_on_success_and_error(self) -> None:
+        """对已归档会话选择 fork 时临时取消归档并在成功或失败时都确保恢复归档；仅作参考会话时不取消归档。"""
+        class ArchivedForkClient:
+            def __init__(self, *, fail_fork: bool = False, repo_cwd: str = "/tmp/demo") -> None:
+                self.is_connected = True
+                self.fail_fork = fail_fork
+                self.repo_cwd = repo_cwd
+                self.calls: list[tuple[str, dict[str, Any]]] = []
+
+            def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+                self.calls.append((method, params))
+                if method == "thread/read":
+                    return {
+                        "thread": {
+                            "id": params["threadId"],
+                            "name": "归档源会话",
+                            "cwd": self.repo_cwd,
+                            "path": "/home/u/.codex/archived_sessions/arch-src.jsonl",
+                            "status": {"type": "notLoaded"},
+                        }
+                    }
+                if method == "thread/unarchive":
+                    return {"thread": {"id": params["threadId"]}}
+                if method == "thread/archive":
+                    return {}
+                if method == "thread/fork":
+                    if self.fail_fork:
+                        raise RpcError("thread/fork", {"code": -32000, "message": "disk full"})
+                    return {"thread": {"id": "forked-from-arch-0001", "cwd": self.repo_cwd}}
+                if method == "thread/start":
+                    return {"thread": {"id": "new-ref-consumer-0001", "cwd": params["cwd"]}}
+                if method == "thread/name/set":
+                    return {}
+                if method == "thread/inject_items":
+                    return {}
+                if method == "turn/start":
+                    return {"turn": {"id": "turn-fork-1"}}
+                raise AssertionError(f"Unexpected RPC: {method} {params}")
+
+            def close(self) -> None:
+                self.is_connected = False
+
+        # 场景 1：fork_shared 成功 -> 临时 unarchive -> fork -> 恢复 archive
+        c_ok = ArchivedForkClient(fail_fork=False, repo_cwd=str(self.repo_dir))
+        s_ok = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: c_ok,
+            worktree_root=self.worktree_root,
+        )
+        cfm_ok = s_ok.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "arch-src-0001",
+                "prompt": "只读核查历史结论",
+                "recommended_mode": "fork",
+                "fork_worktree": False,
+            },
+        )
+        res_ok = s_ok.dispatch_tool(
+            "session_dispatch",
+            {
+                "thread_id": "arch-src-0001",
+                "confirmation_token": cfm_ok["confirmation_token"],
+                "chosen_strategy": "fork_shared",
+            },
+        )
+        self.assertEqual(res_ok["status"], "dispatched")
+        self.assertTrue(res_ok["source_remained_archived"])
+        self.assertEqual(res_ok["result_thread_id"], "forked-from-arch-0001")
+        seq_ok = [
+            m for m, _ in c_ok.calls if m in ("thread/unarchive", "thread/fork", "thread/archive")
+        ]
+        self.assertEqual(seq_ok, ["thread/unarchive", "thread/fork", "thread/archive"])
+
+        # 场景 2：fork 异常失败 -> finally 依然把原会话重新归档
+        c_err = ArchivedForkClient(fail_fork=True, repo_cwd=str(self.repo_dir))
+        s_err = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: c_err,
+            worktree_root=self.worktree_root,
+        )
+        cfm_err = s_err.dispatch_tool(
+            "session_dispatch",
+            {"thread_id": "arch-src-0001", "prompt": "测试失败恢复归档"},
+        )
+        with self.assertRaises(RpcError):
+            s_err.dispatch_tool(
+                "session_dispatch",
+                {
+                    "thread_id": "arch-src-0001",
+                    "confirmation_token": cfm_err["confirmation_token"],
+                    "chosen_strategy": "fork_shared",
+                },
+            )
+        seq_err = [
+            m for m, _ in c_err.calls if m in ("thread/unarchive", "thread/fork", "thread/archive")
+        ]
+        self.assertEqual(seq_err, ["thread/unarchive", "thread/fork", "thread/archive"])
+
+        # 场景 3：create_new 仅勾选归档会话作为参考 -> 严禁取消归档原会话
+        c_ref = ArchivedForkClient(fail_fork=False, repo_cwd=str(self.repo_dir))
+        s_ref = RouterMcpServer(
+            self.config,
+            store=self.store,
+            app_client_factory=lambda: c_ref,
+            worktree_root=self.worktree_root,
+        )
+        cfm_ref = s_ref.dispatch_tool(
+            "session_dispatch",
+            {
+                "prompt": "总结归档会话关于 tool_search 的结论",
+                "recommended_target": "new_session",
+                "reference_thread_ids": ["arch-src-0001"],
+                "recommended_cwd": str(self.repo_dir),
+            },
+        )
+        self.assertTrue(cfm_ref["reference_sessions"][0]["archived"])
+        res_ref = s_ref.dispatch_tool(
+            "session_dispatch",
+            {
+                "confirmation_token": cfm_ref["confirmation_token"],
+                "chosen_strategy": "create_new",
+                "cwd": str(self.repo_dir),
+                "reference_thread_ids": ["arch-src-0001"],
+            },
+        )
+        self.assertEqual(res_ref["status"], "created")
+        ref_methods = [m for m, _ in c_ref.calls]
+        self.assertNotIn("thread/unarchive", ref_methods)
+        inject_call = next(p for m, p in c_ref.calls if m == "thread/inject_items")
+        self.assertIn("archived_sessions/arch-src.jsonl", str(inject_call))
 
 
 if __name__ == "__main__":

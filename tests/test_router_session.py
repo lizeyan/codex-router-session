@@ -917,6 +917,44 @@ class RouterSessionManagerTest(unittest.TestCase):
         self.assertTrue((router_dir / "AGENTS.md").exists())
         self.assertNotIn("[mcp_servers.codex_router]", user_cfg.read_text(encoding="utf-8"))
 
+    def test_inspect_router_thread_detects_archived_by_rollout_path(self) -> None:
+        """即便 thread/read 不返回 archived 布尔键，inspect_bound_router 也应通过 archived_sessions 路径识别并自愈。"""
+        fake_client = FakeRouterLifecycleClient()
+        manager = RouterSessionManager(fake_client, self.store, self.config)
+        created = manager.ensure_router_session(pin_section=False)
+        old_tid = created["thread_id"]
+        # 模拟真实 app-server 返回：无 archived 字段，但 rollout path 已移至 archived_sessions
+        fake_client.threads[old_tid].pop("archived", None)
+        fake_client.threads[old_tid]["path"] = (
+            f"/home/u/.codex/archived_sessions/rollout-{old_tid}.jsonl"
+        )
+
+        inspected = manager.inspect_bound_router()
+        self.assertFalse(inspected["exists"])
+        self.assertEqual(inspected["reason"], "archived")
+
+        healed = manager.ensure_router_session(pin_section=False)
+        self.assertTrue(healed["created"])
+        self.assertTrue(healed["healed"])
+        self.assertEqual(healed["heal_reason"], "archived")
+        self.assertNotEqual(healed["thread_id"], old_tid)
+
+    def test_router_instructions_cover_archived_session_workflow(self) -> None:
+        """Router 持久化指令与 AGENTS.md 均应明确指导归档会话检索、只读核对与自动取消归档派发。"""
+        from codex_router.router_session import (
+            ROUTER_BASE_INSTRUCTIONS,
+            ROUTER_DEVELOPER_INSTRUCTIONS,
+            ROUTER_WORKSPACE_AGENTS_MD,
+        )
+
+        for text in (
+            ROUTER_BASE_INSTRUCTIONS,
+            ROUTER_DEVELOPER_INSTRUCTIONS,
+            ROUTER_WORKSPACE_AGENTS_MD,
+        ):
+            self.assertIn('scope="archived"', text)
+            self.assertIn("取消归档", text)
+
 
 if __name__ == "__main__":
     unittest.main()

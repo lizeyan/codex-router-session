@@ -119,6 +119,26 @@ def extract_source_kind(thread_obj: dict[str, Any]) -> str:
     return "unknown"
 
 
+def is_thread_archived(thread_obj: Optional[dict[str, Any]]) -> bool:
+    """判断 app-server 返回的 Thread 对象是否处于归档状态。
+
+    说明：当前 codex app-server 的 Thread JSON 不携带 archived 布尔键，真实归档态体现为
+    rollout path 落在 ~/.codex/archived_sessions/ 目录下；同时兼容显式 archived=True 字段。
+    """
+    if not isinstance(thread_obj, dict):
+        return False
+    if thread_obj.get("archived"):
+        return True
+    raw_path = str(thread_obj.get("path") or "").strip()
+    if not raw_path:
+        return False
+    try:
+        parts = Path(raw_path).parts
+    except Exception:
+        parts = tuple(raw_path.replace("\\", "/").split("/"))
+    return "archived_sessions" in parts
+
+
 def extract_subagent_parent_id(thread_obj: dict[str, Any]) -> Optional[str]:
     """提取 sub-agent 的父线程 ID。
 

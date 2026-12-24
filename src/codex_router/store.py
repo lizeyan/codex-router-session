@@ -750,6 +750,28 @@ class RouterStore:
                     row = rows[0]
             return self._row_to_session(row) if row is not None else None
 
+    def get_sessions_by_ids(
+        self, thread_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """按精确 thread_id 批量读取受管/历史会话缓存，供归档检索一次叠加摘要避免 N+1 连接开销。"""
+        clean_ids = [str(tid).strip() for tid in thread_ids if str(tid or "").strip()]
+        if not clean_ids:
+            return {}
+        result: dict[str, dict[str, Any]] = {}
+        # 分批规避 SQLite 单条语句参数上限，单次连接即可完成数百条历史会话摘要加载
+        with self._connect() as conn:
+            for start in range(0, len(clean_ids), 200):
+                chunk = clean_ids[start : start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT * FROM managed_sessions WHERE thread_id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    sess = self._row_to_session(row)
+                    result[sess["thread_id"]] = sess
+        return result
+
     def list_top_level_sessions(
         self,
         *,

@@ -1012,6 +1012,60 @@ class InteractiveCardsTest(unittest.TestCase):
             "0",
         )
 
+    def test_dispatch_card_marks_archived_candidates_references_and_unarchive_button(self) -> None:
+        """统一派发确认卡片应标注已归档候选与参考会话，并动态展示取消归档按钮与保归档分叉提示。"""
+        from codex_router.cards import render_dispatch_card_html
+
+        html = render_dispatch_card_html(
+            {
+                "confirmation_token": "cfm_arch_card_01",
+                "prompt": "确认 tool_search 配置结论",
+                "reason": "命中已归档排查会话，直接派发将自动取消归档并恢复续跑。",
+                "recommended_target": "arch-0001-aaaa-1111",
+                "candidates": [
+                    {
+                        "thread_id": "arch-0001-aaaa-1111",
+                        "short_id": "arch-000",
+                        "title": "修复 Agent 会话异常",
+                        "status": "notLoaded",
+                        "archived": True,
+                        "is_busy": False,
+                        "project": "agent",
+                        "cwd": "/repo/agent",
+                        "git_dirty": False,
+                        "is_git_repo": True,
+                        "mission": "核实 tool_search 支持情况",
+                        "progress_short": "已定位配置项",
+                        "default_strategy": "direct_turn_start",
+                    }
+                ],
+                "projects": [{"project": "agent", "cwd": "/repo/agent", "short_cwd": "/repo/agent"}],
+                "new_session": {
+                    "recommended_cwd": "/repo/agent",
+                    "recommended_title": "核实 tool_search 配置",
+                    "default_use_worktree": False,
+                },
+                "reference_sessions": [
+                    {
+                        "thread_id": "arch-0001-aaaa-1111",
+                        "short_id": "arch-000",
+                        "title": "修复 Agent 会话异常",
+                        "status": "notLoaded",
+                        "archived": True,
+                        "project": "agent",
+                    }
+                ],
+                "explicit_reference_ids": ["arch-0001-aaaa-1111"],
+                "default_reference_ids_for_new": ["arch-0001-aaaa-1111"],
+            },
+            card_id="dispatch-arch-test",
+        )
+        self.assertIn(">已归档<", html)
+        self.assertIn("确认取消归档并派发", html)
+        self.assertIn("原归档会话在分叉后仍保持已归档状态", html)
+        self.assertIn('"archived":true', html)
+        self.assertIn('"status_label":"已归档"', html)
+
 
 if __name__ == "__main__":
     unittest.main()

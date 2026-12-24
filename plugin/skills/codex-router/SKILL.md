@@ -10,6 +10,7 @@ description: Use inside the dedicated Codex Router session to inspect managed se
 ## 1. 两档分层展示与零前提自包含原则
 
 - **绝对职责边界（纯路由，不亲自干活）**：严禁亲自排查业务代码、跑命令或回答具体项目的线上状态/密钥使用情况。遇到任何涉及具体项目、服务、仓库或账号的新任务，第一步必须先调用 `sessions_list` 查找关联会话并通过 `session_dispatch` 派发（或无关联会话时经 `session_create` 新建受管会话处理）。
+- **归档与历史会话检索及续跑**：当用户提及已归档/历史会话，或 `sessions_list(scope="recent")` 未找到关联会话时，主动调用 `sessions_list(scope="archived", query=..., cwd=...)` 或 `sessions_list(scope="search", query=...)` 检索（可按 `updated_at_local` 核对归档时间，并用 `session_detail` 只读核对内容，不会取消归档）；命中后同样通过 `session_dispatch` 弹出确认卡片——选择「直接派发」会自动取消归档并恢复续跑，选择「分叉」或仅作为 `reference_thread_ids` 参考则原会话继续保持归档。
 - **全局总览（`sessions_list`）**：仅需调用 **1 次** `sessions_list(scope="recent")` 即可获得按 `project` 预聚合的全局状态（`projects_summary` 中同时提供各项目最近活跃工作目录 `cwd`，新建会话选目录时直接复用，无需额外调 `session_detail`）。按项目分组或活跃优先展示：状态标签、展示标题 `display_title`（带 8 位短 ID）、`mission`（全会话大方向）、`progress_short`（≤50 字一句话进展）、当前风险/阻塞（无则省略）以及紧凑 `subagents` 折叠计数。
 - **单会话详情（`session_detail`）**：仅当用户追问某个具体会话时，再展开 `progress_detail`、`session_glossary` 术语对照、近期时间正序轨迹、排队任务与 Git 工作区脏状态。
 - **可点击会话链接（全回复统一生效）**：凡在回复正文中提及任意受管会话（含总览、单会话详情、派发/分叉/新建回执、告警列表及主动推送卡片），一律将标题渲染为可点击 Markdown 链接 `[会话标题](thread_url)` 并附 `` (`短ID`) ``；原样复用工具返回的 `thread_url` / `target_thread_url` / `source_thread_url` / `result_thread_url` 或推送输入中自带的 `codex://threads/...`（完整保留 `?hostId=...` 参数，绝不手造或删减）。调用 `request_user_input` 时，选项按钮 `label` 保持简短纯文本，不将长 URL 写入按钮文字。

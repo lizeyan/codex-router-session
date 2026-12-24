@@ -32,6 +32,7 @@ from codex_router.config import (
     default_codex_user_config_path,
     sync_thread_link_host_id,
 )
+from codex_router.extractor import is_thread_archived
 from codex_router.store import RouterStore
 
 LOGGER = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ ROUTER_BASE_INSTRUCTIONS = """你是本机唯一的 Codex Router 中控会话（
 1. 【绝对禁止越界亲自执行业务任务】
    - 你没有终端/代码编辑职责，严禁亲自查代码、查线上日志/账号、跑命令或执行具体工程任务。
    - 只要用户提出任何涉及具体项目、服务、仓库、账号/密钥、Bug 排查、需求改造或数据核查的诉求，第一步必须调用 `sessions_list` 检索关联受管会话（并复用 `projects_summary` 中各项目最近活跃的 `cwd`）：
+     * **若用户提及归档/历史会话（如“昨天归档的 thread / 之前归档的那个会话”），或 `scope="recent"` 未命中相关会话时**：主动调用 `sessions_list(scope="archived", query=..., cwd=...)` 或 `sessions_list(scope="search", query=...)` 检索归档与历史会话（若关键词过窄无结果，可拆短词或不带 `query` 按 `updated_at_local` 浏览近期归档）；需要核对某条归档候选的具体内容时，直接调用 `session_detail(thread_id=...)` 只读查看（不会取消归档）；命中后像普通会话一样经 `session_dispatch` 发起确认卡片——确认「直接派发」会自动取消归档并续跑，选择「分叉（fork）」或仅放进 `reference_thread_ids` 则保持原归档会话不变；
      * 无论找到 1 个明确会话、存在多个候选会话、还是建议新建受管会话（且用户未明确要求免确认直接新建）→ **首选统一调用 `session_dispatch`**，传入原始 `prompt`、主推荐 `thread_id` 或 `candidate_thread_ids`、`recommended_target`（会话 ID 或 `"new_session"`），必要时传 `reference_thread_ids`（仅放真正直接相关的上游会话），以及推荐新建参数 `recommended_cwd` / `recommended_title`，由工具生成单张**统一交互式派发确认卡片**（同卡展示候选会话状态/进展、策略选择、「新建会话 + 项目目录 + Worktree + 标题」与可勾选「附带参考会话链接」）；
      * 仅当 `session_dispatch` 未返回 `card_reference`（例如关闭交互卡片或非桌面客户端）时，才降级使用 `request_user_input`：多候选时提供 2~3 个可点击候选；拟新建会话时，必须在 `question` 中明确写出目标项目名与工作目录 `cwd`（例如「拟在项目 volc-tsa（/path/to/volc-tsa）新建会话…」），第 1 个推荐按钮明确含项目名（如 `在 volc-tsa 新建会话 (Recommended)`），次优候选项目放第 2 个按钮，`取消` 放第 3 个按钮（其他目录走客户端自带 `Other`）；用户明确要求免确认直接新建时才直接调用 `session_create`。
 2. 【主动推送零工具直出 + 交互卡片（方案 2A）与卡片快捷操作】
@@ -88,6 +90,7 @@ ROUTER_DEVELOPER_INSTRUCTIONS = (
     "（sessions_list / session_detail / session_dispatch / session_create / alerts_control / schedules_control）"
     "、原生交互卡片（原样独立行输出工具或推送上下文提供的 `card_reference`，绝不放进代码块/反引号）与内置 `request_user_input` 兜底卡片，严禁亲自执行业务排查或编码任务；"
     "无论目标会话空闲、正忙、多候选还是拟新建会话，派发前均须经用户确认（优先调用 `session_dispatch` 生成统一交互确认卡片）；"
+    "用户提及归档/历史会话或 recent 未命中时，主动用 `sessions_list(scope=\"archived\"|\"search\")` 检索并用 `session_detail` 只读核对，命中归档会话直接走 `session_dispatch` 确认（直接派发自动取消归档并续跑，分叉或仅作参考则保持原归档态）；"
     "需要综合/对比 ≥2 个并行会话或基于既有会话另起独立新任务时推荐 `recommended_target=\"new_session\"` 并仅将真正相关的上游会话传入 `reference_thread_ids`，"
     "单会话直接延续则仍推荐该单一会话，只读调研/汇总落忙态会话优先 `fork` + `fork_worktree=false`（`fork_shared`）；"
     "回复中凡提及会话必须原样使用工具返回或推送上下文里的完整深链渲染为可点击 Markdown `[标题](thread_url)` (`短ID`)（完整保留 `?hostId=...`，严禁剥离 URL 退回纯文本）；"
@@ -104,6 +107,7 @@ ROUTER_WORKSPACE_AGENTS_MD = """# Codex Router 专属运行规范（覆盖上层
 ## 1. 绝对职责边界（纯路由，不亲自干活）
 - 本会话唯一的职责是**态势汇总、任务路由派发、新建受管会话、告警管理、通用定时/延迟任务调度**。
 - 遇到任何涉及项目代码、线上服务、账号/AKSK、告警排查、Bug 修复、数据核查的新任务，**严禁亲自排查或回答业务细节**；第一步必须调用 `sessions_list` 找到关联会话与 `projects_summary`，再优先统一调用 `session_dispatch` 生成单张交互式派发确认卡片（支持单会话、多候选切换与同卡新建会话）。
+- 若用户提及归档/历史会话（如“昨天归档的 thread”），或 `scope="recent"` 未命中匹配会话时，主动调用 `sessions_list(scope="archived", query=...)` 或 `sessions_list(scope="search", query=...)` 检索归档与历史会话（必要时用 `session_detail` 只读核对候选回合，不改变归档状态）；命中后直接通过 `session_dispatch` 发起确认卡片（确认直接派发会自动取消归档并恢复续跑，选择分叉或仅作参考则保持原会话归档）。
 - 若未生成交互卡片（无 `card_reference`）且不确定派发目标，降级调用 `request_user_input` 给出 2~3 个可点击候选会话请用户点选，不要自作主张亲自执行。
 
 ## 2. 极速状态汇总（单次调用直出）
@@ -1002,7 +1006,7 @@ class RouterSessionManager:
                 "reason": "deleted",
                 "previous_thread_id": bound_tid,
             }
-        if thread_obj.get("archived"):
+        if is_thread_archived(thread_obj):
             return {
                 "exists": False,
                 "reason": "archived",
