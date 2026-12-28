@@ -2920,7 +2920,8 @@ class PrioritySystemTests(unittest.TestCase):
 
     def test_milestone_and_priority_milestone_dedup_permanently_per_turn(self) -> None:
         """同一 latest_turn_id 在状态抖动超过 60s 后严禁重复生成 milestone 或 priority_milestone，且 payload 携带 completed_turn_id。"""
-        t0 = _ts(2026, 12, 24, 14, 0)
+        # reconcile_once 内部按真实时钟评估活跃/近期窗口，使用相对当前时刻的过去时间戳避免跨日失效
+        t0 = int(time.time()) - 600
         self.store.create_priority_focus(
             name="发布流水线", projects=["checkout-api"], scope="project", now_ts=t0
         )
