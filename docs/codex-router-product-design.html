@@ -985,7 +985,7 @@
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D12 · 完成后滞留跟进提醒（v1.6）</span><span class="badge ok">已确认</span></div>
-            <div class="d-val">以<strong>「已读未续」</strong>替代默认 30s 无条件完成推送（<code>push_milestones=False</code>，保留 <code>--push-milestones</code> 开关；已取消 <code>unread_stale</code> 未读提醒，避免与 Codex 客户端原生未读红点/通知重复）：用户点开阅读（<code>has_unread=False</code>）后复用 Layer 2 摘要新增的 <code>followup_status</code>（仅 <code>awaiting_user</code> 生效，排除 <code>HOLD/已完成</code> 标题与已屏蔽会话），从 <code>read_at</code> 起满 <strong>30 分钟</strong>首次提醒并附 <code>next_step</code>，随后按 <code>+1h/+2h/+4h/+8h</code> 阶梯退避最多提醒 <strong>5 次</strong>；内置升级冷启动基线防刷屏、<code>23:00–09:00</code> 夜间静默（不影响 P0/P1）与 <code>alerts_control</code> 本轮/永久快捷屏蔽。</div>
+            <div class="d-val">以<strong>「已读未续」</strong>替代默认 30s 无条件完成推送（<code>push_milestones=False</code>，保留 <code>--push-milestones</code> 开关；已取消 <code>unread_stale</code> 未读提醒，避免与 Codex 客户端原生未读红点/通知重复）：用户点开阅读（<code>has_unread=False</code>）后复用 Layer 2 摘要新增的 <code>followup_status</code>（仅 <code>awaiting_user</code> 生效，排除 <code>HOLD/已完成</code> 标题与已屏蔽会话），从 <code>read_at</code> 起满 <strong>30 分钟</strong>首次提醒并附 <code>next_step</code>，随后按 <code>+2h/+6h/+24h/+48h</code> 跨多天阶梯退避最多提醒 <strong>5 次</strong>（约 3.5 天防遗忘）；会话恢复健康或新回合正常完成后自动将陈旧历史 P0/P1 标记为 <code>resolved</code>（且仅完成时刻及之后的新增未关闭 P0/P1 才阻塞已读未续），并内置冷启动基线防刷屏、<code>23:00–09:00</code> 夜间静默（不影响 P0/P1）与 <code>alerts_control</code> 本轮/永久快捷屏蔽。</div>
           </div>
           <div class="decision-item">
             <div class="d-key"><span>D13 · 全通知与统一派发交互卡片（v1.7）</span><span class="badge ok">已确认</span></div>
@@ -1655,7 +1655,7 @@
               <tr>
                 <td><span class="badge p1">P1</span></td>
                 <td><strong>静默卡死（Hung）</strong></td>
-                <td><code>status == active</code> 且不在人工等待态，但持续超过阈值未观察到任何新 <code>item</code>、Hook 事件或 <code>updatedAt</code> 更新（常见于后台命令挂起等待 stdin、上游流断连或外部 MCP 工具无响应）。<strong>v1.8 融合实时在途工具视图</strong>（来自 <code>item/started</code> 与 <code>item/tool/call</code>），优先精准显示当前卡住的工具/命令名（且重放事件不误刷新静默计时）。</td>
+                <td><code>status == active</code> 且不在人工等待态，但持续超过阈值未观察到任何新 <code>item</code>、Hook 事件或 <code>updatedAt</code> 更新（常见于后台命令挂起等待 stdin、上游流断连或外部 MCP 工具无响应）。<strong>v1.8 融合实时在途工具视图</strong>（来自 <code>item/started</code> 与 <code>item/tool/call</code>），优先精准显示当前卡住的工具/命令名（且重放事件不误刷新静默计时）；同时按 BFS 递归汇总所有活跃子/孙代理最新产出时间修正父会话有效活跃度，防止父会话在 <code>collabAgentToolCall(wait)</code> 正常等待活跃子代理时误报卡滞（仅当全员静默超阈值才告警，且绝不掩盖 <code>waitingOnApproval</code>/<code>waitingOnUserInput</code>）。</td>
                 <td>默认静默 ≥10 分钟触发；冷却 20 分钟</td>
                 <td>直接标出卡滞的实时在途工具（如 <code>mcpToolCall(faultscout.query_logs)</code>）或最后执行动作及已等待时长，建议检查子进程或由 Router <code>interrupt</code>。</td>
               </tr>
@@ -1779,8 +1779,8 @@
               <tr>
                 <td><span class="badge p2">已读未续</span><br/><code>read_idle</code></td>
                 <td><code>has_unread == False</code> 且持续无新回合：普通会话满 <strong>30 分钟</strong>、高优会话（v1.9）提速至满 <strong>10 分钟</strong>（从 <code>read_at</code> 起算；若完成时用户正好停留在原窗口而从未亮红点，则从 <code>completed_at</code> 起算）。</td>
-                <td>同一完成回合最多提醒 <strong>5 次</strong>：普通会话首次 <code>30m</code> 后按 <strong><code>+1h / +2h / +4h / +8h</code></strong> 退避；高优会话首次 <code>10m</code> 后按 <strong><code>+20m / +40m / +1h / +2h</code></strong> 退避（均从 <code>last_reminded_at</code> 起算）。</td>
-                <td><strong>精准语义过滤</strong>：复用 Layer 2 轻量摘要器新增的 <code>followup_status</code>，仅对 <code>awaiting_user</code> 触发（自动跳过 <code>completed</code> / <code>waiting_external</code> / <code>on_hold</code>）；额外排除标题含 <code>【HOLD】</code>/<code>[HOLD]</code>/<code>【已完成】</code>/<code>[DONE]</code>/<code>【已结束】</code>/<code>【归档】</code>/<code>【暂缓】</code>、当前有未处理 P0/P1 告警或已被屏蔽的会话；文案直出 <code>next_step</code> 提示待办动作。</td>
+                <td>同一完成回合最多提醒 <strong>5 次</strong>：普通会话首次 <code>30m</code> 后按 <strong><code>+2h / +6h / +24h / +48h</code></strong> 跨多天退避（约 3.5 天）；高优会话首次 <code>10m</code> 后按 <strong><code>+20m / +40m / +1h / +2h</code></strong> 退避（均从 <code>last_reminded_at</code> 起算）。</td>
+                <td><strong>精准语义过滤</strong>：复用 Layer 2 轻量摘要器新增的 <code>followup_status</code>，仅对 <code>awaiting_user</code> 触发（自动跳过 <code>completed</code> / <code>waiting_external</code> / <code>on_hold</code>）；额外排除标题含 <code>【HOLD】</code>/<code>[HOLD]</code>/<code>【已完成】</code>/<code>[DONE]</code>/<code>【已结束】</code>/<code>【归档】</code>/<code>【暂缓】</code>、在完成时刻及之后仍有未关闭 P0/P1 告警或已被屏蔽的会话（完成前历史异常自动消解不阻塞）；文案直出 <code>next_step</code> 提示待办动作。</td>
               </tr>
             </tbody>
           </table>
@@ -2268,7 +2268,7 @@
             <tbody>
               <tr>
                 <td><strong>已读未续催办</strong>（<code>read_idle</code>）</td>
-                <td>首次 <strong>30m</strong>，退避 <code>+1h / +2h / +4h / +8h</code>（最多 5 次）</td>
+                <td>首次 <strong>30m</strong>，退避 <code>+2h / +6h / +24h / +48h</code>（最多 5 次，跨约 3.5 天）</td>
                 <td>首次 <strong>10m</strong>，退避 <code>+20m / +40m / +1h / +2h</code>（最多 5 次）</td>
                 <td>高优线看完被打断后更快拉回，仍保留 5 次上限防刷屏；仅作用于 <code>awaiting_user</code> 会话。</td>
               </tr>
@@ -2500,7 +2500,7 @@ CREATE TABLE session_events (
   event_type         TEXT NOT NULL,             -- hard_error / retry_loop / human_block_timeout / silent_hang / milestone / read_idle / priority_milestone / priority_todo / priority_fadeout
   dedup_key          TEXT NOT NULL,             -- thread_id + event_type + error_signature
   payload_json       TEXT NOT NULL,
-  state              TEXT NOT NULL,             -- pending / pushed / cancelled / acked
+  state              TEXT NOT NULL,             -- pending / pushed / cancelled / acked / expired / resolved
   created_at         INTEGER NOT NULL,
   pushed_at          INTEGER
 );
@@ -2815,7 +2815,7 @@ CREATE INDEX idx_priority_todos_focus_state ON priority_todos(focus_id, state, c
               </tr>
               <tr>
                 <td><strong>完成后滞留跟进提醒精准度（v1.6）</strong></td>
-                <td>默认不发 30s 无条件完成推送且不发送与 Codex 原生重复的未读提醒（升级遗留 pending <code>unread_stale</code> 自动过期）；已读未续仅针对 <code>awaiting_user</code> 且非 <code>HOLD/已完成</code> 会话，从已读起 30 分钟首推并按 <code>+1h/+2h/+4h/+8h</code> 最多提醒 5 次；升级重启对历史已读会话零刷屏；夜间 <code>23:00–09:00</code> 仅推迟 P2 不阻塞 P0/P1 且次日不连爆；通过 <code>alerts_control</code> 屏蔽后立即生效并过期在途事件。</td>
+                <td>默认不发 30s 无条件完成推送且不发送与 Codex 原生重复的未读提醒（升级遗留 pending <code>unread_stale</code> 自动过期）；已读未续仅针对 <code>awaiting_user</code> 且非 <code>HOLD/已完成</code> 会话，从已读起 30 分钟首推并按 <code>+2h/+6h/+24h/+48h</code> 最多提醒 5 次（跨约 3.5 天）；会话恢复健康或新回合正常完成后历史 P0/P1 自动标 <code>resolved</code>（保留去重记录且不再永久阻塞后续已读未续），父会话等待活跃子/孙代理产出时不误报 <code>silent_hang</code>；升级重启对历史已读会话零刷屏；夜间 <code>23:00–09:00</code> 仅推迟 P2 不阻塞 P0/P1 且次日不连爆；通过 <code>alerts_control</code> 屏蔽后立即生效并过期在途事件。</td>
               </tr>
               <tr>
                 <td><strong>原生交互卡片体验与防重放可靠性（v1.7）</strong></td>

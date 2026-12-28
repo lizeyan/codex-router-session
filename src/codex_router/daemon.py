@@ -22,6 +22,7 @@ from typing import Any, Optional
 from codex_router.app_server import AppServerClient
 from codex_router.config import RouterConfig, sync_thread_link_host_id
 from codex_router.extractor import (
+    apply_active_subagent_activity,
     extract_subagent_parent_id,
     inspect_thread_facts,
 )
@@ -32,7 +33,7 @@ from codex_router.pusher import ProactivePusher
 from codex_router.recovery import AutoRecoveryManager
 from codex_router.router_session import RouterSessionManager, mcp_code_fingerprint
 from codex_router.scheduler import TaskScheduler
-from codex_router.store import RouterStore
+from codex_router.store import ANOMALY_EVENT_TYPES, RouterStore
 from codex_router.summarizer import SessionSummarizer
 
 LOGGER = logging.getLogger(__name__)
@@ -59,6 +60,10 @@ class RouterDaemon:
         self.store = store or RouterStore(config.db_path)
         # 启动时把显式配置的深链 hostId 同步进 SQLite router_meta，使独立拉起的 MCP 进程自动对齐
         sync_thread_link_host_id(self.config, self.store)
+        # 启动时回填消解已完成会话在完成时刻前遗留的陈旧 P0/P1 异常，避免升级前旧告警永久阻塞后续提醒
+        backfilled_anomalies = self.store.resolve_stale_anomalies()
+        if backfilled_anomalies > 0:
+            LOGGER.info("启动回填已自动消解 %d 条陈旧历史 P0/P1 异常事件", backfilled_anomalies)
         self.client = client or AppServerClient(
             sock_path=config.app_server_sock,
             client_name="codex-router-daemon",
@@ -469,8 +474,20 @@ class RouterDaemon:
                 or []
             )
             sub_map: dict[str, dict[str, Any]] = {sub["id"]: sub for sub in descendants}
-            for loaded_sub in loaded_subs_by_parent.get(thread_id, []):
-                sub_map[loaded_sub["id"]] = loaded_sub
+            # 按 BFS 递归展开 loaded_subs_by_parent（含二级及多层嵌套活跃子代理），
+            # 避免历史子代理超过 thread/list limit=100 截断后漏掉正在持续输出的活跃孙代理
+            bfs_queue: list[str] = [thread_id, *list(sub_map.keys())]
+            seen_parents: set[str] = set()
+            while bfs_queue:
+                curr_parent = bfs_queue.pop(0)
+                if curr_parent in seen_parents:
+                    continue
+                seen_parents.add(curr_parent)
+                for loaded_sub in loaded_subs_by_parent.get(curr_parent, []):
+                    sub_tid = str(loaded_sub["id"])
+                    sub_map[sub_tid] = loaded_sub
+                    if sub_tid not in seen_parents:
+                        bfs_queue.append(sub_tid)
 
             active_sub_facts: list[dict[str, Any]] = []
             for sub_id, sub_obj in sub_map.items():
@@ -508,6 +525,13 @@ class RouterDaemon:
 
             facts["subagent_total"] = len(sub_map)
             facts["subagent_active_count"] = len(active_sub_facts)
+            apply_active_subagent_activity(
+                facts,
+                active_sub_facts,
+                now_ts=now_ts,
+                config=self.config,
+                is_high_priority=is_high_priority,
+            )
 
             diff = self.store.upsert_session_facts(
                 thread_id=thread_id,
@@ -619,6 +643,31 @@ class RouterDaemon:
                 if created is not None:
                     events_created += 1
                     thread_events_created += 1
+
+            # 会话恢复健康运行或新回合正常完成后，自动消解不再成立的陈旧 P0/P1 异常，
+            # 避免历史旧告警长期污染 open_alerts、only_if_active 与已读未续提醒
+            if (
+                facts["status"] in ("idle", "notLoaded")
+                and not facts["anomalies"]
+                and not recovery_res.get("synthetic_p0_detail")
+                and not facts.get("is_compaction_turn")
+            ):
+                self.store.resolve_thread_anomalies(thread_id)
+            elif facts["status"] == "active":
+                active_anom_kinds = {
+                    str(anom["kind"]) for anom in facts["anomalies"]
+                }
+                if recovery_res.get("synthetic_p0_detail"):
+                    active_anom_kinds.add("hard_error")
+                stale_kinds = [
+                    kind
+                    for kind in ANOMALY_EVENT_TYPES
+                    if kind not in active_anom_kinds
+                ]
+                if stale_kinds:
+                    self.store.resolve_thread_anomalies(
+                        thread_id, event_types=stale_kinds
+                    )
 
             completed_transition = (
                 bool(diff.get("new_completed_turn"))

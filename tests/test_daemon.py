@@ -30,6 +30,13 @@ class FakeDaemonClient:
         self.parent_turn_status = "inProgress"
         self.parent_turn_error: Any = None
         self.parent_turn_id = "parent-turn-1"
+        self.parent_active_flags: list[str] = []
+        self.parent_updated_at: float = now_ts - 10
+        self.sub_status = "active"
+        self.sub_updated_at: float = now_ts - 900
+        self.grandchild_active = False
+        self.grandchild_updated_at: float = now_ts - 5
+        self.truncate_descendants = False
         # 可选模拟：首次 thread/read 返回旧状态（如 systemError），后续重读返回新状态（active）
         self.parent_status_sequence: list[str] = []
         self.thread_read_counts: dict[str, int] = {}
@@ -57,23 +64,26 @@ class FakeDaemonClient:
     ) -> dict[str, Any]:
         self.methods_called.append(method)
         if method == "thread/loaded/list":
-            return {
-                "data": [
-                    "parent-top-0001",
-                    "sub-child-0001",
-                    "router-self-9999",
-                    "ephem-temp-0001",
-                ]
-            }
+            loaded = [
+                "parent-top-0001",
+                "sub-child-0001",
+                "router-self-9999",
+                "ephem-temp-0001",
+            ]
+            if self.grandchild_active:
+                loaded.append("sub-grandchild-0001")
+            return {"data": loaded}
         if method == "thread/list":
             if params.get("ancestorThreadId") == "parent-top-0001":
+                if self.truncate_descendants:
+                    return {"data": []}
                 return {
                     "data": [
                         {
                             "id": "sub-child-0001",
-                            "status": {"type": "active", "activeFlags": []},
+                            "status": {"type": self.sub_status, "activeFlags": []},
                             "agentNickname": "ExploreSub",
-                            "updatedAt": self.now_ts - 900,
+                            "updatedAt": self.sub_updated_at,
                             "source": {
                                 "subAgent": {
                                     "thread_spawn": {"parent_thread_id": "parent-top-0001"}
@@ -105,8 +115,11 @@ class FakeDaemonClient:
                         "id": tid,
                         "name": "主会话排查任务",
                         "cwd": "/repo/main",
-                        "status": {"type": current_status, "activeFlags": []},
-                        "updatedAt": self.now_ts - 10,
+                        "status": {
+                            "type": current_status,
+                            "activeFlags": list(self.parent_active_flags),
+                        },
+                        "updatedAt": self.parent_updated_at,
                         "source": "vscode",
                     },
                     "readState": {"firstUnread": "turn-p1"},
@@ -117,11 +130,26 @@ class FakeDaemonClient:
                         "id": tid,
                         "agentNickname": "ExploreSub",
                         "cwd": "/repo/main",
-                        "status": {"type": "active", "activeFlags": []},
-                        "updatedAt": self.now_ts - 900,
+                        "status": {"type": self.sub_status, "activeFlags": []},
+                        "updatedAt": self.sub_updated_at,
                         "source": {
                             "subAgent": {
                                 "thread_spawn": {"parent_thread_id": "parent-top-0001"}
+                            }
+                        },
+                    }
+                }
+            if tid == "sub-grandchild-0001":
+                return {
+                    "thread": {
+                        "id": tid,
+                        "agentNickname": "NestedSub",
+                        "cwd": "/repo/main",
+                        "status": {"type": "active", "activeFlags": []},
+                        "updatedAt": self.grandchild_updated_at,
+                        "source": {
+                            "subAgent": {
+                                "thread_spawn": {"parent_thread_id": "sub-child-0001"}
                             }
                         },
                     }
@@ -153,8 +181,18 @@ class FakeDaemonClient:
                     "data": [
                         {
                             "id": "sub-turn-1",
+                            "status": "inProgress" if self.sub_status == "active" else "completed",
+                            "startedAt": self.sub_updated_at,
+                        }
+                    ]
+                }
+            if tid == "sub-grandchild-0001":
+                return {
+                    "data": [
+                        {
+                            "id": "sub-gc-turn-1",
                             "status": "inProgress",
-                            "startedAt": self.now_ts - 900,
+                            "startedAt": self.grandchild_updated_at,
                         }
                     ]
                 }
@@ -439,6 +477,124 @@ class RouterDaemonTest(unittest.TestCase):
         )
         self.assertIsNone(stats_err2["mcp_sync_result"])
         self.assertEqual(failing_client.methods_called.count("config/read"), 1)
+
+    def test_stale_anomalies_auto_resolve_on_healthy_activity_and_clean_completion(self) -> None:
+        """会话恢复健康运行或新回合正常完成后，陈旧 P0/P1 告警自动标记 resolved；仍处于失败态的 P0 不误消解。"""
+        now_ts = time.time()
+        fake_client = FakeDaemonClient(now_ts)
+        daemon = RouterDaemon(self.config, store=self.store, client=fake_client)
+
+        # 先在库中植入两条已推送的历史 P1 异常（模拟早先重试失败和短暂卡滞）
+        ev1 = self.store.record_event_if_not_cooled_down(
+            thread_id="parent-top-0001",
+            severity="P1",
+            event_type="retry_loop",
+            dedup_key="parent-top-0001:retry_loop:fails_3",
+            payload={"detail": "旧重试失败"},
+            now_ts=int(now_ts - 3600),
+        )
+        ev2 = self.store.record_event_if_not_cooled_down(
+            thread_id="parent-top-0001",
+            severity="P1",
+            event_type="silent_hang",
+            dedup_key="parent-top-0001:silent_hang:silent_hang",
+            payload={"detail": "旧卡滞"},
+            now_ts=int(now_ts - 1800),
+        )
+        assert ev1 and ev2
+        self.store.mark_events_pushed([ev1["event_id"], ev2["event_id"]])
+
+        # 1) 父会话当前健康 active -> 旧 P1 自动消解
+        daemon.reconcile_once(run_summarizer=False, run_pusher=False, run_keepalive=False)
+        self.assertEqual(self.store.list_events(thread_id="parent-top-0001"), [])
+        self.assertEqual(
+            self.store.has_active_work_or_open_alerts(exclude_thread_id="router-self-9999")[
+                "open_alert_count"
+            ],
+            0,
+        )
+
+        # 2) 父会话发生 P0 失败回合，即便 status 转为 idle 但 latest_turn 仍 failed，P0 必须保持打开
+        fake_client.parent_status = "idle"
+        fake_client.parent_turn_id = "turn-fail-a"
+        fake_client.parent_turn_status = "failed"
+        fake_client.parent_turn_error = {"codexErrorInfo": "unauthorized", "message": "401"}
+        daemon.reconcile_once(run_summarizer=False, run_pusher=False, run_keepalive=False)
+        open_evs = self.store.list_events(thread_id="parent-top-0001")
+        self.assertEqual(len(open_evs), 1)
+        self.assertEqual(open_evs[0]["event_type"], "hard_error")
+        self.store.mark_events_pushed([open_evs[0]["event_id"]])
+        # 再对账一轮仍未恢复 -> P0 不得被消解
+        daemon.reconcile_once(run_summarizer=False, run_pusher=False, run_keepalive=False)
+        self.assertEqual(len(self.store.list_events(thread_id="parent-top-0001")), 1)
+
+        # 3) 用户开启新回合且正常完成 -> 旧 P0 自动消解，同时保留 turn-fail-a 的去重记录
+        fake_client.parent_turn_id = "turn-ok-b"
+        fake_client.parent_turn_status = "completed"
+        fake_client.parent_turn_error = None
+        daemon.reconcile_once(run_summarizer=False, run_pusher=False, run_keepalive=False)
+        self.assertEqual(self.store.list_events(thread_id="parent-top-0001"), [])
+        self.assertTrue(
+            self.store.has_hard_error_event_for_turn("parent-top-0001", "turn-fail-a")
+        )
+
+    def test_parent_waiting_on_active_subagent_suppresses_false_silent_hang(self) -> None:
+        """父会话等待活跃子/孙代理产出时不误报 silent_hang；全员静默仍正常告警；且绝不掩盖人工审批超时。"""
+        now_ts = time.time()
+        fake_client = FakeDaemonClient(now_ts)
+        fake_client.parent_status = "active"
+        fake_client.parent_updated_at = now_ts - 900  # 父会话 15m 无自身新输出（超出 10m 阈值）
+        fake_client.sub_status = "active"
+        fake_client.sub_updated_at = now_ts - 20  # 直接子代理 20s 前刚有输出
+        daemon = RouterDaemon(self.config, store=self.store, client=fake_client)
+
+        # A) 直接子代理持续产出 -> 抑制父会话 silent_hang 误报，并刷新父会话有效活跃时间
+        stats_a = daemon.reconcile_once(
+            run_summarizer=False, run_pusher=False, run_keepalive=False
+        )
+        self.assertEqual(stats_a["events_created"], 0)
+        self.assertEqual(self.store.list_events(thread_id="parent-top-0001"), [])
+        sess_a = self.store.get_session("parent-top-0001")
+        assert sess_a is not None
+        self.assertGreaterEqual(sess_a["last_activity_at"], int(now_ts - 25))
+
+        # B) 历史子代理超限导致 thread/list 截断时，BFS 展开 loaded_subs_by_parent 仍捕获活跃孙代理
+        fake_client.sub_updated_at = now_ts - 900
+        fake_client.grandchild_active = True
+        fake_client.grandchild_updated_at = now_ts - 15
+        fake_client.truncate_descendants = True
+        stats_b = daemon.reconcile_once(
+            run_summarizer=False, run_pusher=False, run_keepalive=False
+        )
+        self.assertEqual(stats_b["events_created"], 0)
+        self.assertEqual(self.store.list_events(thread_id="parent-top-0001"), [])
+        sess_b = self.store.get_session("parent-top-0001")
+        assert sess_b is not None
+        self.assertGreaterEqual(sess_b["last_activity_at"], int(now_ts - 20))
+
+        # C) 父会话与所有活跃子代理均静默超阈值 -> 仍正常产生 silent_hang 并注明活跃子代理均无输出
+        fake_client.grandchild_active = False
+        fake_client.truncate_descendants = False
+        fake_client.sub_updated_at = now_ts - 700
+        stats_c = daemon.reconcile_once(
+            run_summarizer=False, run_pusher=False, run_keepalive=False
+        )
+        self.assertEqual(stats_c["events_created"], 1)
+        hang_evs = self.store.list_events(thread_id="parent-top-0001")
+        self.assertEqual(len(hang_evs), 1)
+        self.assertEqual(hang_evs[0]["event_type"], "silent_hang")
+        self.assertIn("活跃子代理", hang_evs[0]["payload"]["detail"])
+
+        # D) 安全边界：父会话卡在 waitingOnApproval 超过 5m，即使子代理刚刚活跃，仍必须报 human_block_timeout
+        fake_client.parent_active_flags = ["waitingOnApproval"]
+        fake_client.parent_updated_at = now_ts - 400
+        fake_client.sub_updated_at = now_ts - 5
+        stats_d = daemon.reconcile_once(
+            run_summarizer=False, run_pusher=False, run_keepalive=False
+        )
+        self.assertEqual(stats_d["events_created"], 1)
+        evs_d = self.store.list_events(thread_id="parent-top-0001")
+        self.assertTrue(any(ev["event_type"] == "human_block_timeout" for ev in evs_d))
 
 
 if __name__ == "__main__":

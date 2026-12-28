@@ -172,8 +172,8 @@ class RouterConfig:
     enable_followup_reminders: bool = True
     read_idle_seconds: int = 30 * 60
     read_idle_max_reminders: int = 5
-    # 已读未续第 2~5 次阶梯退避间隔（秒）：+1h / +2h / +4h / +8h，兼顾不遗忘与不刷屏
-    read_idle_repeat_backoffs: tuple[int, ...] = (3600, 7200, 14400, 28800)
+    # 已读未续第 2~5 次阶梯退避间隔（秒）：+2h / +6h / +24h / +48h，5 次内覆盖约 3.5 天跨日防遗忘
+    read_idle_repeat_backoffs: tuple[int, ...] = (7200, 21600, 86400, 172800)
     # 本机时间夜间静默窗口 [start_hour, end_hour)，仅约束 P2 滞留提醒，永不影响 P0/P1 告警
     followup_quiet_hours: Optional[tuple[int, int]] = (23, 9)
     # 可点击会话深链的可选客户端 hostId（None=读取 router_meta 持久值；""=显式禁用 hostId 输出裸深链）
@@ -199,7 +199,7 @@ class RouterConfig:
     keepalive_other_tool_grace_seconds: float = 15.0
     # v1.9：两档高优项目跟进加速、会话级 TODO 主动扫描与行为消退消抖配置
     enable_priority_system: bool = True
-    # 高优会话跟进提速参数（普通会话保持 30m/+1h/+2h/+4h/+8h、审批 5m、卡滞 10m、心跳 180s 不变）
+    # 高优会话跟进提速参数（普通会话保持 30m/+2h/+6h/+24h/+48h、审批 5m、卡滞 10m、心跳 180s）
     high_priority_read_idle_seconds: int = 10 * 60
     high_priority_read_idle_repeat_backoffs: tuple[int, ...] = (
         20 * 60,

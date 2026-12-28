@@ -579,6 +579,79 @@ def inspect_thread_facts(
     }
 
 
+def apply_active_subagent_activity(
+    facts: dict[str, Any],
+    active_sub_facts: list[dict[str, Any]],
+    *,
+    now_ts: float,
+    config: RouterConfig,
+    is_high_priority: bool = False,
+) -> dict[str, Any]:
+    """用活跃子代理的最新产出时间修正父会话有效活跃度，防止等待子代理时误报 silent_hang。
+
+    安全边界：若父会话正卡在人工审批或等待用户输入（waitingOnApproval / waitingOnUserInput），
+    直接原样返回，确保活跃子代理绝不会掩盖父会话自身的人工阻塞超时。
+    """
+    if facts.get("status") != "active" or not active_sub_facts:
+        return facts
+    active_flags = list(facts.get("active_flags") or [])
+    if any(
+        flag in ("waitingOnApproval", "waitingOnUserInput")
+        for flag in active_flags
+    ):
+        return facts
+
+    silent_hang_s = (
+        config.high_priority_silent_hang_seconds
+        if is_high_priority
+        else config.silent_hang_seconds
+    )
+    parent_last_activity = int(facts.get("last_activity_at") or 0)
+    freshest_sub_ts = max(
+        (int(sub.get("last_activity_at") or 0) for sub in active_sub_facts),
+        default=0,
+    )
+    anomalies = list(facts.get("anomalies") or [])
+    sub_note = f"含 {len(active_sub_facts)} 个活跃子代理均无新输出"
+
+    if freshest_sub_ts > parent_last_activity:
+        effective_silent_s = max(0.0, now_ts - float(freshest_sub_ts))
+        facts["last_activity_at"] = freshest_sub_ts
+        facts["silent_duration_s"] = round(effective_silent_s, 1)
+        filtered = [a for a in anomalies if a.get("kind") != "silent_hang"]
+        if effective_silent_s >= silent_hang_s:
+            in_progress_item = facts.get("in_progress_item")
+            hang_note = (
+                f"进行中操作 {in_progress_item['type']}({in_progress_item['detail'][:60]}) 无新输出"
+                if in_progress_item
+                else "无进行中工具且无新输出"
+            )
+            filtered.append(
+                {
+                    "level": "P1",
+                    "kind": "silent_hang",
+                    "signature": "silent_hang",
+                    "detail": (
+                        f"active 状态已静默 {format_duration(effective_silent_s)}"
+                        f"（{hang_note}，{sub_note}）"
+                    ),
+                }
+            )
+        facts["anomalies"] = filtered
+    else:
+        for anom in anomalies:
+            if anom.get("kind") == "silent_hang":
+                detail = str(anom.get("detail") or "")
+                if "活跃子代理" not in detail:
+                    anom["detail"] = (
+                        f"{detail[:-1]}，{sub_note}）"
+                        if detail.endswith("）")
+                        else f"{detail}（{sub_note}）"
+                    )
+        facts["anomalies"] = anomalies
+    return facts
+
+
 def select_spine_indices(total_turns: int) -> list[int]:
     """为冷启动建档挑选代表性回合下标（首 2 轮 + 中段均匀里程碑 + 最近 4 轮）。"""
     if total_turns <= 8:

@@ -14,11 +14,21 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, Sequence
 
 from codex_router.extractor import infer_project_name
 
 SCHEMA_VERSION = "1.10"
+
+# 属于会话异常类的 P0/P1 事件类型（含早期 v1.1 历史遗留的 subagent_retry_loop），
+# 用于在会话恢复健康或正常完成后自动消解陈旧告警，同时不影响里程碑、滞留提醒与高优 TODO 事件。
+ANOMALY_EVENT_TYPES: tuple[str, ...] = (
+    "hard_error",
+    "retry_loop",
+    "human_block_timeout",
+    "silent_hang",
+    "subagent_retry_loop",
+)
 
 # v1.6 增量迁移列定义（面向已存在的 v1.5 SQLite 数据库自动补列，不破坏历史数据）
 MANAGED_SESSIONS_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -1085,20 +1095,33 @@ class RouterStore:
                 ).fetchall()
             alert_rows = conn.execute(
                 """
-                SELECT DISTINCT thread_id FROM session_events
+                SELECT thread_id, MAX(created_at) AS latest_alert_at
+                FROM session_events
                 WHERE state IN ('pending', 'pushed')
                   AND severity IN ('P0', 'P1')
                   AND event_type NOT IN (
                       'milestone', 'unread_stale', 'read_idle',
                       'priority_milestone', 'priority_todo', 'priority_fadeout'
                   )
+                GROUP BY thread_id
                 """
             ).fetchall()
-        open_alert_tids = {str(r["thread_id"]) for r in alert_rows}
+        latest_alert_by_tid = {
+            str(r["thread_id"]): int(r["latest_alert_at"])
+            for r in alert_rows
+            if r["latest_alert_at"] is not None
+        }
         results: list[dict[str, Any]] = []
         for row in rows:
             sess = self._row_to_session(row)
-            sess["has_open_p0_p1"] = sess["thread_id"] in open_alert_tids
+            latest_alert_at = latest_alert_by_tid.get(sess["thread_id"])
+            completed_at = sess["followup"].get("completed_at")
+            # 仅把最近一次正常完成时刻及之后仍未关闭的 P0/P1 视为当前阻塞；
+            # 完成前遗留的历史异常不再永久封杀后续回合的已读未续提醒。
+            sess["has_open_p0_p1"] = bool(
+                latest_alert_at is not None
+                and (completed_at is None or latest_alert_at >= int(completed_at))
+            )
             results.append(sess)
         return results
 
@@ -1230,6 +1253,68 @@ class RouterStore:
                 return cursor.rowcount
             cursor = conn.execute(
                 "UPDATE session_events SET state = 'acked' WHERE state IN ('pending', 'pushed')"
+            )
+            return cursor.rowcount
+
+    def resolve_thread_anomalies(
+        self,
+        thread_id: str,
+        *,
+        event_types: Optional[Sequence[str]] = None,
+        created_before: Optional[int] = None,
+    ) -> int:
+        """将指定会话已恢复或过期的 P0/P1 异常事件标记为 resolved。
+
+        采用 resolved 而非 cancelled，从而继续满足冷却与单失败回合去重查询中的
+        `state != 'cancelled'` 条件，避免清障后对同一故障回合二次刷屏。
+        """
+        target_types = (
+            list(ANOMALY_EVENT_TYPES)
+            if event_types is None
+            else [str(et) for et in event_types if str(et)]
+        )
+        if not target_types:
+            return 0
+        placeholders = ",".join("?" for _ in target_types)
+        params: list[Any] = [thread_id, *target_types]
+        extra_clause = ""
+        if created_before is not None:
+            extra_clause = " AND created_at < ?"
+            params.append(int(created_before))
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE session_events
+                SET state = 'resolved'
+                WHERE thread_id = ?
+                  AND state IN ('pending', 'pushed')
+                  AND severity IN ('P0', 'P1')
+                  AND event_type IN ({placeholders}){extra_clause}
+                """,
+                params,
+            )
+            return cursor.rowcount
+
+    def resolve_stale_anomalies(self) -> int:
+        """启动回填：批量消解已正常完成空闲会话在 completed_at 之前遗留的陈旧 P0/P1 异常。"""
+        placeholders = ",".join("?" for _ in ANOMALY_EVENT_TYPES)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE session_events
+                SET state = 'resolved'
+                WHERE state IN ('pending', 'pushed')
+                  AND severity IN ('P0', 'P1')
+                  AND event_type IN ({placeholders})
+                  AND EXISTS (
+                      SELECT 1 FROM managed_sessions AS s
+                      WHERE s.thread_id = session_events.thread_id
+                        AND s.status IN ('idle', 'notLoaded')
+                        AND s.completed_at IS NOT NULL
+                        AND session_events.created_at < s.completed_at
+                  )
+                """,
+                list(ANOMALY_EVENT_TYPES),
             )
             return cursor.rowcount
 

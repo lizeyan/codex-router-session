@@ -336,7 +336,7 @@ class FollowupReminderTest(unittest.TestCase):
         self.assertEqual(res_read_idle["read_idle_created"], 1)
 
     def test_read_idle_semantic_filter_title_guards_and_five_step_backoff(self) -> None:
-        """已读未续仅对 awaiting_user 生效、过滤 HOLD/已完成标题，并严格按 30m/+1h/+2h/+4h/+8h 最多提醒 5 次。"""
+        """已读未续仅对 awaiting_user 生效、过滤 HOLD/已完成标题，并严格按 30m/+2h/+6h/+24h/+48h 最多提醒 5 次。"""
         t0 = _local_ts(9, 10)
         self.assertTrue(title_indicates_hold_or_done("【HOLD】等待上游排期"))
         self.assertTrue(title_indicates_hold_or_done("重构模块 [DONE]"))
@@ -378,7 +378,7 @@ class FollowupReminderTest(unittest.TestCase):
             next_step="拍板选方案 A 还是方案 B",
         )
 
-        # 使用无静默窗口配置专注验证 5 次阶梯退避时序（30m, +1h, +2h, +4h, +8h）
+        # 使用无静默窗口配置专注验证跨多天 5 次阶梯退避时序（30m, +2h, +6h, +24h, +48h，约 3.5 天）
         no_quiet_cfg = RouterConfig(
             db_path=self.db_path,
             router_cwd=self.tmp_root / "router-home",
@@ -391,8 +391,8 @@ class FollowupReminderTest(unittest.TestCase):
             0,
         )
 
-        # 第 1~5 次严格按 30m -> +1h -> +2h -> +4h -> +8h 触发
-        trigger_offsets_min = [30, 90, 210, 450, 930]
+        # 第 1~5 次严格按 30m -> +2h -> +6h -> +24h -> +48h 触发
+        trigger_offsets_min = [30, 150, 510, 1950, 4830]
         for idx, offset_min in enumerate(trigger_offsets_min, start=1):
             # 提前 1 分钟不应触发
             early = evaluate_followup_reminders(
@@ -404,9 +404,9 @@ class FollowupReminderTest(unittest.TestCase):
             )
             self.assertEqual(due["read_idle_created"], 1, f"step {idx} did not fire")
 
-        # 即使再过 24 小时，第 6 次绝不触发
+        # 即使再过数天，第 6 次绝不触发
         after_cap = evaluate_followup_reminders(
-            self.store, no_quiet_cfg, now_ts=t0 + 3000 * 60
+            self.store, no_quiet_cfg, now_ts=t0 + 10000 * 60
         )
         self.assertEqual(after_cap["read_idle_created"], 0)
 
@@ -631,6 +631,107 @@ class FollowupReminderTest(unittest.TestCase):
             evaluate_followup_reminders(self.store, self.config, now_ts=t2 + 35 * 60)["read_idle_created"],
             1,
         )
+
+    def test_historical_p0_p1_before_completion_does_not_block_read_idle_and_backfills(self) -> None:
+        """正常完成前的陈旧 P0/P1 不应阻塞已读未续，启动回填仅消解完成前异常且保留去重历史。"""
+        t_complete = _local_ts(10, 30, day=25)
+        self._seed_active_then_complete(
+            "hist-alert-0001",
+            name="历史异常已恢复会话",
+            turn_id="t-clean-1",
+            complete_ts=t_complete,
+            has_unread=False,
+            followup_status="awaiting_user",
+            next_step="确认下一步实验参数",
+        )
+        self._seed_active_then_complete(
+            "post-alert-0001",
+            name="完成后新报错会话",
+            turn_id="t-post-1",
+            complete_ts=t_complete,
+            has_unread=False,
+            followup_status="awaiting_user",
+            next_step="核验报错",
+        )
+
+        # 模拟完成前已推送的历史 P1 retry_loop 与更早失败回合的 P0 hard_error
+        ev_p1 = self.store.record_event_if_not_cooled_down(
+            thread_id="hist-alert-0001",
+            severity="P1",
+            event_type="retry_loop",
+            dedup_key="hist-alert-0001:retry_loop:fails_3",
+            payload={"detail": "连续 3 次失败"},
+            now_ts=int(t_complete - 3600),
+        )
+        ev_p0_old = self.store.record_event_if_not_cooled_down(
+            thread_id="hist-alert-0001",
+            severity="P0",
+            event_type="hard_error",
+            dedup_key="hist-alert-0001:hard_error:unauthorized:turn-old-fail",
+            payload={"detail": "401"},
+            cooldown_seconds=None,
+            now_ts=int(t_complete - 7200),
+        )
+        # 模拟完成后新发生的 P0（必须保持未消解并继续阻塞 read_idle）
+        ev_p0_post = self.store.record_event_if_not_cooled_down(
+            thread_id="post-alert-0001",
+            severity="P0",
+            event_type="hard_error",
+            dedup_key="post-alert-0001:hard_error:contextWindowExceeded:t-post-2",
+            payload={"detail": "contextWindowExceeded"},
+            cooldown_seconds=None,
+            now_ts=int(t_complete + 60),
+        )
+        assert ev_p1 and ev_p0_old and ev_p0_post
+        self.store.mark_events_pushed(
+            [ev_p1["event_id"], ev_p0_old["event_id"], ev_p0_post["event_id"]]
+        )
+
+        # 1) 候选查询：仅完成后产生的 P0/P1 才算当前阻塞
+        candidates = {
+            c["thread_id"]: c for c in self.store.list_followup_candidates()
+        }
+        self.assertFalse(candidates["hist-alert-0001"]["has_open_p0_p1"])
+        self.assertTrue(candidates["post-alert-0001"]["has_open_p0_p1"])
+
+        # 2) 已读 35 分钟后，hist-alert-0001 正常触发 read_idle，post-alert-0001 仍被 P0 阻塞
+        res = evaluate_followup_reminders(
+            self.store, self.config, now_ts=t_complete + 35 * 60
+        )
+        self.assertEqual(res["read_idle_created"], 1)
+        hist_read_idle = [
+            ev for ev in self.store.list_events(thread_id="hist-alert-0001")
+            if ev["event_type"] == "read_idle"
+        ]
+        post_read_idle = [
+            ev for ev in self.store.list_events(thread_id="post-alert-0001")
+            if ev["event_type"] == "read_idle"
+        ]
+        self.assertEqual(len(hist_read_idle), 1)
+        self.assertEqual(post_read_idle, [])
+
+        # 3) 启动回填：仅消解完成前的 2 条历史异常，不碰完成后 P0，且保留原失败回合去重记录
+        resolved_count = self.store.resolve_stale_anomalies()
+        self.assertEqual(resolved_count, 2)
+        sessions = {
+            s["thread_id"]: s
+            for s in self.store.list_top_level_sessions(scope="all", now_ts=int(t_complete + 3600))
+        }
+        self.assertEqual(sessions["hist-alert-0001"]["open_alerts"], [])
+        self.assertEqual(len(sessions["post-alert-0001"]["open_alerts"]), 1)
+        self.assertTrue(
+            self.store.has_hard_error_event_for_turn("hist-alert-0001", "turn-old-fail")
+        )
+        dup = self.store.record_event_if_not_cooled_down(
+            thread_id="hist-alert-0001",
+            severity="P0",
+            event_type="hard_error",
+            dedup_key="hist-alert-0001:hard_error:unauthorized:turn-old-fail",
+            payload={"detail": "401"},
+            cooldown_seconds=None,
+            now_ts=int(t_complete + 3600),
+        )
+        self.assertIsNone(dup)
 
 
 if __name__ == "__main__":
