@@ -5,3 +5,5 @@ spikes/results/
 spikes/repo-main/
 spikes/repo-wt/
 spikes/hook-test/
+rust/target/
+*.app/
